@@ -55,8 +55,85 @@ function saveAgents() {
 }
 
 // ---------- helpers ----------
-function normalizeAgent(a) {
+// Sanitização do campo opcional `insights` (contrato BE/FE acordado na tarefa).
+// Valida shape, trunca steps > 12 e thinking > 600 chars, descarta se inválido
+// ou se exceder ~64 KB. Retorna undefined quando o campo deve ser omitido.
+const INSIGHTS_MAX_BYTES = 64 * 1024;
+const INSIGHTS_MAX_STEPS = 12;
+const INSIGHTS_MAX_THINKING = 600;
+const INSIGHTS_TOOL_STATUS = new Set(['ok', 'error', 'running']);
+
+function intField(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+}
+
+function sanitizeInsights(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+
+  // Limite defensivo de tamanho (~64 KB) sobre a entrada recebida.
+  let json;
+  try {
+    json = JSON.stringify(raw);
+  } catch {
+    return undefined;
+  }
+  if (Buffer.byteLength(json, 'utf8') > INSIGHTS_MAX_BYTES) return undefined;
+
+  const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
+  if (!sessionId) return undefined;
+
+  const t = raw.tokens && typeof raw.tokens === 'object' && !Array.isArray(raw.tokens) ? raw.tokens : {};
+  const input = intField(t.input);
+  const output = intField(t.output);
+  const reasoning = intField(t.reasoning);
+  const providedTotal = intField(t.total);
+  const tokens = {
+    input,
+    output,
+    reasoning,
+    cacheRead: intField(t.cacheRead),
+    cacheWrite: intField(t.cacheWrite),
+    total: providedTotal > 0 ? providedTotal : input + output + reasoning,
+    cost: Number.isFinite(Number(t.cost)) ? Number(t.cost) : 0,
+  };
+
+  const stepsIn = Array.isArray(raw.steps) ? raw.steps : [];
+  const steps = [];
+  for (const s of stepsIn.slice(-INSIGHTS_MAX_STEPS)) {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+    let thinking = typeof s.thinking === 'string' ? s.thinking : '';
+    if (thinking.length > INSIGHTS_MAX_THINKING) thinking = thinking.slice(0, INSIGHTS_MAX_THINKING);
+    const tools = [];
+    if (Array.isArray(s.tools)) {
+      for (const tool of s.tools) {
+        if (!tool || typeof tool !== 'object' || Array.isArray(tool)) continue;
+        tools.push({
+          name: typeof tool.name === 'string' && tool.name ? tool.name : 'tool',
+          status: INSIGHTS_TOOL_STATUS.has(tool.status) ? tool.status : 'running',
+        });
+      }
+    }
+    const st = s.tokens && typeof s.tokens === 'object' && !Array.isArray(s.tokens) ? s.tokens : {};
+    steps.push({
+      id: typeof s.id === 'string' ? s.id : '',
+      ts: typeof s.ts === 'string' ? s.ts : '',
+      thinking,
+      tools,
+      tokens: { input: intField(st.input), output: intField(st.output), reasoning: intField(st.reasoning) },
+    });
+  }
+
   return {
+    sessionId,
+    title: typeof raw.title === 'string' ? raw.title : '',
+    tokens,
+    steps,
+  };
+}
+
+function normalizeAgent(a) {
+  const normalized = {
     id: String(a.id || crypto.randomUUID()),
     name: String(a.name || 'Agente'),
     role: String(a.role || ''),
@@ -67,6 +144,9 @@ function normalizeAgent(a) {
     createdAt: a.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+  const insights = sanitizeInsights(a.insights);
+  if (insights) normalized.insights = insights;
+  return normalized;
 }
 
 function clampProgress(p) {

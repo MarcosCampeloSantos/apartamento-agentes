@@ -70,6 +70,208 @@ function renderHistorico(refs, id) {
   }
 }
 
+/* ---------- Drawer lateral: raciocínio do agente ---------- */
+const drawer = document.createElement('aside');
+drawer.className = 'drawer';
+drawer.setAttribute('role', 'dialog');
+drawer.setAttribute('aria-modal', 'false');
+drawer.setAttribute('aria-label', 'Painel de raciocínio do agente');
+drawer.setAttribute('aria-hidden', 'true');
+document.body.appendChild(drawer);
+
+const numFmt = new Intl.NumberFormat('pt-BR');
+const costFmt = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+let drawerAgentId = null;
+let drawerSig = '';
+let drawerLastFocus = null;
+const drawerOpenSteps = new Set();
+
+function el(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function horaLocal(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+// Assinatura leve do conteúdo do drawer: só re-renderiza quando o payload muda.
+function insightsSig(agent) {
+  try { return JSON.stringify(agent.insights || null); } catch { return ''; }
+}
+
+function currentAgent(id) {
+  return list.find((a) => a.id === id) || null;
+}
+
+function closeDrawer() {
+  if (drawerAgentId === null) return;
+  drawerAgentId = null;
+  drawerSig = '';
+  drawerOpenSteps.clear();
+  drawer.classList.remove('open');
+  drawer.setAttribute('aria-hidden', 'true');
+  drawer.textContent = '';
+  const restore = drawerLastFocus;
+  drawerLastFocus = null;
+  if (restore && document.contains(restore)) restore.focus();
+}
+
+function drawerStepEl(step, agentId) {
+  const wrap = el('div', 'drawer-step');
+  wrap.appendChild(el('div', 'drawer-step-time', horaLocal(step.ts) || '—'));
+
+  const thinking = typeof step.thinking === 'string' ? step.thinking.trim() : '';
+  if (thinking) {
+    const key = agentId + '#' + (step.id != null ? step.id : step.ts);
+    const block = el('div', 'drawer-think', thinking);
+    const btn = el('button', 'drawer-think-toggle', 'expandir');
+    btn.type = 'button';
+    if (drawerOpenSteps.has(key)) {
+      block.classList.add('open');
+      btn.textContent = 'recolher';
+    }
+    btn.addEventListener('click', () => {
+      const open = block.classList.toggle('open');
+      btn.textContent = open ? 'recolher' : 'expandir';
+      if (open) drawerOpenSteps.add(key);
+      else drawerOpenSteps.delete(key);
+    });
+    wrap.appendChild(block);
+    wrap.appendChild(btn);
+  }
+
+  const tools = Array.isArray(step.tools) ? step.tools : [];
+  if (tools.length) {
+    const toolsWrap = el('div', 'drawer-tools');
+    for (const tool of tools) {
+      const status = tool.status || 'ok';
+      const chip = el('span', 'drawer-tool tool-' + status, tool.name || '?');
+      chip.title = (tool.name || '?') + ': ' + status;
+      toolsWrap.appendChild(chip);
+    }
+    wrap.appendChild(toolsWrap);
+  }
+
+  const t = step.tokens || {};
+  wrap.appendChild(el('div', 'drawer-step-tokens',
+    'in ' + numFmt.format(t.input || 0) +
+    ' · out ' + numFmt.format(t.output || 0) +
+    ' · reason ' + numFmt.format(t.reasoning || 0)));
+  return wrap;
+}
+
+function renderDrawer(agent) {
+  const insights = agent.insights && typeof agent.insights === 'object' ? agent.insights : null;
+  const tokens = (insights && insights.tokens) || {};
+  const steps = insights && Array.isArray(insights.steps)
+    ? [...insights.steps].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')))
+    : [];
+
+  drawer.textContent = '';
+
+  // Header: emoji, nome, chip de status, fechar
+  const head = el('div', 'drawer-head');
+  head.appendChild(el('div', 'drawer-emoji', agent.emoji || '🤖'));
+  const names = el('div', 'drawer-names');
+  names.appendChild(el('div', 'drawer-name', agent.name || 'Agente'));
+  if (agent.role) names.appendChild(el('div', 'drawer-role', agent.role));
+  head.appendChild(names);
+  const stCls = STATUS_PT[agent.status] ? agent.status : 'idle';
+  const chip = el('div', 'drawer-chip chip-' + stCls);
+  chip.appendChild(el('span', 'dot'));
+  chip.appendChild(el('span', null, STATUS_PT[agent.status] || stCls));
+  head.appendChild(chip);
+  const closeBtn = el('button', 'drawer-close', '✕');
+  closeBtn.type = 'button';
+  closeBtn.setAttribute('aria-label', 'Fechar painel de raciocínio');
+  closeBtn.title = 'fechar (Esc)';
+  closeBtn.addEventListener('click', closeDrawer);
+  head.appendChild(closeBtn);
+  drawer.appendChild(head);
+
+  drawer.appendChild(el('div', 'drawer-title', (insights && insights.title) || 'Sem sessão ativa'));
+
+  const body = el('div', 'drawer-body');
+
+  // Seção Raciocínio (steps em ordem cronológica)
+  const rcSection = el('section', 'drawer-section');
+  rcSection.appendChild(el('h2', 'drawer-section-title', 'Raciocínio'));
+  if (!steps.length) {
+    rcSection.appendChild(el('div', 'drawer-empty', 'Sem dados de raciocínio para esta sessão'));
+  } else {
+    for (const step of steps) rcSection.appendChild(drawerStepEl(step, agent.id));
+  }
+  body.appendChild(rcSection);
+
+  // Seção Totais da sessão
+  const totSection = el('section', 'drawer-section');
+  totSection.appendChild(el('h2', 'drawer-section-title', 'Totais da sessão'));
+  const grid = el('div', 'drawer-totals');
+  const rows = [
+    ['input', numFmt.format(tokens.input || 0)],
+    ['output', numFmt.format(tokens.output || 0)],
+    ['reasoning', numFmt.format(tokens.reasoning || 0)],
+    ['cache read', numFmt.format(tokens.cacheRead || 0)],
+    ['cache write', numFmt.format(tokens.cacheWrite || 0)],
+    ['total', numFmt.format(tokens.total || 0)],
+    ['custo', costFmt.format(tokens.cost || 0)],
+  ];
+  for (const [label, value] of rows) {
+    const line = el('div', 'drawer-total-line');
+    line.appendChild(el('span', 'drawer-total-label', label));
+    line.appendChild(el('span', 'drawer-total-value', value));
+    grid.appendChild(line);
+  }
+  totSection.appendChild(grid);
+  body.appendChild(totSection);
+
+  drawer.appendChild(body);
+
+  // Visibilidade dos toggles só pode ser decidida com o conteúdo já no DOM
+  // (elementos detached não têm layout). Step já expandido mantém o botão.
+  for (const block of drawer.querySelectorAll('.drawer-think')) {
+    const btn = block.nextElementSibling;
+    if (!btn || !btn.classList.contains('drawer-think-toggle')) continue;
+    const isOpen = block.classList.contains('open');
+    btn.hidden = !isOpen && block.scrollHeight <= block.clientHeight + 2;
+  }
+}
+
+function openDrawer(agent) {
+  const cur = currentAgent(agent.id) || agent;
+  drawerLastFocus = document.activeElement;
+  drawerAgentId = cur.id;
+  drawerSig = insightsSig(cur);
+  drawerOpenSteps.clear();
+  renderDrawer(cur);
+  drawer.classList.add('open');
+  drawer.setAttribute('aria-hidden', 'false');
+  const closeBtn = drawer.querySelector('.drawer-close');
+  if (closeBtn) closeBtn.focus();
+}
+
+// Re-render só quando o payload do agente aberto muda; mantém scroll
+// no fundo se o usuário já estava no fim (auto-scroll condicional).
+function syncDrawer(agent) {
+  if (drawerAgentId === null || agent.id !== drawerAgentId) return;
+  const sig = insightsSig(agent);
+  if (sig === drawerSig) return;
+  drawerSig = sig;
+  const body = drawer.querySelector('.drawer-body');
+  const nearBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight < 24 : true;
+  const prevTop = body ? body.scrollTop : 0;
+  renderDrawer(agent);
+  const nb = drawer.querySelector('.drawer-body');
+  if (!nb) return;
+  nb.scrollTop = nearBottom ? nb.scrollHeight : prevTop;
+}
+
 function createCard(agent) {
   const card = document.createElement('div');
   card.className = 'card';
@@ -121,6 +323,12 @@ function createCard(agent) {
     renderHistorico(refs, agent.id);
     card.classList.toggle('expanded');
   });
+  // Clique no corpo do card abre/fecha o drawer (o botão 🕘 é excluído).
+  card.addEventListener('click', (e) => {
+    if (e.target.closest('.card-hist-btn')) return;
+    if (drawerAgentId === agent.id) closeDrawer();
+    else openDrawer(agent);
+  });
   return refs;
 }
 
@@ -150,11 +358,13 @@ function updateAgent(agent) {
   view.updateAgent(agent);
   node.parts.speed = SPEED[agent.status] || 1;
   updateCard(node.refs, agent);
+  syncDrawer(agent);
 }
 
 function removeAgent(id) {
   const node = nodes.get(id);
   if (!node) return;
+  if (drawerAgentId === id) closeDrawer();
   view.removeAgent(id);
   node.refs.card.remove();
   nodes.delete(id);
@@ -242,6 +452,9 @@ function loop() {
 }
 
 window.addEventListener('resize', resize);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && drawerAgentId !== null) closeDrawer();
+});
 resize();
 connect();
 loop();
