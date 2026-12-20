@@ -445,3 +445,102 @@ canvas#scene:active { cursor: grabbing; }
 .drawer-total-strong .drawer-total-value { font-size: 13px; }
 .drawer-total-label { color: var(--text-dim); }
 .drawer-total-value { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* ---------- HUD de consumo do PC ---------- */
+/* Terceira linha do header .hud: chips + botão de expansão + gráfico (colapsável). */
+.hud-metrics {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+.hud-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hud-chip { text-transform: none; }
+.hud-chip .dot { background: var(--hud-series, var(--idle)); }
+.hud-cpu { --hud-series: var(--working); }
+.hud-gpu { --hud-series: var(--done); }
+.hud-ram { --hud-series: var(--thinking); }
+.hud-vram { --hud-series: var(--idle); }
+.hud-chip-text { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; }
+.hud-chip-label { color: var(--text-dim); }
+.hud-chip-value {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+/* Hover: só elevação de fundo (chips não são clicáveis) */
+.hud-chip { transition: background 0.15s ease; }
+.hud-chip:hover { background: rgba(255, 255, 255, 0.14); }
+/* Estado carregando: pulso sutil de opacidade (sem animar os números) */
+.hud-chip.hud-loading .hud-chip-value { animation: hud-pulse 1.6s ease-in-out infinite; }
+@keyframes hud-pulse { 50% { opacity: 0.45; } }
+/* Estado indisponível (GPU/VRAM neutro) */
+.hud-chip.hud-na .dot { background: var(--idle); }
+.hud-chip.hud-na .hud-chip-value { color: var(--text-dim); font-weight: 400; }
+/* Estado erro (coleta falhou desde o início) */
+.hud-chip.hud-error .dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
+.hud-chip.hud-error .hud-chip-value { color: var(--text-dim); }
+
+.hud-expand-btn {
+  margin-left: 2px;
+  flex-shrink: 0;
+  min-width: 32px;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  padding: 4px 8px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-dim);
+  cursor: pointer;
+  border-radius: 6px;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.hud-expand-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
+
+.hud-chart {
+  max-width: 100%;
+  overflow: hidden;
+  max-height: 0;
+  opacity: 0;
+  transition: max-height 0.25s ease, opacity 0.25s ease;
+}
+.hud-chart.hud-open { max-height: 220px; opacity: 1; }
+.hud-chart-canvas-wrap { position: relative; }
+#hud-chart-canvas { display: block; width: 100%; height: 90px; }
+.hud-chart-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(30, 25, 45, 0.6);
+}
+.hud-chart-empty[hidden] { display: none; }
+.hud-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 6px 2px 2px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.hud-chart-legend .sw { width: 8px; height: 8px; }
+.sw-hud-cpu { background: var(--working); }
+.sw-hud-gpu { background: var(--done); }
+.sw-hud-ram { background: var(--thinking); }
+.sw-hud-vram { background: var(--idle); }
+
+/* Estreito: gráfico com altura menor (80px) */
+@media (max-width: 639px) {
+  #hud-chart-canvas { height: 80px; }
+}

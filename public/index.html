@@ -16,6 +16,39 @@
       <span id="conn-dot" class="dot dot-off"></span>
       <span id="conn-text">desconectado</span>
     </div>
+    <div class="hud-metrics" id="hud-metrics">
+      <div class="hud-chips">
+        <span class="drawer-chip hud-chip hud-cpu" id="chip-cpu" title="CPU — uso atual">
+          <span class="dot"></span>
+          <span class="hud-chip-text"><span class="hud-chip-label">CPU</span> <span class="hud-chip-value">—</span></span>
+        </span>
+        <span class="drawer-chip hud-chip hud-gpu" id="chip-gpu" title="GPU — aguardando métricas">
+          <span class="dot"></span>
+          <span class="hud-chip-text"><span class="hud-chip-label">GPU</span> <span class="hud-chip-value">—</span></span>
+        </span>
+        <span class="drawer-chip hud-chip hud-ram" id="chip-ram" title="RAM — aguardando métricas">
+          <span class="dot"></span>
+          <span class="hud-chip-text"><span class="hud-chip-label">RAM</span> <span class="hud-chip-value">—</span></span>
+        </span>
+        <span class="drawer-chip hud-chip hud-vram" id="chip-vram" title="VRAM — aguardando métricas">
+          <span class="dot"></span>
+          <span class="hud-chip-text"><span class="hud-chip-label">VRAM</span> <span class="hud-chip-value">—</span></span>
+        </span>
+        <button class="hud-expand-btn" id="hud-expand-btn" type="button" aria-expanded="false" aria-controls="hud-chart" aria-label="Mostrar/ocultar gráfico de uso do PC" title="Mostrar/ocultar gráfico de uso do PC">▾</button>
+      </div>
+      <div class="hud-chart" id="hud-chart">
+        <div class="hud-chart-canvas-wrap">
+          <canvas id="hud-chart-canvas" aria-hidden="true"></canvas>
+          <div class="hud-chart-empty drawer-empty" id="hud-chart-empty">coletando histórico…</div>
+        </div>
+        <div class="hud-chart-legend" aria-hidden="true">
+          <span class="lg"><i class="sw sw-hud-cpu"></i> CPU</span>
+          <span class="lg"><i class="sw sw-hud-gpu"></i> GPU</span>
+          <span class="lg"><i class="sw sw-hud-ram"></i> RAM</span>
+          <span class="lg"><i class="sw sw-hud-vram"></i> VRAM</span>
+        </div>
+      </div>
+    </div>
   </header>
 
   <main class="stage">
