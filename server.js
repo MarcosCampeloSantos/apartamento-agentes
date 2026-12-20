@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const readline = require('readline');
 const { spawn } = require('child_process');
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
@@ -199,20 +200,34 @@ const SYS_POLL_MS = 2000;
 const SYS_HISTORY_INTERVAL_MS = 5000;
 const SYS_HISTORY_MAX = 60;
 const SYS_SPAWN_TIMEOUT_MS = 5000;
+const SYS_WORKER_RESPAWN_MS = 5000;      // backoff base p/ respawn do worker
+const SYS_WORKER_RESPAWN_MAX_MS = 20000; // teto do backoff em quedas rápidas seguidas
+const SYS_WORKER_STALE_MS = 30000;       // worker sem emitir linha por 30 s => restart
 
-// 1 chamada PowerShell por ciclo devolve RAM + CPU + GPU em JSON (1 linha).
+// Worker PowerShell longevo: UM powershell.exe para o server inteiro; seu
+// loop emite RAM + CPU + GPU em JSON (1 linha comprimida) a cada 2 s.
+// Compatível com PowerShell 5.1 (sem ??/ternário; sintaxe simples).
 // GPU: caminho do nvidia-smi detectado uma vez no boot e embutido no script.
-function buildSystemScript(nvidiaSmi) {
+function buildWorkerScript(nvidiaSmi) {
   const smiRef = nvidiaSmi
     ? `& "${String(nvidiaSmi).replace(/"/g, '')}" --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null`
     : '$null';
-  return [
-    `$ErrorActionPreference='SilentlyContinue'`,
+  const body = [
     `$o=Get-CimInstance Win32_OperatingSystem`,
     `$cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average`,
     `$gpu=$null;$l=$(${smiRef}) | Select-Object -First 1`,
     `if($l){$p=$l -split ',';if($p.Count -ge 4){$gpu=@{name=$p[0].Trim();pct=$p[1];usedMB=$p[2];totalMB=$p[3]}}}`,
-    `@{ramTotalKB=[long]$o.TotalVisibleMemorySize;ramFreeKB=[long]$o.FreePhysicalMemory;cpuPct=$cpu;gpu=$gpu} | ConvertTo-Json -Compress`,
+    `$json=@{ramTotalKB=[long]$o.TotalVisibleMemorySize;ramFreeKB=[long]$o.FreePhysicalMemory;cpuPct=$cpu;gpu=$gpu} | ConvertTo-Json -Compress`,
+    // Console.Out (AutoFlush) com try/catch: se o pipe quebrar (Node morto),
+    // o método lança e o worker sai — não vira loop quente em pipe fechado.
+    `try{[Console]::Out.WriteLine($json)}catch{exit}`,
+    `Start-Sleep -Seconds 2`,
+  ].join(';');
+  return [
+    `$ErrorActionPreference='SilentlyContinue'`,
+    // UTF-8 sem BOM na saída (evita \uFEFF na 1ª linha lida pelo Node).
+    `[Console]::OutputEncoding=(New-Object System.Text.UTF8Encoding($false))`,
+    `while($true){${body}}`,
   ].join(';');
 }
 
@@ -289,64 +304,114 @@ function resolveNvidiaSmi() {
   });
 }
 
-let sysCollecting = false;
+function powershellExe() {
+  return process.env.SystemRoot
+    ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    : 'powershell.exe';
+}
 
-function collectSystem(smiPath) {
-  if (sysCollecting) return; // ciclo anterior ainda rodando — não sobrepõe
-  sysCollecting = true;
-  const script = buildSystemScript(smiPath);
-  let child;
+// ---------- ciclo de vida do worker ----------
+// Um único powershell.exe por processo Node: nada de spawn por ciclo de 2 s.
+// Se o worker morrer, respawn com backoff (5 s; até 20 s em quedas rápidas
+// seguidas) e watchdog para worker travado. Nunca dobra worker.
+let sysWorker = null;            // child atual (null = parado)
+let sysWorkerStopping = false;   // parada limpa pedida: não respawnar
+let sysWorkerRespawnTimer = null;
+let sysWorkerLastLineAt = 0;     // watchdog anti-travamento
+let sysWorkerFastFails = 0;      // quedas <10 s após spawn seguidas => backoff
+
+// Mesma alimentação do coletor antigo: snapshot + 1º sample + history.
+function handleSystemLine(line) {
+  const clean = String(line).replace(/^\uFEFF/, '').trim();
+  if (!clean) return;
+  let raw;
   try {
-    child = spawn(process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
+    raw = JSON.parse(clean);
   } catch (err) {
-    sysCollecting = false;
-    onSystemCollectError(new Error(`spawn: ${err.message}`));
+    onSystemCollectError(err); // saída não-JSON (banner/erro): loga 1x/min, segue vivo
     return;
   }
-  let stdout = '';
-  let settled = false;
-  const timer = setTimeout(() => {
-    if (settled) return;
-    settled = true;
-    try { child.kill(); } catch { /* já morto */ }
-    sysCollecting = false;
-    onSystemCollectError(new Error('timeout de spawn (5 s)'));
-  }, SYS_SPAWN_TIMEOUT_MS);
-  child.stdout.on('data', (d) => { stdout += d; });
-  child.on('error', (err) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    sysCollecting = false;
-    onSystemCollectError(err);
+  const snap = buildSnapshot(raw);
+  sysState.snapshot = snap;
+  if (sysState.resolveFirstSample) {
+    sysState.resolveFirstSample(snap);
+    sysState.resolveFirstSample = null;
+  }
+  // history: ponto a cada >=5 s, máx. 60 (janela ~5 min)
+  const now = Date.now();
+  if (now - sysState.lastHistoryTs >= SYS_HISTORY_INTERVAL_MS) {
+    sysState.lastHistoryTs = now;
+    sysState.history.push({ ts: snap.ts, cpu: { pct: snap.cpu.pct }, gpu: { ...snap.gpu }, ram: { ...snap.ram } });
+    if (sysState.history.length > SYS_HISTORY_MAX) sysState.history.splice(0, sysState.history.length - SYS_HISTORY_MAX);
+  }
+}
+
+function scheduleSysWorkerRespawn() {
+  if (sysWorkerStopping || sysWorkerRespawnTimer) return;
+  // Queda rápida seguida aumenta o backoff (5 s, 10 s, 15 s, 20 s = teto).
+  const delay = sysWorkerFastFails > 0
+    ? Math.min(SYS_WORKER_RESPAWN_MS * sysWorkerFastFails, SYS_WORKER_RESPAWN_MAX_MS)
+    : SYS_WORKER_RESPAWN_MS;
+  console.error(`[system] worker PowerShell saiu — respawn em ${delay / 1000} s`);
+  sysWorkerRespawnTimer = setTimeout(() => {
+    sysWorkerRespawnTimer = null;
+    startSysWorker();
+  }, delay);
+}
+
+function startSysWorker() {
+  if (sysWorker || sysWorkerStopping || sysWorkerRespawnTimer) return; // nunca duplica
+  let child;
+  try {
+    child = spawn(powershellExe(),
+      ['-NoProfile', '-NonInteractive', '-Command', buildWorkerScript(nvidiaSmiPath)],
+      { windowsHide: true });
+  } catch (err) {
+    onSystemCollectError(new Error(`spawn: ${err.message}`));
+    scheduleSysWorkerRespawn();
+    return;
+  }
+  sysWorker = child;
+  sysWorkerLastLineAt = Date.now();
+  const spawnedAt = Date.now();
+  // crlfDelay:Infinity trata \r\n como 1 terminador mesmo se o chunk do pipe
+  // dividir \r e \n (stdout do worker é CRLF) — nunca gera linha fantasma.
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (l) => {
+    sysWorkerLastLineAt = Date.now();
+    handleSystemLine(l);
   });
+  child.stdout.on('error', (err) => onSystemCollectError(err));
+  child.on('error', (err) => onSystemCollectError(err));
   child.on('close', () => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    sysCollecting = false;
-    let raw = null;
-    try {
-      const line = stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop();
-      if (line) raw = JSON.parse(line);
-    } catch (err) {
-      onSystemCollectError(err);
-    }
-    if (!raw) return; // erro já logado acima
-    const snap = buildSnapshot(raw);
-    sysState.snapshot = snap;
-    if (sysState.resolveFirstSample) {
-      sysState.resolveFirstSample(snap);
-      sysState.resolveFirstSample = null;
-    }
-    // history: ponto a cada >=5 s, máx. 60 (janela ~5 min)
-    const now = Date.now();
-    if (now - sysState.lastHistoryTs >= SYS_HISTORY_INTERVAL_MS) {
-      sysState.lastHistoryTs = now;
-      sysState.history.push({ ts: snap.ts, cpu: { pct: snap.cpu.pct }, gpu: { ...snap.gpu }, ram: { ...snap.ram } });
-      if (sysState.history.length > SYS_HISTORY_MAX) sysState.history.splice(0, sysState.history.length - SYS_HISTORY_MAX);
-    }
+    try { rl.close(); } catch { /* já fechado */ }
+    if (sysWorker !== child) return; // substituído/parado — ignora close órfão
+    sysWorker = null;
+    if (sysWorkerStopping) return;
+    sysWorkerFastFails = Date.now() - spawnedAt < 10000 ? sysWorkerFastFails + 1 : 0;
+    scheduleSysWorkerRespawn();
+  });
+}
+
+function stopSysWorker() {
+  sysWorkerStopping = true;
+  if (sysWorkerRespawnTimer) {
+    clearTimeout(sysWorkerRespawnTimer);
+    sysWorkerRespawnTimer = null;
+  }
+  const w = sysWorker;
+  sysWorker = null;
+  if (w) {
+    try { w.kill(); } catch { /* já morto */ }
+  }
+}
+
+// Garante que o worker morra junto em parada normal (Ctrl+C / kill).
+process.on('exit', stopSysWorker);
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    stopSysWorker();
+    process.exit(0);
   });
 }
 
@@ -367,8 +432,15 @@ function startSystemMetrics() {
   resolveNvidiaSmi().then((p) => {
     nvidiaSmiPath = p;
     if (!p) logSysError('gpu', new Error('nvidia-smi não encontrado no boot — gpu.available=false'));
-    collectSystem(p); // primeiro ciclo imediato
-    setInterval(() => collectSystem(nvidiaSmiPath), SYS_POLL_MS);
+    startSysWorker(); // worker único; 1ª linha sai em ~1-2 s do boot do PS
+    // watchdog: linha parada > 30 s => worker travado, kill (close faz respawn)
+    const watchdog = setInterval(() => {
+      if (sysWorker && Date.now() - sysWorkerLastLineAt > SYS_WORKER_STALE_MS) {
+        onSystemCollectError(new Error(`worker mudo > ${SYS_WORKER_STALE_MS / 1000} s — reiniciando`));
+        try { sysWorker.kill(); } catch { /* já morto */ }
+      }
+    }, 10000);
+    watchdog.unref();
     // push a cada 2 s para clientes SSE conectados (sem history)
     setInterval(() => {
       // snapshot nunca carrega history — push periódico vai sem history
