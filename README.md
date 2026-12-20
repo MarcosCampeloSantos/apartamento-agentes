@@ -77,8 +77,8 @@ O cartão no apartamento reflete a mudança instantaneamente (SSE).
 Todos os agentes do site são **reais** (subagentes/custom agents do opencode em `~/.config/opencode/agents/`):
 
 ```
-Usuário ➔ Tech Lead (analisa e divide) ➔ Front-end ⇄ Back-end (executam e alinham integração)
-        ➔ QA (valida) ➔ [erro: retorna ao agente responsável] ➔ Tech Lead (consolida) ➔ Usuário
+Usuário ➔ Tech Lead (analisa, define contrato e divide) ➔ [DevOps se precisar preparar branch/ambiente] ➔ Front-end ⇄ Back-end (executam e alinham integração)
+        ➔ QA (valida) ➔ [reprovado: retorna ao responsável — máx. 3 ciclos] ➔ DevOps (Git, configs e entrega) ➔ Tech Lead (consolida) ➔ Usuário
 ```
 
 | Agente       | ID opencode   | Modo       | Papel                                                          |
@@ -86,7 +86,8 @@ Usuário ➔ Tech Lead (analisa e divide) ➔ Front-end ⇄ Back-end (executam e
 | `Tech Lead`  | `tech-lead`   | `primary`  | Orquestrador: ponto único de contato, divide, roteia, consolida; só entrega após "OK" do QA. O card do site espelha a **sessão primária ao vivo** (quem fala com o usuário); `tech-lead.md` também codifica o papel para runs assíncronos (`opencode run --agent tech-lead`) |
 | `Front-end`  | `front-end`   | `subagent` | Interface/usabilidade/responsividade; alinha contratos com Back-end |
 | `Back-end`   | `back-end`    | `subagent` | Regras de negócio, APIs, banco, segurança, performance; alinha contratos com Front-end |
-| `QA`         | `qa`          | `subagent` | Valida 100% das premissas; devolve retrabalho **direto** ao responsável; aprova ao Tech Lead |
+| `QA`         | `qa`          | `all`     | Valida 100% das premissas; devolve retrabalho **direto** ao responsável; aprova ao **DevOps**, que handoffa ao Tech Lead |
+| `DevOps`     | `devops`      | `all`     | Git/branches (`feat/...`, `fix/...`), configs e ambiente sem segredos versionados; após aprovação do QA: diff final, Conventional Commits, PR/merge; ações destrutivas/produção só com autorização do usuário via TL |
 
 Regras de roteamento embutidas nas defs:
 
@@ -94,6 +95,8 @@ Regras de roteamento embutidas nas defs:
 - **Front-end ⇄ Back-end** alinham contratos diretamente: cada um pode consultar o outro como subagente aninhado e/ou registrar o acordo em `docs/contrato-api.md`
 - **QA** não corrige (deny `edit`); devolve retrabalho lançando o agente responsável diretamente (sem passar pelo Tech Lead)
 - **QA** só aprova ao Tech Lead com tudo validado
+- **DevOps** é acionado pelo Tech Lead para preparar branch/ambiente **antes** das pontas e, **após** aprovação do QA, organiza Git/configs e entrega ao Tech Lead no formato: (1) branch/commits preparados, (2) configs alterados ou variáveis necessárias, (3) comandos pendentes para o usuário
+- **DevOps** não executa ações destrutivas/irreversíveis (`push --force`, excluir branch principal, produção) sem autorização explícita do usuário via Tech Lead
 
 ### Governança e autonomia (regras dos 4 agentes)
 
@@ -112,10 +115,10 @@ opencode run --agent tech-lead --dir <projeto> "<escopo do usuário>"
 
 **Todo agente exibido no site espelha um agente real do opencode.** Um processo separado lê o banco de sessões (`~/.local/share/opencode/opencode.db`, tabelas `session`/`part`) e atualiza os cards sozinho (a cada 3s):
 
-| Agente        | Fonte no opencode                                             | Mapeamento                                       |
-| ------------- | ------------------------------------------------------------- | ------------------------------------------------ |
-| `opencode`    | última atividade de qualquer sessão (`part`)                  | `reasoning` → `thinking`; `tool` → `working`; quieto >25s → `idle` |
-| `Auditor CSS` | sessão mais recente com `session.agent = auditor-css`         | idem, por sessão; concluída → `done`             |
+| Agente                    | Fonte no opencode                                                        | Mapeamento                                                                 |
+| ------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `Tech Lead`               | sessão global mais ativa (`build`/`plan`/`tech-lead`)                       | `reasoning` → `thinking`; `tool` → `working`; quieto >10s → `idle`; concluída → `done` |
+| `Front-end`, `Back-end`, `QA` | sessão mais recente com `session.agent = <id opencode>`                 | idem, por sessão                                                            |
 
 ```
 node bridge.js   # rode em paralelo ao server.js
@@ -145,4 +148,9 @@ data/agents.json     # estado persistido
 
 ## Layout
 
-São 9 mesas em grade 3×3. Agentes preenchem os slots em ordem de criação. Arraste com o mouse para orbitar a câmera (scroll = zoom); os cartões acompanham cada mesa via projeção da câmera.
+9 mesas em 3 fileiras (2 de trabalho + 1 reserva); agentes preenchem os slots em ordem de criação. Lounge ao sul: sofá voltado para a área de trabalho, tapete e abajur; paredes com duas janelas (norte e oeste) e quadros; plantas nos cantos. Arraste com o mouse para orbitar a câmera (scroll = zoom); os cartões acompanham cada mesa via projeção da câmera.
+
+## Recursos do frontend
+
+- Indicador de conexão no HUD (bolinha + "conectado" / "reconectando…"); a cada (re)conexão do SSE o frontend **ressincroniza** o estado completo via `GET /api/agents`
+- **Histórico de tarefas por agente**: botão 🕘 no cartão expande um painel com as últimas 8 transições de tarefa (com hora local); persistido em `localStorage` (`apartamento-historico`)
