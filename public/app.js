@@ -70,7 +70,6 @@ function renderHistorico(refs, id) {
   }
 }
 
-/* ---------- Drawer lateral: raciocínio do agente ---------- */
 const drawer = document.createElement('aside');
 drawer.className = 'drawer';
 drawer.setAttribute('role', 'dialog');
@@ -100,7 +99,6 @@ function horaLocal(ts) {
   return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-// Assinatura leve do conteúdo do drawer: só re-renderiza quando o payload muda.
 function insightsSig(agent) {
   try { return JSON.stringify(agent.insights || null); } catch { return ''; }
 }
@@ -166,16 +164,57 @@ function drawerStepEl(step, agentId) {
   return wrap;
 }
 
+function buildTotalsSection(tokens) {
+  const totSection = el('section', 'drawer-section');
+  totSection.appendChild(el('h2', 'drawer-section-title', 'Totais da sessão'));
+  const grid = el('div', 'drawer-totals');
+  const detail = [
+    ['input', numFmt.format(tokens.input || 0)],
+    ['output', numFmt.format(tokens.output || 0)],
+    ['reasoning', numFmt.format(tokens.reasoning || 0)],
+    ['cache read', numFmt.format(tokens.cacheRead || 0)],
+    ['cache write', numFmt.format(tokens.cacheWrite || 0)],
+  ];
+  for (const [label, value] of detail) {
+    const line = el('div', 'drawer-total-line');
+    line.appendChild(el('span', 'drawer-total-label', label));
+    line.appendChild(el('span', 'drawer-total-value', value));
+    grid.appendChild(line);
+  }
+  const summary = [
+    ['total', numFmt.format(tokens.total || 0)],
+    ['custo', costFmt.format(tokens.cost || 0)],
+  ];
+  for (const [label, value] of summary) {
+    const line = el('div', 'drawer-total-line drawer-total-strong');
+    line.appendChild(el('span', 'drawer-total-label', label));
+    line.appendChild(el('span', 'drawer-total-value', value));
+    grid.appendChild(line);
+  }
+  totSection.appendChild(grid);
+  return totSection;
+}
+
+function buildReasonSection(steps, agentId) {
+  const rcSection = el('section', 'drawer-section');
+  rcSection.appendChild(el('h2', 'drawer-section-title', 'Raciocínio'));
+  if (!steps.length) {
+    rcSection.appendChild(el('div', 'drawer-empty', 'Sem dados de raciocínio para esta sessão'));
+  } else {
+    for (const step of steps) rcSection.appendChild(drawerStepEl(step, agentId));
+  }
+  return rcSection;
+}
+
 function renderDrawer(agent) {
   const insights = agent.insights && typeof agent.insights === 'object' ? agent.insights : null;
   const tokens = (insights && insights.tokens) || {};
   const steps = insights && Array.isArray(insights.steps)
-    ? [...insights.steps].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')))
+    ? [...insights.steps].sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')))
     : [];
 
   drawer.textContent = '';
 
-  // Header: emoji, nome, chip de status, fechar
   const head = el('div', 'drawer-head');
   head.appendChild(el('div', 'drawer-emoji', agent.emoji || '🤖'));
   const names = el('div', 'drawer-names');
@@ -198,43 +237,10 @@ function renderDrawer(agent) {
   drawer.appendChild(el('div', 'drawer-title', (insights && insights.title) || 'Sem sessão ativa'));
 
   const body = el('div', 'drawer-body');
-
-  // Seção Raciocínio (steps em ordem cronológica)
-  const rcSection = el('section', 'drawer-section');
-  rcSection.appendChild(el('h2', 'drawer-section-title', 'Raciocínio'));
-  if (!steps.length) {
-    rcSection.appendChild(el('div', 'drawer-empty', 'Sem dados de raciocínio para esta sessão'));
-  } else {
-    for (const step of steps) rcSection.appendChild(drawerStepEl(step, agent.id));
-  }
-  body.appendChild(rcSection);
-
-  // Seção Totais da sessão
-  const totSection = el('section', 'drawer-section');
-  totSection.appendChild(el('h2', 'drawer-section-title', 'Totais da sessão'));
-  const grid = el('div', 'drawer-totals');
-  const rows = [
-    ['input', numFmt.format(tokens.input || 0)],
-    ['output', numFmt.format(tokens.output || 0)],
-    ['reasoning', numFmt.format(tokens.reasoning || 0)],
-    ['cache read', numFmt.format(tokens.cacheRead || 0)],
-    ['cache write', numFmt.format(tokens.cacheWrite || 0)],
-    ['total', numFmt.format(tokens.total || 0)],
-    ['custo', costFmt.format(tokens.cost || 0)],
-  ];
-  for (const [label, value] of rows) {
-    const line = el('div', 'drawer-total-line');
-    line.appendChild(el('span', 'drawer-total-label', label));
-    line.appendChild(el('span', 'drawer-total-value', value));
-    grid.appendChild(line);
-  }
-  totSection.appendChild(grid);
-  body.appendChild(totSection);
-
+  body.appendChild(buildTotalsSection(tokens));
+  body.appendChild(buildReasonSection(steps, agent.id));
   drawer.appendChild(body);
 
-  // Visibilidade dos toggles só pode ser decidida com o conteúdo já no DOM
-  // (elementos detached não têm layout). Step já expandido mantém o botão.
   for (const block of drawer.querySelectorAll('.drawer-think')) {
     const btn = block.nextElementSibling;
     if (!btn || !btn.classList.contains('drawer-think-toggle')) continue;
@@ -256,20 +262,18 @@ function openDrawer(agent) {
   if (closeBtn) closeBtn.focus();
 }
 
-// Re-render só quando o payload do agente aberto muda; mantém scroll
-// no fundo se o usuário já estava no fim (auto-scroll condicional).
 function syncDrawer(agent) {
   if (drawerAgentId === null || agent.id !== drawerAgentId) return;
   const sig = insightsSig(agent);
   if (sig === drawerSig) return;
   drawerSig = sig;
   const body = drawer.querySelector('.drawer-body');
-  const nearBottom = body ? body.scrollHeight - body.scrollTop - body.clientHeight < 24 : true;
+  const nearTop = body ? body.scrollTop < 24 : true;
   const prevTop = body ? body.scrollTop : 0;
   renderDrawer(agent);
   const nb = drawer.querySelector('.drawer-body');
   if (!nb) return;
-  nb.scrollTop = nearBottom ? nb.scrollHeight : prevTop;
+  nb.scrollTop = nearTop ? 0 : prevTop;
 }
 
 function createCard(agent) {
@@ -281,6 +285,7 @@ function createCard(agent) {
   const emoji = document.createElement('div');
   emoji.className = 'card-emoji';
   const names = document.createElement('div');
+  names.className = 'card-names';
   const nameEl = document.createElement('div');
   nameEl.className = 'card-name';
   const roleEl = document.createElement('div');
@@ -315,7 +320,9 @@ function createCard(agent) {
 
   card.append(head, status, task, histEl, bar);
   overlay.appendChild(card);
-  const refs = { card, emoji, nameEl, roleEl, statusLabel, task, fill, histBtn, histEl };
+  const refs = { card, emoji, nameEl, roleEl, statusLabel, task, fill, histBtn, histEl, hover: false };
+  card.addEventListener('mouseenter', () => { refs.hover = true; });
+  card.addEventListener('mouseleave', () => { refs.hover = false; });
   if (expanded.has(agent.id)) card.classList.add('expanded');
   histBtn.addEventListener('click', () => {
     if (expanded.has(agent.id)) expanded.delete(agent.id);
@@ -323,7 +330,6 @@ function createCard(agent) {
     renderHistorico(refs, agent.id);
     card.classList.toggle('expanded');
   });
-  // Clique no corpo do card abre/fecha o drawer (o botão 🕘 é excluído).
   card.addEventListener('click', (e) => {
     if (e.target.closest('.card-hist-btn')) return;
     if (drawerAgentId === agent.id) closeDrawer();
@@ -336,9 +342,12 @@ function updateCard(refs, agent) {
   refs.card.className = 'card st-' + agent.status;
   refs.emoji.textContent = agent.emoji || '🤖';
   refs.nameEl.textContent = agent.name;
+  refs.nameEl.title = agent.name || '';
   refs.roleEl.textContent = agent.role || '';
+  refs.roleEl.title = agent.role || '';
   refs.statusLabel.textContent = STATUS_PT[agent.status] || agent.status;
   refs.task.textContent = agent.task || 'Sem tarefa no momento';
+  refs.task.title = agent.task || '';
   refs.fill.style.width = (agent.progress || 0) + '%';
   if (refs.card.classList.contains('expanded')) renderHistorico(refs, agent.id);
 }
@@ -377,8 +386,6 @@ function layoutCards() {
     const node = nodes.get(agent.id);
     if (!node) return;
     const p = node.parts.group.position;
-    // anchor por nó (scene3d.js) corrige a mesa executiva rotacionada 45°;
-    // ANCHOR fixo fica como fallback para mesas normais.
     const a = node.parts.anchor || ANCHOR;
     const sx = p.x + a.x;
     const sy = p.y + a.y;
@@ -386,7 +393,7 @@ function layoutCards() {
     const v = view.toScreen(sx, sy, sz, rect);
     node.refs.card.style.transform =
       'translate(-50%, -100%) translate(' + v.x + 'px, ' + (v.y - 14) + 'px)';
-    node.refs.card.style.zIndex = String(100 + i);
+    node.refs.card.style.zIndex = String(100 + i + (node.refs.hover ? 200 : 0));
   });
 }
 
