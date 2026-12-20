@@ -358,7 +358,8 @@ function buildExecutiveFurniture(g) {
     g.add(leg);
   }
 
-  // Monitor ultrawide (item de distinction) voltado para a câmera/sala.
+  // Monitor ultrawide (item de distinction) com a tela voltada para o robô
+  // (θ local ≈ 2.29 rad; após os 45° do grupo, a traseira fica para a câmera/sala).
   const mon = new THREE.Group();
   const shell = box(1.05, 0.36, 0.05, 0x14141c, { roughness: 0.35 });
   shell.position.y = 1.1;
@@ -374,12 +375,15 @@ function buildExecutiveFurniture(g) {
   base.position.y = 0.81;
   mon.add(shell, screen, stand, base);
   mon.position.set(-0.35, 0, -0.28);
-  mon.rotation.y = -0.2;
+  // Tela voltada para o robô: vetor tela→robô ≈ (0.7, -0.62) ⇒ θ ≈ 2.29 rad (espaço local).
+  mon.rotation.y = 2.29;
   g.add(mon);
 
   const kbd = box(0.56, 0.035, 0.21, 0x2f2f3e, { roughness: 0.5 });
   kbd.position.set(0.45, 0.815, -0.4);
-  kbd.rotation.y = -0.2;
+  // Eixo longo do teclado ⟂ ao eixo teclado→robô (-2.94 rad), mantendo o teclado
+  // sobre o tampo (paralelo a 2.29 rad o transbordaria 18 cm da borda norte).
+  kbd.rotation.y = -2.94;
   kbd.castShadow = true;
   g.add(kbd);
 
@@ -450,12 +454,16 @@ function buildStandardFurniture(g) {
   base.position.y = 0.79;
   mon.add(shell, screen, stand, base);
   mon.position.set(-0.35, 0, -0.25);
-  mon.rotation.y = Math.PI / 4;
+  // Tela voltada ao robô (dot(normal, dir→robô) ≈ 0.87) e oculta da câmera default
+  // (8.6, 8.6): θ = 2.84 rad ⇒ dot(normal, dir→câmera) < 0 em todos os SLOTS (pior ≈ −0.20).
+  mon.rotation.y = 2.84;
   g.add(mon);
 
   const kbd = box(0.52, 0.035, 0.2, 0x3a3a4e, { roughness: 0.5 });
   kbd.position.set(0.4, 0.8, -0.2);
-  kbd.rotation.y = 0.35;
+  // Teclado paralelo à tela (mesma orientação θ = 2.84, voltada ao robô) — AABB
+  // z ∈ [−0.37, −0.03] cabe inteira no tampo (sem transbordo da borda norte).
+  kbd.rotation.y = 2.84;
   kbd.castShadow = true;
   g.add(kbd);
 
