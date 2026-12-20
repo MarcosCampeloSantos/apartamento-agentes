@@ -10,9 +10,9 @@ export const STATUS_HEX = {
 };
 
 const SLOTS = [
-  [-3.1, -2.3], [0, -2.3], [3.1, -2.3],
-  [-3.1, 0.1], [0, 0.1], [3.1, 0.1],
-  [-3.1, 2.5], [0, 2.5], [3.1, 2.5],
+  [-3.1, -2.4], [0, -2.4], [3.1, -2.4],
+  [-3.1, -0.1], [0, -0.1], [3.1, -0.1],
+  [-3.1, 2.0], [0, 2.0], [3.1, 2.0],
 ];
 
 function floorTexture() {
@@ -104,6 +104,46 @@ const box = (w, h, d, color, opts) =>
     new THREE.MeshStandardMaterial(Object.assign({ color, roughness: 0.7 }, opts))
   );
 
+function paintingTexture(i) {
+  const c = document.createElement('canvas');
+  c.width = 96;
+  c.height = 128;
+  const g = c.getContext('2d');
+  const palettes = [
+    ['#2b3a67', '#f4a261', '#e76f51', '#8ab17d'],
+    ['#5f4b8b', '#f2e8cf', '#bc4749', '#6d5a8f'],
+    ['#1d3557', '#457b9d', '#a8dadc', '#e63946'],
+  ];
+  const pal = palettes[i % palettes.length];
+  g.fillStyle = pal[0];
+  g.fillRect(0, 0, 96, 128);
+  for (let k = 0; k < 6; k++) {
+    g.fillStyle = pal[1 + (k % (pal.length - 1))];
+    g.globalAlpha = 0.85;
+    const w = 18 + ((k * 31) % 48);
+    const h = 10 + ((k * 17) % 26);
+    g.fillRect(8 + ((k * 29) % 60), 8 + ((k * 41) % 96), w, h);
+  }
+  g.globalAlpha = 1;
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function addPainting(scene, x, y, z, w, h, rotY, i) {
+  const g = new THREE.Group();
+  const f = box(w, h, 0.06, 0x5d4e77, { roughness: 0.6 });
+  const art = new THREE.Mesh(
+    new THREE.PlaneGeometry(w - 0.12, h - 0.12),
+    new THREE.MeshBasicMaterial({ map: paintingTexture(i) })
+  );
+  art.position.z = 0.035;
+  g.add(f, art);
+  g.position.set(x, y, z);
+  g.rotation.y = rotY;
+  scene.add(g);
+}
+
 function buildRoom(scene) {
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(10, 8),
@@ -131,12 +171,27 @@ function buildRoom(scene) {
   win.position.set(0.8, 1.9, -3.95);
   scene.add(win);
 
+  const winWFrame = box(0.08, 1.6, 2.4, 0x5d4e77);
+  winWFrame.position.set(-4.96, 1.9, 1.6);
+  const winW = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.2, 1.4),
+    new THREE.MeshBasicMaterial({ map: windowTexture() })
+  );
+  winW.rotation.y = Math.PI / 2;
+  winW.position.set(-4.9, 1.9, 1.6);
+  scene.add(winWFrame, winW);
+
+  addPainting(scene, -3.4, 1.95, -3.96, 1.0, 1.3, 0, 0);
+  addPainting(scene, -1.7, 1.8, -3.96, 0.8, 0.8, 0, 1);
+  addPainting(scene, -4.96, 1.9, -1.4, 1.1, 1.4, Math.PI / 2, 2);
+  addPainting(scene, -4.96, 1.85, 3.3, 0.9, 1.1, Math.PI / 2, 3);
+
   const rug = new THREE.Mesh(
-    new THREE.PlaneGeometry(4.2, 2.6),
+    new THREE.PlaneGeometry(3.6, 2.2),
     new THREE.MeshBasicMaterial({ map: rugTexture(), transparent: true })
   );
   rug.rotation.x = -Math.PI / 2;
-  rug.position.set(0.4, 0.012, 2.1);
+  rug.position.set(0.3, 0.012, 2.9);
   scene.add(rug);
 
   const plant = (x, z, s) => {
@@ -166,6 +221,7 @@ function buildRoom(scene) {
   };
   plant(-4.4, 3.3, 1.3);
   plant(4.5, -3.3, 1);
+  plant(4.4, 3.2, 1.1);
 
   const sofa = new THREE.Group();
   const seat = box(1.7, 0.42, 0.75, 0x4f74d9);
@@ -178,8 +234,8 @@ function buildRoom(scene) {
   armR.position.x = 0.76;
   seat.castShadow = back.castShadow = true;
   sofa.add(seat, back, armL, armR);
-  sofa.position.set(-2.6, 0, 3.1);
-  sofa.rotation.y = 0.35;
+  sofa.position.set(0.3, 0, 3.35);
+  sofa.rotation.y = Math.PI;
   scene.add(sofa);
 
   const lamp = new THREE.Group();
@@ -201,7 +257,7 @@ function buildRoom(scene) {
   const bulb = new THREE.PointLight(0xffc478, 6, 5, 2);
   bulb.position.y = 1.45;
   lamp.add(pole, shade, bulb);
-  lamp.position.set(-1.3, 0, 3.4);
+  lamp.position.set(-1.7, 0, 3.3);
   scene.add(lamp);
 }
 function buildDesk(scene, status) {
@@ -246,7 +302,7 @@ function buildDesk(scene, status) {
   cseat.position.y = 0.46;
   cseat.castShadow = true;
   const cback = box(0.46, 0.5, 0.07, 0x57467a);
-  cback.position.set(0, 0.75, 0.24);
+  cback.position.set(0, 0.75, -0.24);
   const cpost = box(0.07, 0.44, 0.07, 0x42345e);
   cpost.position.y = 0.22;
   const cfoot = box(0.4, 0.05, 0.4, 0x42345e);
