@@ -14,6 +14,7 @@ node server.js
 ```
 
 - Porta padrão: `3000` (customize com variável de ambiente `PORT`)
+- Variáveis dos agentes: `OPENCODE_AGENTS_DIR` (pasta de defs), `AGENTS_DATA_FILE` (caminho do agents.json) e `AGENT_SYNC_MS` (intervalo do sync, default 30000)
 - Abrir: http://localhost:3000
 - Sem dados salvos, o servidor sobe com 5 agentes de demonstração simulando trabalho
 - Desligar o simulador: `node server.js --no-sim`
@@ -54,9 +55,9 @@ O estado é persistido em `data/agents.json` (criado automaticamente).
 | Evento          | `data`                          | Quando                  |
 | --------------- | ------------------------------- | ----------------------- |
 | `init`          | array de todos os agentes       | conexão estabelecida    |
-| `agent:create`  | o agente criado                 | POST                    |
+| `agent:create`  | o agente criado                 | POST / sync automático  |
 | `agent:update`  | o agente atualizado             | PATCH/PUT/simulador     |
-| `agent:delete`  | `{ "id": "..." }`               | DELETE                  |
+| `agent:delete`  | `{ "id": "..." }`               | DELETE / sync automático |
 
 ## Plugando um agente real
 
@@ -128,16 +129,17 @@ node bridge.js   # rode em paralelo ao server.js
 
 Para qualquer agente novo exibido no apartamento:
 
-1. **Agente real**: crie `~/.config/opencode/agents/<id>.md` (frontmatter com `description`, `mode: subagent`, `permissions`; corpo = system prompt)
-2. **Registro no site**: `POST /api/agents` com `name` = nome de exibição
-3. **Bridge**: adicione `{ site: '<nome>', kind: 'byAgent', agent: '<id>' }` em `SOURCES` no topo do `bridge.js`
+1. **Agente real**: crie `~/.config/opencode/agents/<id>.md` (frontmatter com `description`, `mode`, `permissions`; corpo = system prompt)
+2. **Registro no site (automático)**: o server escaneia a pasta de defs a cada `AGENT_SYNC_MS` (default 30s) e cria um card para cada def; remover o def remove o card automático. Cards manuais (`POST /api/agents`) nunca são tocados, renomeados ou removidos pelo sync
+3. **Bridge (automático)**: as fontes de espelhamento são derivadas das mesmas defs — `mode: primary` espelha a sessão global; os demais espelham as sessões com `session.agent = <id>`. Sem edição manual de `SOURCES` no `bridge.js`
 4. **Execução**: `opencode run --agent <id> --dir <projeto> "<tarefa>"` — o card passa a mostrar a sessão real (título, ferramenta, raciocínio) ao vivo
 
 ## Estrutura
 
 ```
-server.js            # servidor HTTP, REST, SSE, persistência e simulador
+server.js            # servidor HTTP, REST, SSE, persistência, auto-sync e simulador
 bridge.js            # observador: lê atividade real e atualiza status via API
+agent-defs.js        # leitura das defs (~/.config/opencode/agents/*.md), compartilhada por server e bridge
 public/index.html    # canvas 3D + overlay de cartões + importmap
 public/scene3d.js    # cena Three.js: sala, mesas, robozinhos, iluminação, sombras
 public/app.js        # consome a API/SSE, projeta os cartões na tela via câmera

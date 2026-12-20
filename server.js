@@ -6,11 +6,13 @@ const path = require('path');
 const crypto = require('crypto');
 const readline = require('readline');
 const { spawn } = require('child_process');
+const { scanDefs, nameFor, emojiFor } = require('./agent-defs');
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const DATA_FILE = path.join(ROOT, 'data', 'agents.json');
+// AGENTS_DATA_FILE permite instância secundária (QA) sem tocar o registro real.
+const DATA_FILE = process.env.AGENTS_DATA_FILE || path.join(ROOT, 'data', 'agents.json');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -146,6 +148,10 @@ function normalizeAgent(a) {
     createdAt: a.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+  // Campos opcionais de auto-registro: preservar para que o PATCH do bridge
+  // (status/task) não os descarte (normalizeAgent recebe {...agent, ...body}).
+  if (typeof a.defId === 'string' && a.defId) normalized.defId = a.defId;
+  if (a.auto === true) normalized.auto = true;
   const insights = sanitizeInsights(a.insights);
   if (insights) normalized.insights = insights;
   return normalized;
@@ -577,6 +583,58 @@ async function handleApi(req, res, url) {
   return sendJson(res, 405, { error: 'método não permitido' });
 }
 
+// ---------- auto-registro de agentes (defs do opencode) ----------
+// Todo def em ~/.config/opencode/agents/*.md ganha um card automático (auto=true,
+// defId=id). Cards manuais (POST) nunca são tocados; def removido remove o card
+// automático correspondente. Falha de scan nunca derruba o servidor.
+function syncAutoAgents() {
+  try {
+    const defs = scanDefs();
+    const defIds = new Set(defs.map((d) => d.id));
+    let changed = false;
+
+    // CRIAÇÃO: def sem agente correspondente (por defId OU por nome,
+    // case-insensitive/trim). Casou com card manual por nome: não mexe em nada.
+    for (const d of defs) {
+      const wantName = nameFor(d.id);
+      const wantKey = wantName.trim().toLowerCase();
+      let matched = false;
+      for (const a of agents.values()) {
+        if (a.defId === d.id || String(a.name).trim().toLowerCase() === wantKey) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+      const agent = normalizeAgent({
+        name: wantName,
+        role: (d.description || '').slice(0, 120),
+        emoji: emojiFor(d.id),
+        status: 'idle',
+        task: 'Subagente ainda não executado',
+      });
+      agent.defId = d.id;
+      agent.auto = true;
+      agents.set(agent.id, agent);
+      changed = true;
+      broadcast('agent:create', agent);
+    }
+
+    // REMOÇÃO: auto-agentes cujo defId sumiu do scan.
+    for (const a of [...agents.values()]) {
+      if (a.auto === true && a.defId && !defIds.has(a.defId)) {
+        agents.delete(a.id);
+        changed = true;
+        broadcast('agent:delete', { id: a.id });
+      }
+    }
+
+    if (changed) saveAgents();
+  } catch (err) {
+    console.error('[auto-agents] sync falhou:', err && err.message ? err.message : err);
+  }
+}
+
 // ---------- static ----------
 function serveStatic(req, res, url) {
   let filePath = url.pathname === '/' ? '/index.html' : url.pathname;
@@ -673,6 +731,10 @@ const server = http.createServer((req, res) => {
 });
 
 loadAgents();
+syncAutoAgents();
+const AGENT_SYNC_MS = Number(process.env.AGENT_SYNC_MS) || 30000;
+const agentSyncTimer = setInterval(syncAutoAgents, AGENT_SYNC_MS);
+agentSyncTimer.unref();
 startSystemMetrics();
 if (!process.argv.includes('--no-sim') && agents.size === 0) {
   startSimulator();
