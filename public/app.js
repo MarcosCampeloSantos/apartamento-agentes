@@ -167,9 +167,12 @@ function layoutCards() {
     const node = nodes.get(agent.id);
     if (!node) return;
     const p = node.parts.group.position;
-    const sx = p.x + ANCHOR.x;
-    const sy = p.y + ANCHOR.y;
-    const sz = p.z + ANCHOR.z;
+    // anchor por nó (scene3d.js) corrige a mesa executiva rotacionada 45°;
+    // ANCHOR fixo fica como fallback para mesas normais.
+    const a = node.parts.anchor || ANCHOR;
+    const sx = p.x + a.x;
+    const sy = p.y + a.y;
+    const sz = p.z + a.z;
     const v = view.toScreen(sx, sy, sz, rect);
     node.refs.card.style.transform =
       'translate(-50%, -100%) translate(' + v.x + 'px, ' + (v.y - 14) + 'px)';

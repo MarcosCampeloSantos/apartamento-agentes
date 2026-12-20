@@ -9,11 +9,18 @@ export const STATUS_HEX = {
   error: 0xf87171,
 };
 
+// Fileiras da equipe: colunas deslocadas para oeste para abrir a faixa leste (zona executiva).
 const SLOTS = [
-  [-3.1, -2.4], [0, -2.4], [3.1, -2.4],
-  [-3.1, -0.1], [0, -0.1], [3.1, -0.1],
-  [-3.1, 2.0], [0, 2.0], [3.1, 2.0],
+  [-3.65, -2.4], [-1.5, -2.4], [0.65, -2.4],
+  [-3.65, -0.1], [-1.5, -0.1], [0.65, -0.1],
+  [-3.65, 2.0], [-1.5, 2.0], [0.65, 2.0],
 ];
+
+// Zona executiva do Tech Lead: faixa leste da sala, fora das fileiras e do lounge.
+// EXEC_ROT_Y = 45° faz o robô (frente local +z) olhar para o sudeste, em direção à câmera/sala.
+const EXEC_NAME = 'Tech Lead';
+const EXEC_POS = [3.6, 0.35];
+const EXEC_ROT_Y = Math.PI / 4;
 
 function floorTexture() {
   const c = document.createElement('canvas');
@@ -93,6 +100,48 @@ function screenTexture() {
     g.globalAlpha = 0.75;
     g.fillRect(10 + (i % 3) * 8, 10 + i * 7, 30 + ((i * 37) % 60), 3);
   }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function screenWideTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 80;
+  const g = c.getContext('2d');
+  g.fillStyle = '#12203a';
+  g.fillRect(0, 0, 256, 80);
+  const colors = ['#4ade80', '#60a5fa', '#facc15', '#94a3b8'];
+  for (let i = 0; i < 9; i++) {
+    g.fillStyle = colors[i % colors.length];
+    g.globalAlpha = 0.75;
+    g.fillRect(12 + (i % 3) * 10, 10 + i * 7, 60 + ((i * 53) % 120), 3);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function nameplateTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 72;
+  const g = c.getContext('2d');
+  const lg = g.createLinearGradient(0, 0, 0, 72);
+  lg.addColorStop(0, '#e3c06a');
+  lg.addColorStop(0.5, '#c9a24e');
+  lg.addColorStop(1, '#a87f2f');
+  g.fillStyle = lg;
+  g.fillRect(0, 0, 256, 72);
+  g.strokeStyle = 'rgba(58,42,16,0.55)';
+  g.lineWidth = 4;
+  g.strokeRect(4, 4, 248, 64);
+  g.fillStyle = '#3a2a10';
+  g.font = '700 30px "Segoe UI", system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText('Tech Lead', 128, 38);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
@@ -260,8 +309,121 @@ function buildRoom(scene) {
   lamp.position.set(-1.7, 0, 3.3);
   scene.add(lamp);
 }
-function buildDesk(scene, status) {
-  const g = new THREE.Group();
+const ROBOT_POS = [0.35, -0.9]; // mesma âncora local para mesa normal e executiva (cards do app.js)
+
+function buildRobot(status) {
+  const robot = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xdfe2ec, roughness: 0.45, metalness: 0.15 });
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.2, 6, 14), bodyMat);
+  body.position.y = 0.72;
+  body.castShadow = true;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.26, 0.3), bodyMat);
+  head.position.y = 1.06;
+  head.castShadow = true;
+  const glowMat = new THREE.MeshBasicMaterial({ color: STATUS_HEX[status] || STATUS_HEX.idle });
+  const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.04, 10, 10), glowMat);
+  eyeL.position.set(-0.08, 1.08, 0.15);
+  const eyeR = eyeL.clone();
+  eyeR.position.x = 0.08;
+  const ant = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.012, 0.012, 0.16, 6),
+    new THREE.MeshStandardMaterial({ color: 0x9aa0b8 })
+  );
+  ant.position.y = 1.26;
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.035, 10, 10), glowMat);
+  tip.position.y = 1.36;
+  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.03, 10, 10), glowMat);
+  chest.position.set(0, 0.78, 0.16);
+  robot.add(body, head, eyeL, eyeR, ant, tip, chest);
+  robot.position.set(ROBOT_POS[0], 0, ROBOT_POS[1]);
+  return { robot, glowMat };
+}
+
+function buildExecutiveFurniture(g) {
+  // Tampo maior (1.8 x 1.0), madeira escura com frisa metálica dourada.
+  const top = box(1.8, 0.07, 1.0, 0x3a2a1b, { roughness: 0.32, metalness: 0.08 });
+  top.position.y = 0.76;
+  top.castShadow = top.receiveShadow = true;
+  const rim = box(1.86, 0.035, 1.06, 0xc9a24e, { roughness: 0.3, metalness: 0.85 });
+  rim.position.y = 0.716;
+  rim.castShadow = true;
+  g.add(top, rim);
+
+  // Pés metálicos escovados.
+  const legMat = new THREE.MeshStandardMaterial({ color: 0x26262e, roughness: 0.35, metalness: 0.7 });
+  for (const [lx, lz] of [[-0.8, -0.42], [0.8, -0.42], [-0.8, 0.42], [0.8, 0.42]]) {
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.7, 10), legMat);
+    leg.position.set(lx, 0.35, lz);
+    leg.castShadow = true;
+    g.add(leg);
+  }
+
+  // Monitor ultrawide (item de distinction) voltado para a câmera/sala.
+  const mon = new THREE.Group();
+  const shell = box(1.05, 0.36, 0.05, 0x14141c, { roughness: 0.35 });
+  shell.position.y = 1.1;
+  shell.castShadow = true;
+  const screen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.95, 0.28),
+    new THREE.MeshBasicMaterial({ map: screenWideTexture() })
+  );
+  screen.position.set(0, 1.1, 0.03);
+  const stand = box(0.07, 0.2, 0.07, 0x101018);
+  stand.position.y = 0.88;
+  const base = box(0.3, 0.03, 0.2, 0x101018, { roughness: 0.4, metalness: 0.5 });
+  base.position.y = 0.81;
+  mon.add(shell, screen, stand, base);
+  mon.position.set(-0.35, 0, -0.28);
+  mon.rotation.y = -0.2;
+  g.add(mon);
+
+  const kbd = box(0.56, 0.035, 0.21, 0x2f2f3e, { roughness: 0.5 });
+  kbd.position.set(0.45, 0.815, -0.4);
+  kbd.rotation.y = -0.2;
+  kbd.castShadow = true;
+  g.add(kbd);
+
+  // Placa de identificação dourada na borda frontal do tampo.
+  const plate = new THREE.Group();
+  const pb = box(0.36, 0.1, 0.03, 0xc9a24e, { roughness: 0.3, metalness: 0.85 });
+  const pt = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.33, 0.085),
+    new THREE.MeshBasicMaterial({ map: nameplateTexture() })
+  );
+  pt.position.z = 0.017;
+  plate.add(pb, pt);
+  plate.position.set(-0.55, 0.845, 0.38);
+  g.add(plate);
+
+  // Cadeira high-back acolchoada (encosto bem mais alto que as da equipe).
+  const chair = new THREE.Group();
+  const cseat = box(0.5, 0.09, 0.5, 0x2a2135, { roughness: 0.6 });
+  cseat.position.y = 0.52;
+  cseat.castShadow = true;
+  const cback = box(0.48, 0.92, 0.09, 0x241b2e, { roughness: 0.55 });
+  cback.position.set(0, 1.02, -0.26);
+  cback.castShadow = true;
+  const headrest = box(0.3, 0.16, 0.07, 0x3a2d4a, { roughness: 0.65 });
+  headrest.position.set(0, 1.4, -0.2);
+  const armPostL = box(0.05, 0.14, 0.05, 0x1d1d26, { roughness: 0.4, metalness: 0.4 });
+  armPostL.position.set(-0.29, 0.6, -0.02);
+  const armPostR = armPostL.clone();
+  armPostR.position.x = 0.29;
+  const armL = box(0.07, 0.05, 0.32, 0x1d1d26, { roughness: 0.4, metalness: 0.4 });
+  armL.position.set(-0.29, 0.68, -0.02);
+  const armR = armL.clone();
+  armR.position.x = 0.29;
+  const cpost = box(0.08, 0.46, 0.08, 0x1d1d26, { roughness: 0.35, metalness: 0.6 });
+  cpost.position.y = 0.25;
+  const cfoot = box(0.46, 0.05, 0.46, 0x1d1d26, { roughness: 0.35, metalness: 0.6 });
+  cfoot.position.y = 0.03;
+  chair.add(cseat, cback, headrest, armPostL, armPostR, armL, armR, cpost, cfoot);
+  chair.position.set(ROBOT_POS[0], 0, ROBOT_POS[1]);
+  chair.rotation.y = 0; // encosto para trás na orientação local; no mundo, robô olha para sudeste
+  g.add(chair);
+}
+
+function buildStandardFurniture(g) {
   const top = box(1.4, 0.06, 0.9, 0xd2a678, { roughness: 0.55 });
   top.position.y = 0.75;
   top.castShadow = top.receiveShadow = true;
@@ -308,39 +470,79 @@ function buildDesk(scene, status) {
   const cfoot = box(0.4, 0.05, 0.4, 0x42345e);
   cfoot.position.y = 0.03;
   chair.add(cseat, cback, cpost, cfoot);
-  chair.position.set(0.35, 0, -0.9);
+  chair.position.set(ROBOT_POS[0], 0, ROBOT_POS[1]);
   chair.rotation.y = 0.35;
   g.add(chair);
+}
 
-  const robot = new THREE.Group();
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xdfe2ec, roughness: 0.45, metalness: 0.15 });
-  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.2, 6, 14), bodyMat);
-  body.position.y = 0.72;
-  body.castShadow = true;
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.26, 0.3), bodyMat);
-  head.position.y = 1.06;
-  head.castShadow = true;
-  const glowMat = new THREE.MeshBasicMaterial({ color: STATUS_HEX[status] || STATUS_HEX.idle });
-  const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.04, 10, 10), glowMat);
-  eyeL.position.set(-0.08, 1.08, 0.15);
-  const eyeR = eyeL.clone();
-  eyeR.position.x = 0.08;
-  const ant = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.012, 0.012, 0.16, 6),
-    new THREE.MeshStandardMaterial({ color: 0x9aa0b8 })
-  );
-  ant.position.y = 1.26;
-  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.035, 10, 10), glowMat);
-  tip.position.y = 1.36;
-  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.03, 10, 10), glowMat);
-  chest.position.set(0, 0.78, 0.16);
-  robot.add(body, head, eyeL, eyeR, ant, tip, chest);
-  robot.position.set(0.35, 0, -0.9);
-  robot.rotation.y = 0.35;
+function buildDesk(scene, status, executive) {
+  const g = new THREE.Group();
+  let baseYaw = 0.35;
+  if (executive) {
+    // Robô com yaw local 0 + rotação do grupo (45°) = olhar para o sudeste no mundo.
+    baseYaw = 0;
+    buildExecutiveFurniture(g);
+  } else {
+    buildStandardFurniture(g);
+  }
+
+  const { robot, glowMat } = buildRobot(status);
+  robot.rotation.y = baseYaw;
   g.add(robot);
 
   scene.add(g);
-  return { group: g, robot, glowMat, phase: Math.random() * Math.PI * 2 };
+  return { group: g, robot, glowMat, phase: Math.random() * Math.PI * 2, baseYaw };
+}
+
+// Divisor baixo (estante) entre a zona executiva e as fileiras da equipe.
+// Eixo norte-sul na faixa leste; a face aberta (livros) fica voltada para leste/sudeste (câmera).
+function buildExecutiveDivider(scene) {
+  const g = new THREE.Group();
+  const H = 0.72; // divisor baixo
+  const wood = 0x6b4f3a;
+  const sideA = box(0.38, H, 0.045, wood, { roughness: 0.6 });
+  sideA.position.set(0, H / 2, -1.075);
+  const sideB = sideA.clone();
+  sideB.position.z = 1.075;
+  const topBoard = box(0.42, 0.04, 2.2, 0x7a5a40, { roughness: 0.55 });
+  topBoard.position.y = H - 0.02;
+  const midBoard = box(0.38, 0.035, 2.1, wood, { roughness: 0.6 });
+  midBoard.position.y = H / 2;
+  const bottomBoard = box(0.38, 0.04, 2.2, wood, { roughness: 0.6 });
+  bottomBoard.position.y = 0.02;
+  const backPanel = box(0.03, H, 2.1, 0x513b2b, { roughness: 0.7 });
+  backPanel.position.set(-0.16, H / 2, 0);
+  sideA.castShadow = sideB.castShadow = topBoard.castShadow = true;
+  g.add(sideA, sideB, topBoard, midBoard, bottomBoard, backPanel);
+
+  // Livros nas prateleiras, visíveis pela face aberta (leste).
+  const bookColors = [0x8c3c38, 0x4f74d9, 0x57b45f, 0xf2e8cf, 0xbc4749, 0x5f4b8b];
+  const shelfY = [0.04, H / 2 + 0.02];
+  for (let i = 0; i < 8; i++) {
+    const h = 0.2 + (i % 3) * 0.04;
+    const book = box(0.15, h, 0.05, bookColors[i % bookColors.length], { roughness: 0.75 });
+    book.position.set(0.06, shelfY[i % 2] + h / 2, -0.85 + i * 0.12);
+    book.rotation.y = i % 2 ? 0.07 : -0.05;
+    g.add(book);
+  }
+
+  // Plantinha sobre o topo, visível da sala.
+  const pot = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.09, 0.07, 0.12, 10),
+    new THREE.MeshStandardMaterial({ color: 0xc96f4a, roughness: 0.8 })
+  );
+  pot.position.set(0, H + 0.06, 0.78);
+  pot.castShadow = true;
+  const leaves = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.11, 1),
+    new THREE.MeshStandardMaterial({ color: 0x4faf57, roughness: 0.9, flatShading: true })
+  );
+  leaves.position.set(0, H + 0.2, 0.78);
+  leaves.castShadow = true;
+  g.add(pot, leaves);
+
+  g.position.set(1.85, 0, 0.15); // gap entre coluna leste da equipe (x≤1.35) e mesa executiva (x≥2.4)
+  scene.add(g);
 }
 
 export function createScene(canvas) {
@@ -377,15 +579,30 @@ export function createScene(canvas) {
   scene.add(key);
 
   buildRoom(scene);
+  buildExecutiveDivider(scene);
 
   const agents = new Map();
   let slotIndex = 0;
+  let execTaken = false;
 
   function addAgent(agent) {
-    const [x, z] = SLOTS[slotIndex % SLOTS.length];
-    slotIndex++;
-    const parts = buildDesk(scene, agent.status);
+    // Tech Lead ganha mesa executiva na zona leste; sem TL (ou TL duplicado) cai no fallback normal.
+    const executive = agent.name === EXEC_NAME && !execTaken;
+    if (executive) execTaken = true;
+    const [x, z] = executive ? EXEC_POS : SLOTS[slotIndex % SLOTS.length];
+    if (!executive) slotIndex++;
+    const parts = buildDesk(scene, agent.status, executive);
+    parts.executive = executive;
     parts.group.position.set(x, 0, z);
+    if (executive) parts.group.rotation.y = EXEC_ROT_Y;
+    // Âncora do card (app.js): deslocamento local do robô rotacionado pelo yaw do
+    // grupo — necessário pois a mesa executiva gira 45° e o offset em mundo muda.
+    const yaw = parts.group.rotation.y;
+    parts.anchor = {
+      x: ROBOT_POS[0] * Math.cos(yaw) + ROBOT_POS[1] * Math.sin(yaw),
+      y: 1.62,
+      z: -ROBOT_POS[0] * Math.sin(yaw) + ROBOT_POS[1] * Math.cos(yaw)
+    };
     agents.set(agent.id, parts);
     return parts;
   }
@@ -400,7 +617,12 @@ export function createScene(canvas) {
     const parts = agents.get(id);
     if (!parts) return;
     scene.remove(parts.group);
+    if (parts.executive) execTaken = false;
     agents.delete(id);
+    // Reconstrução determinística: o app.js reconstrói a cena inteira duas vezes
+    // (evento SSE 'init' + fetch inicial). Zerar o contador quando a cena esvazia
+    // garante que a equipe ocupe sempre os mesmos slots.
+    if (agents.size === 0) slotIndex = 0;
   }
 
   function resize(w, h) {
@@ -424,7 +646,7 @@ export function createScene(canvas) {
     for (const parts of agents.values()) {
       const speed = parts.speed || 1;
       parts.robot.position.y = Math.sin(t * 2 * speed + parts.phase) * 0.03;
-      parts.robot.rotation.y = 0.35 + Math.sin(t * 0.7 + parts.phase) * 0.06;
+      parts.robot.rotation.y = parts.baseYaw + Math.sin(t * 0.7 + parts.phase) * 0.06;
     }
     renderer.render(scene, camera);
   }
