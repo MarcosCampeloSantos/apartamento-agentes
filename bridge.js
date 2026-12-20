@@ -15,6 +15,7 @@ const SOURCES = [
   { site: 'Front-end', kind: 'byAgent', agent: 'front-end' },
   { site: 'Back-end', kind: 'byAgent', agent: 'back-end' },
   { site: 'QA', kind: 'byAgent', agent: 'qa' },
+  { site: 'DevOps', kind: 'byAgent', agent: 'devops' },
 ];
 
 function detailFromPartData(raw) {
