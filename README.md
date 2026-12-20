@@ -112,10 +112,10 @@ opencode run --agent tech-lead --dir <projeto> "<escopo do usuário>"
 
 **Todo agente exibido no site espelha um agente real do opencode.** Um processo separado lê o banco de sessões (`~/.local/share/opencode/opencode.db`, tabelas `session`/`part`) e atualiza os cards sozinho (a cada 3s):
 
-| Agente        | Fonte no opencode                                             | Mapeamento                                       |
-| ------------- | ------------------------------------------------------------- | ------------------------------------------------ |
-| `opencode`    | última atividade de qualquer sessão (`part`)                  | `reasoning` → `thinking`; `tool` → `working`; quieto >25s → `idle` |
-| `Auditor CSS` | sessão mais recente com `session.agent = auditor-css`         | idem, por sessão; concluída → `done`             |
+| Agente                    | Fonte no opencode                                                        | Mapeamento                                                                 |
+| ------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `Tech Lead`               | sessão global mais ativa (`build`/`plan`/`tech-lead`)                       | `reasoning` → `thinking`; `tool` → `working`; quieto >10s → `idle`; concluída → `done` |
+| `Front-end`, `Back-end`, `QA` | sessão mais recente com `session.agent = <id opencode>`                 | idem, por sessão                                                            |
 
 ```
 node bridge.js   # rode em paralelo ao server.js
@@ -146,3 +146,8 @@ data/agents.json     # estado persistido
 ## Layout
 
 São 9 mesas em grade 3×3. Agentes preenchem os slots em ordem de criação. Arraste com o mouse para orbitar a câmera (scroll = zoom); os cartões acompanham cada mesa via projeção da câmera.
+
+## Recursos do frontend
+
+- Indicador de conexão no HUD (bolinha + "conectado" / "reconectando…"); a cada (re)conexão do SSE o frontend **ressincroniza** o estado completo via `GET /api/agents`
+- **Histórico de tarefas por agente**: botão 🕘 no cartão expande um painel com as últimas 8 transições de tarefa (com hora local); persistido em `localStorage` (`apartamento-historico`)

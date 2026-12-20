@@ -86,6 +86,7 @@ canvas#scene:active { cursor: grabbing; }
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
   transform: translate(-50%, -100%);
   will-change: transform;
+  pointer-events: auto;
 }
 .card::after {
   content: "";
@@ -115,6 +116,30 @@ canvas#scene:active { cursor: grabbing; }
 }
 .card-name { font-size: 13px; font-weight: 700; line-height: 1.2; }
 .card-role { font-size: 10px; color: var(--text-dim); }
+.card-hist-btn {
+  margin-left: auto;
+  align-self: flex-start;
+  background: none;
+  border: none;
+  padding: 2px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.card-hist-btn:hover { color: var(--text); }
+.card-history {
+  display: none;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  max-height: 96px;
+  overflow-y: auto;
+}
+.card.expanded .card-history { display: block; }
+.card-hist-item { font-size: 10px; line-height: 1.35; color: var(--text-dim); margin-bottom: 4px; }
+.card-hist-item b { color: var(--text); font-weight: 600; }
+.card-hist-empty { font-size: 10px; font-style: italic; color: var(--text-dim); }
 
 .card-status {
   display: flex;

@@ -23,6 +23,53 @@ let list = [];
 const nodes = new Map();
 let hintEl = null;
 
+const HIST_KEY = 'apartamento-historico';
+const HIST_MAX = 8;
+let historico = {};
+try { historico = JSON.parse(localStorage.getItem(HIST_KEY)) || {}; } catch { historico = {}; }
+const prevTasks = new Map();
+const expanded = new Set();
+
+function persistHistorico() {
+  try { localStorage.setItem(HIST_KEY, JSON.stringify(historico)); } catch {}
+}
+
+function trackTask(agent) {
+  const atual = agent.task || '';
+  const prev = prevTasks.get(agent.id);
+  prevTasks.set(agent.id, atual);
+  if (prev === undefined || prev === atual || !prev.trim()) return;
+  const h = historico[agent.id] || (historico[agent.id] = []);
+  h.unshift({ task: prev, ts: Date.now() });
+  if (h.length > HIST_MAX) h.length = HIST_MAX;
+  persistHistorico();
+}
+
+function horaBr(ts) {
+  return new Date(ts).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
+function renderHistorico(refs, id) {
+  const h = historico[id] || [];
+  refs.histEl.textContent = '';
+  if (!h.length) {
+    const vazio = document.createElement('div');
+    vazio.className = 'card-hist-empty';
+    vazio.textContent = 'sem histórico ainda';
+    refs.histEl.appendChild(vazio);
+    return;
+  }
+  for (const item of h) {
+    const linha = document.createElement('div');
+    linha.className = 'card-hist-item';
+    const hora = document.createElement('b');
+    hora.textContent = horaBr(item.ts) + ' · ';
+    linha.appendChild(hora);
+    linha.appendChild(document.createTextNode(item.task));
+    refs.histEl.appendChild(linha);
+  }
+}
+
 function createCard(agent) {
   const card = document.createElement('div');
   card.className = 'card';
@@ -49,14 +96,32 @@ function createCard(agent) {
   const task = document.createElement('div');
   task.className = 'card-task';
 
+  const histBtn = document.createElement('button');
+  histBtn.className = 'card-hist-btn';
+  histBtn.type = 'button';
+  histBtn.textContent = '🕘';
+  histBtn.title = 'histórico de tarefas';
+  head.appendChild(histBtn);
+
+  const histEl = document.createElement('div');
+  histEl.className = 'card-history';
+
   const bar = document.createElement('div');
   bar.className = 'card-progress';
   const fill = document.createElement('i');
   bar.appendChild(fill);
 
-  card.append(head, status, task, bar);
+  card.append(head, status, task, histEl, bar);
   overlay.appendChild(card);
-  return { card, emoji, nameEl, roleEl, statusLabel, task, fill };
+  const refs = { card, emoji, nameEl, roleEl, statusLabel, task, fill, histBtn, histEl };
+  if (expanded.has(agent.id)) card.classList.add('expanded');
+  histBtn.addEventListener('click', () => {
+    if (expanded.has(agent.id)) expanded.delete(agent.id);
+    else expanded.add(agent.id);
+    renderHistorico(refs, agent.id);
+    card.classList.toggle('expanded');
+  });
+  return refs;
 }
 
 function updateCard(refs, agent) {
@@ -67,9 +132,11 @@ function updateCard(refs, agent) {
   refs.statusLabel.textContent = STATUS_PT[agent.status] || agent.status;
   refs.task.textContent = agent.task || 'Sem tarefa no momento';
   refs.fill.style.width = (agent.progress || 0) + '%';
+  if (refs.card.classList.contains('expanded')) renderHistorico(refs, agent.id);
 }
 
 function addAgent(agent) {
+  trackTask(agent);
   const parts = view.addAgent(agent);
   parts.speed = SPEED[agent.status] || 1;
   const refs = createCard(agent);
@@ -91,6 +158,7 @@ function removeAgent(id) {
   view.removeAgent(id);
   node.refs.card.remove();
   nodes.delete(id);
+  prevTasks.delete(id);
 }
 
 function layoutCards() {
@@ -111,6 +179,7 @@ function layoutCards() {
 
 function upsert(agent) {
   if (!agent || !agent.id) return;
+  trackTask(agent);
   const existing = list.findIndex((a) => a.id === agent.id);
   if (existing >= 0) list[existing] = agent;
   else list.push(agent);
@@ -131,7 +200,13 @@ function setConn(on, text) {
 
 function connect() {
   const es = new EventSource('/stream');
-  es.onopen = () => setConn(true, 'conectado');
+  es.onopen = () => {
+    setConn(true, 'conectado');
+    fetch('/api/agents')
+      .then((r) => r.json())
+      .then(rebuild)
+      .catch(() => {});
+  };
   es.onerror = () => setConn(false, 'reconectando…');
   es.addEventListener('init', (e) => rebuild(JSON.parse(e.data)));
   es.addEventListener('agent:create', (e) => upsert(JSON.parse(e.data)));
