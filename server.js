@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const ROOT = __dirname;
@@ -190,6 +191,208 @@ function readBody(req) {
   });
 }
 
+// ---------- métricas do sistema (HUD de consumo) ----------
+// Evento SSE `system` no /stream: snapshot a cada 2 s + seed de history (60
+// pontos a cada >=5 s, janela 5 min) só no primeiro evento após cada conexão.
+// Contrato congelado pelo TL em 2026-12-20 — não alterar formato.
+const SYS_POLL_MS = 2000;
+const SYS_HISTORY_INTERVAL_MS = 5000;
+const SYS_HISTORY_MAX = 60;
+const SYS_SPAWN_TIMEOUT_MS = 5000;
+
+// 1 chamada PowerShell por ciclo devolve RAM + CPU + GPU em JSON (1 linha).
+// GPU: caminho do nvidia-smi detectado uma vez no boot e embutido no script.
+function buildSystemScript(nvidiaSmi) {
+  const smiRef = nvidiaSmi
+    ? `& "${String(nvidiaSmi).replace(/"/g, '')}" --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null`
+    : '$null';
+  return [
+    `$ErrorActionPreference='SilentlyContinue'`,
+    `$o=Get-CimInstance Win32_OperatingSystem`,
+    `$cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average`,
+    `$gpu=$null;$l=$(${smiRef}) | Select-Object -First 1`,
+    `if($l){$p=$l -split ',';if($p.Count -ge 4){$gpu=@{name=$p[0].Trim();pct=$p[1];usedMB=$p[2];totalMB=$p[3]}}}`,
+    `@{ramTotalKB=[long]$o.TotalVisibleMemorySize;ramFreeKB=[long]$o.FreePhysicalMemory;cpuPct=$cpu;gpu=$gpu} | ConvertTo-Json -Compress`,
+  ].join(';');
+}
+
+// Estado da métrica do sistema:
+// snapshot = último payload (sem history); history = ring buffer de pontos;
+// firstSample = promessa resolvida no primeiro snapshot real (ou no fallback).
+const sysState = {
+  snapshot: null,
+  history: [],
+  lastHistoryTs: 0,
+  firstSample: null,
+  resolveFirstSample: null,
+  errorsLoggedAt: new Map(), // métrica -> ts do último log (limite 1/min)
+};
+
+function logSysError(metric, err) {
+  const now = Date.now();
+  const last = sysState.errorsLoggedAt.get(metric) || 0;
+  if (now - last < 60000) return;
+  sysState.errorsLoggedAt.set(metric, now);
+  console.error(`[system] coleta de ${metric} falhou (log 1x/min): ${err && err.message ? err.message : err}`);
+}
+
+// numérico seguro: finito => clamp 0–100 com 1 decimal; senão null (nunca NaN/undefined)
+function pct1(v) {
+  if (!Number.isFinite(v)) return null;
+  const c = Math.max(0, Math.min(100, v));
+  return Math.round(c * 10) / 10;
+}
+
+function intMB(v) {
+  return Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+
+// Converte a saída bruta do coletor no shape do contrato (campos null-áveis).
+function buildSnapshot(raw) {
+  const snap = { ts: Date.now(), cpu: { pct: null }, gpu: { available: false, name: null, pct: null, vramUsedMB: null, vramTotalMB: null }, ram: { usedMB: null, totalMB: null, pct: null } };
+  if (!raw || typeof raw !== 'object') return snap;
+  // RAM: KB -> MB inteiros; pct derivado (1 decimal)
+  const totalKB = Number(raw.ramTotalKB);
+  const freeKB = Number(raw.ramFreeKB);
+  if (Number.isFinite(totalKB) && totalKB > 0 && Number.isFinite(freeKB) && freeKB >= 0) {
+    const totalMB = Math.round(totalKB / 1024);
+    const usedMB = intMB(Math.max(0, (totalKB - freeKB) / 1024));
+    snap.ram = { usedMB, totalMB, pct: pct1((usedMB / totalMB) * 100) };
+  }
+  // CPU
+  snap.cpu.pct = pct1(Number(raw.cpuPct));
+  // GPU
+  if (raw.gpu && typeof raw.gpu === 'object' && raw.gpu.name) {
+    const pct = pct1(Number(raw.gpu.pct));
+    snap.gpu = {
+      available: true,
+      name: String(raw.gpu.name),
+      pct,
+      vramUsedMB: intMB(Number(raw.gpu.usedMB)),
+      vramTotalMB: intMB(Number(raw.gpu.totalMB)),
+    };
+  }
+  return snap;
+}
+
+let nvidiaSmiPath = null; // cache do boot: caminho do nvidia-smi (ou null)
+
+function resolveNvidiaSmi() {
+  return new Promise((resolve) => {
+    const probe = spawn('where.exe', ['nvidia-smi'], { windowsHide: true });
+    let done = false;
+    const finish = (p) => { if (!done) { done = true; resolve(p); } };
+    probe.stdout.on('data', (d) => finish(String(d).split(/\r?\n/)[0].trim() || null));
+    probe.on('error', () => finish(null));
+    probe.on('close', () => finish(null));
+    setTimeout(() => finish(nvidiaSmiPath), SYS_SPAWN_TIMEOUT_MS);
+  });
+}
+
+let sysCollecting = false;
+
+function collectSystem(smiPath) {
+  if (sysCollecting) return; // ciclo anterior ainda rodando — não sobrepõe
+  sysCollecting = true;
+  const script = buildSystemScript(smiPath);
+  let child;
+  try {
+    child = spawn(process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true });
+  } catch (err) {
+    sysCollecting = false;
+    onSystemCollectError(new Error(`spawn: ${err.message}`));
+    return;
+  }
+  let stdout = '';
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    try { child.kill(); } catch { /* já morto */ }
+    sysCollecting = false;
+    onSystemCollectError(new Error('timeout de spawn (5 s)'));
+  }, SYS_SPAWN_TIMEOUT_MS);
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.on('error', (err) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    sysCollecting = false;
+    onSystemCollectError(err);
+  });
+  child.on('close', () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    sysCollecting = false;
+    let raw = null;
+    try {
+      const line = stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop();
+      if (line) raw = JSON.parse(line);
+    } catch (err) {
+      onSystemCollectError(err);
+    }
+    if (!raw) return; // erro já logado acima
+    const snap = buildSnapshot(raw);
+    sysState.snapshot = snap;
+    if (sysState.resolveFirstSample) {
+      sysState.resolveFirstSample(snap);
+      sysState.resolveFirstSample = null;
+    }
+    // history: ponto a cada >=5 s, máx. 60 (janela ~5 min)
+    const now = Date.now();
+    if (now - sysState.lastHistoryTs >= SYS_HISTORY_INTERVAL_MS) {
+      sysState.lastHistoryTs = now;
+      sysState.history.push({ ts: snap.ts, cpu: { pct: snap.cpu.pct }, gpu: { ...snap.gpu }, ram: { ...snap.ram } });
+      if (sysState.history.length > SYS_HISTORY_MAX) sysState.history.splice(0, sysState.history.length - SYS_HISTORY_MAX);
+    }
+  });
+}
+
+function onSystemCollectError(err) {
+  // Falha total de ciclo: mantém snapshot anterior e loga no máx. 1x/min.
+  // Campos ausentes viram null no próximo snapshot válido.
+  logSysError('ciclo', err);
+  if (!sysState.snapshot && sysState.resolveFirstSample) {
+    // primeiro ciclo falhou: resolve a promessa com snapshot de nulls e
+    // segue vivo — servidor nunca quebra por falha de coleta.
+    sysState.resolveFirstSample(null);
+    sysState.resolveFirstSample = null;
+  }
+}
+
+function startSystemMetrics() {
+  sysState.firstSample = new Promise((resolve) => { sysState.resolveFirstSample = resolve; });
+  resolveNvidiaSmi().then((p) => {
+    nvidiaSmiPath = p;
+    if (!p) logSysError('gpu', new Error('nvidia-smi não encontrado no boot — gpu.available=false'));
+    collectSystem(p); // primeiro ciclo imediato
+    setInterval(() => collectSystem(nvidiaSmiPath), SYS_POLL_MS);
+    // push a cada 2 s para clientes SSE conectados (sem history)
+    setInterval(() => {
+      // snapshot nunca carrega history — push periódico vai sem history
+      if (sysState.snapshot && sseClients.size) broadcast('system', sysState.snapshot);
+    }, SYS_POLL_MS);
+  });
+}
+
+// Snapshot + seed de history para um cliente recém-conectado (só aqui).
+// Se ainda não houve amostra, aguarda a primeira (promessa resolvida no
+// 1º sucesso ou no fallback de erro — nunca fica pendurada).
+function sendSystemSeed(res) {
+  const send = (snap) => {
+    if (res.writableEnded) return;
+    const payload = { ...(snap || buildSnapshot(null)), history: sysState.history.slice() };
+    try {
+      res.write(`event: system\ndata: ${JSON.stringify(payload)}\n\n`);
+    } catch { /* cliente saiu entre writeHead e aqui */ }
+  };
+  if (sysState.snapshot) return send(sysState.snapshot);
+  if (sysState.firstSample) sysState.firstSample.then(send, () => send(null));
+  else send(null);
+}
+
 // ---------- SSE ----------
 function broadcast(event, data) {
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -210,6 +413,7 @@ function handleStream(req, res) {
     'Access-Control-Allow-Origin': '*',
   });
   res.write(`event: init\ndata: ${JSON.stringify([...agents.values()])}\n\n`);
+  sendSystemSeed(res); // 1º evento `system` após conexão: snapshot + seed de history
   sseClients.add(res);
   const ping = setInterval(() => {
     try {
@@ -397,6 +601,7 @@ const server = http.createServer((req, res) => {
 });
 
 loadAgents();
+startSystemMetrics();
 if (!process.argv.includes('--no-sim') && agents.size === 0) {
   startSimulator();
 }

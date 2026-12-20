@@ -17,6 +17,266 @@ const overlay = document.getElementById('overlay');
 const connDot = document.getElementById('conn-dot');
 const connText = document.getElementById('conn-text');
 
+/* ===== HUD de consumo do PC (evento SSE `system` no /stream) =====
+ * Snapshot + history (seed) no connect; push a cada 2 s depois.
+ * Buffer local dos últimos 300 s. Gráfico em canvas 2D puro (sem libs). */
+const SYS_WINDOW_MS = 300000; // 5 min
+
+const hudEls = {
+  cpu: document.getElementById('chip-cpu'),
+  gpu: document.getElementById('chip-gpu'),
+  ram: document.getElementById('chip-ram'),
+  vram: document.getElementById('chip-vram'),
+};
+const hudExpandBtn = document.getElementById('hud-expand-btn');
+const hudChart = document.getElementById('hud-chart');
+const hudCanvas = document.getElementById('hud-chart-canvas');
+const hudEmpty = document.getElementById('hud-chart-empty');
+const hudCtx = hudCanvas.getContext('2d');
+
+let systemReceived = false; // já chegou algum `system`?
+let sseErrored = false;     // SSE em falha antes do 1º snapshot => estado erro
+let lastSystem = null;      // último snapshot {ts,cpu,gpu,ram}
+let sysBuffer = [];         // pontos {ts,cpu,gpu,ram} na janela de 300 s
+let chartOpen = false;
+
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+// Cores por série (paleta existente): CPU --working, GPU --done, RAM --thinking, VRAM --idle
+const SERIES_COLORS = {
+  cpu: cssVar('--working', '#4ade80'),
+  gpu: cssVar('--done', '#60a5fa'),
+  ram: cssVar('--thinking', '#facc15'),
+  vram: cssVar('--idle', '#94a3b8'),
+};
+
+// ---- formatação PT-BR (vírgula decimal, tabular-nums via CSS) ----
+function fmtPct(v) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  const r = Math.round(v * 10) / 10;
+  if (Number.isInteger(r)) return r.toLocaleString('pt-BR') + '%';
+  return r.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + '%';
+}
+function fmtGB(mb) {
+  // MB→GB com 1 decimal (vírgula); inteiro sem decimal ("16", não "16,0")
+  const r = Math.round((mb / 1024) * 10) / 10;
+  if (Number.isInteger(r)) return r.toLocaleString('pt-BR');
+  return r.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+function fmtMem(usedMB, totalMB) {
+  const u = Number.isFinite(usedMB) ? usedMB : null;
+  const t = Number.isFinite(totalMB) ? totalMB : null;
+  if (u == null && t == null) return '—';
+  if (t == null) return fmtGB(u) + ' GB';
+  if (u == null) return '— / ' + fmtGB(t) + ' GB';
+  return fmtGB(u) + ' / ' + fmtGB(t) + ' GB';
+}
+
+function setChip(chipEl, valueText, title, state) {
+  chipEl.classList.remove('hud-loading', 'hud-na', 'hud-error');
+  if (state) chipEl.classList.add('hud-' + state);
+  const val = chipEl.querySelector('.hud-chip-value');
+  if (val) val.textContent = valueText;
+  if (title != null) chipEl.title = title;
+}
+
+function renderSystemChips() {
+  if (!systemReceived || !lastSystem) {
+    // carregando (aguardando) OU erro (SSE falhou antes do 1º snapshot)
+    const st = sseErrored ? 'error' : 'loading';
+    const tip = sseErrored ? 'falha ao coletar métricas' : 'aguardando métricas';
+    for (const key of ['cpu', 'gpu', 'ram', 'vram']) {
+      setChip(hudEls[key], '—', key.toUpperCase() + ' — ' + tip, st);
+    }
+    return;
+  }
+  const snap = lastSystem;
+  const cpu = snap.cpu || {};
+  const gpu = snap.gpu || {};
+  const ram = snap.ram || {};
+  const gpuAvail = gpu.available === true;
+
+  // CPU
+  const cpuTxt = fmtPct(cpu.pct);
+  setChip(hudEls.cpu, cpuTxt, 'CPU — uso atual: ' + cpuTxt, cpu.pct == null ? 'na' : null);
+
+  // GPU — nunca esconder; indisponível => neutro "GPU indisponível" (dot idle)
+  if (gpuAvail) {
+    const gTxt = fmtPct(gpu.pct);
+    const namePart = gpu.name ? ' — ' + gpu.name : '';
+    setChip(hudEls.gpu, gTxt, 'GPU' + namePart + ' — ' + gTxt, gpu.pct == null ? 'na' : null);
+  } else {
+    setChip(hudEls.gpu, 'indisponível', 'GPU — indisponível', 'na');
+  }
+
+  // RAM
+  const ramTxt = fmtMem(ram.usedMB, ram.totalMB);
+  const ramPctPart = ram.pct != null ? ' (' + fmtPct(ram.pct) + ')' : '';
+  setChip(hudEls.ram, ramTxt, 'RAM — ' + ramTxt + ramPctPart,
+    (ram.usedMB == null && ram.totalMB == null) ? 'na' : null);
+
+  // VRAM (campos do bloco gpu)
+  if (gpuAvail && Number.isFinite(gpu.vramUsedMB) && Number.isFinite(gpu.vramTotalMB)) {
+    const vTxt = fmtMem(gpu.vramUsedMB, gpu.vramTotalMB);
+    setChip(hudEls.vram, vTxt, 'VRAM — ' + vTxt, null);
+  } else {
+    setChip(hudEls.vram, '—', 'VRAM — sem dados', 'na');
+  }
+}
+
+// ---- buffer de 300 s (merge da history no connect + append + descarte) ----
+function toPoint(p) {
+  if (!p || typeof p.ts !== 'number' || !Number.isFinite(p.ts)) return null;
+  return { ts: p.ts, cpu: p.cpu || null, gpu: p.gpu || null, ram: p.ram || null };
+}
+function mergeSystemPayload(data) {
+  // seed de history só no connect: substitui o buffer; depois garante o snapshot atual
+  if (Array.isArray(data.history)) {
+    const pts = [];
+    for (const h of data.history) {
+      const p = toPoint(h);
+      if (p) pts.push(p);
+    }
+    pts.sort((a, b) => a.ts - b.ts);
+    sysBuffer = pts;
+  }
+  const sp = toPoint({ ts: data.ts, cpu: data.cpu, gpu: data.gpu, ram: data.ram });
+  if (sp) {
+    const last = sysBuffer[sysBuffer.length - 1];
+    if (!last) sysBuffer.push(sp);
+    else if (sp.ts > last.ts) sysBuffer.push(sp);
+    else if (sp.ts === last.ts) sysBuffer[sysBuffer.length - 1] = sp;
+  }
+  // descarta o mais antigo fora da janela de 300 s
+  if (sysBuffer.length) {
+    const cutoff = sysBuffer[sysBuffer.length - 1].ts - SYS_WINDOW_MS;
+    let i = 0;
+    while (i < sysBuffer.length && sysBuffer[i].ts < cutoff) i++;
+    if (i > 0) sysBuffer.splice(0, i);
+  }
+  if (sysBuffer.length > 1000) sysBuffer.splice(0, sysBuffer.length - 1000);
+}
+
+// ---- gráfico canvas 2D puro ----
+function chartHeightCss() {
+  return window.innerWidth < 640 ? 80 : 90;
+}
+function sizeCanvas() {
+  const wrap = hudCanvas.parentElement;
+  const w = Math.max(1, wrap.clientWidth);
+  const h = chartHeightCss();
+  const dpr = window.devicePixelRatio || 1;
+  hudCanvas.style.height = h + 'px';
+  hudCanvas.width = Math.round(w * dpr);
+  hudCanvas.height = Math.round(h * dpr);
+  hudCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { w, h };
+}
+function drawSeriesLine(ctx, points, color, xFor, yFor) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  let started = false;
+  for (const p of points) {
+    if (p.v == null || !Number.isFinite(p.v)) { started = false; continue; } // quebra em null
+    const x = xFor(p.ts);
+    const y = yFor(p.v);
+    if (!started) { ctx.moveTo(x, y); started = true; }
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+function drawChart() {
+  if (!chartOpen) return; // não desenha colapsado (evita canvas de altura 0)
+  const { w, h } = sizeCanvas();
+  const ctx = hudCtx;
+  ctx.clearRect(0, 0, w, h);
+
+  const usable = sysBuffer.length >= 2;
+  hudEmpty.hidden = usable;
+  if (!usable) return; // faixa "coletando histórico…" visível
+
+  const padL = 8, padR = 8, padT = 6, padB = 16;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const now = Date.now();
+  const t0 = now - SYS_WINDOW_MS;
+  const xFor = (ts) => padL + ((ts - t0) / SYS_WINDOW_MS) * plotW;
+  const yFor = (pct) => padT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  // linhas-guia tracejadas 25/50/75%
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  for (const g of [25, 50, 75]) {
+    const y = yFor(g);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // marcadores "-5 min" / "agora"
+  ctx.save();
+  ctx.fillStyle = cssVar('--text-dim', '#b8aed0');
+  ctx.font = '10px "Segoe UI", system-ui, sans-serif';
+  ctx.textBaseline = 'bottom';
+  ctx.textAlign = 'left';
+  ctx.fillText('-5 min', padL, h);
+  ctx.textAlign = 'right';
+  ctx.fillText('agora', w - padR, h);
+  ctx.restore();
+
+  // séries (GPU ignorada quando indisponível, sem quebrar as demais)
+  const gpuAvail = lastSystem && lastSystem.gpu && lastSystem.gpu.available === true;
+  const series = [
+    { color: SERIES_COLORS.cpu, get: (p) => (p.cpu ? p.cpu.pct : null) },
+    { color: SERIES_COLORS.gpu, get: (p) => (gpuAvail && p.gpu ? p.gpu.pct : null) },
+    { color: SERIES_COLORS.ram, get: (p) => (p.ram ? p.ram.pct : null) },
+    { color: SERIES_COLORS.vram, get: (p) => (gpuAvail && p.gpu && Number.isFinite(p.gpu.vramUsedMB) && Number.isFinite(p.gpu.vramTotalMB) && p.gpu.vramTotalMB > 0 ? (p.gpu.vramUsedMB / p.gpu.vramTotalMB) * 100 : null) },
+  ];
+  for (const s of series) {
+    const pts = sysBuffer.map((p) => ({ ts: p.ts, v: s.get(p) }));
+    drawSeriesLine(ctx, pts, s.color, xFor, yFor);
+  }
+}
+
+// ---- expansão/colapso (só pelo botão; clicar fora NÃO colapsa) ----
+function setChartOpen(open) {
+  chartOpen = open;
+  hudChart.classList.toggle('hud-open', open);
+  hudExpandBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  hudExpandBtn.textContent = open ? '▴' : '▾';
+  if (open) requestAnimationFrame(drawChart); // redesenha após abrir (altura já aplicada)
+}
+hudExpandBtn.addEventListener('click', () => setChartOpen(!chartOpen));
+
+// ---- recebimento do evento `system` ----
+function onSystemEvent(e) {
+  let data;
+  try {
+    data = JSON.parse(e.data);
+  } catch {
+    return; // payload malformado: ignora, nunca lança exceção não tratada
+  }
+  if (!data || typeof data !== 'object') return;
+  systemReceived = true;
+  sseErrored = false; // dado chegou => sai de eventual estado de erro
+  lastSystem = { ts: data.ts, cpu: data.cpu, gpu: data.gpu, ram: data.ram };
+  mergeSystemPayload(data);
+  renderSystemChips();
+  if (chartOpen) drawChart();
+}
+
+// Estado inicial: carregando (— + pulso sutil + "aguardando métricas")
+renderSystemChips();
+
 const view = createScene(canvas);
 
 let list = [];
@@ -427,7 +687,14 @@ function connect() {
       .then(rebuild)
       .catch(() => {});
   };
-  es.onerror = () => setConn(false, 'reconectando…');
+  es.onerror = () => {
+    setConn(false, 'reconectando…');
+    // se ainda não houve nenhum snapshot, marcamos estado de erro (sem exceção)
+    if (!systemReceived) {
+      sseErrored = true;
+      renderSystemChips();
+    }
+  };
   es.addEventListener('init', (e) => rebuild(JSON.parse(e.data)));
   es.addEventListener('agent:create', (e) => upsert(JSON.parse(e.data)));
   es.addEventListener('agent:update', (e) => upsert(JSON.parse(e.data)));
@@ -436,11 +703,13 @@ function connect() {
     list = list.filter((a) => a.id !== id);
     removeAgent(id);
   });
+  es.addEventListener('system', onSystemEvent);
 }
 
 function resize() {
   const rect = stage.getBoundingClientRect();
   view.resize(rect.width, rect.height);
+  if (chartOpen) drawChart();
 }
 
 if (!hintEl) {
