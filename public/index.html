@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Apartamento de Agentes</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="hud">
+    <div class="hud-title">
+      <h1>🏠 Apartamento de Agentes</h1>
+      <p>Cada agente tem sua própria mesa — veja em tempo real o que eles estão fazendo.</p>
+    </div>
+    <div class="hud-status">
+      <span id="conn-dot" class="dot dot-off"></span>
+      <span id="conn-text">desconectado</span>
+    </div>
+  </header>
+
+  <main class="stage">
+    <canvas id="scene"></canvas>
+    <div class="overlay" id="overlay"></div>
+  </main>
+
+  <footer class="legend">
+    <span class="lg"><i class="sw sw-working"></i> trabalhando</span>
+    <span class="lg"><i class="sw sw-thinking"></i> pensando</span>
+    <span class="lg"><i class="sw sw-idle"></i> ocioso</span>
+    <span class="lg"><i class="sw sw-done"></i> concluído</span>
+    <span class="lg"><i class="sw sw-error"></i> erro</span>
+  </footer>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/": "./vendor/addons/"
+      }
+    }
+  </script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

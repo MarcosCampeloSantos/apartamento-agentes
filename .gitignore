@@ -1,0 +1,6 @@
+# estado runtime (registros de agentes, logs)
+data/
+*.log
+
+# dependencias (projeto zero-dep, mas previne)
+node_modules/

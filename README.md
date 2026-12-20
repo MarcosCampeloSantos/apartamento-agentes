@@ -1,0 +1,148 @@
+# 🏠 Apartamento de Agentes
+
+Apartamento 3D no navegador (Three.js) onde cada agente tem sua mesa, um robozinho e um cartão flutuante com tarefa, status e progresso em tempo real.
+
+## Requisitos
+
+- Node.js **22+** (o bridge usa `node:sqlite` e `fetch` nativos) — servidor e bridge com **zero dependências** (não precisa de `npm install`)
+- Frontend usa **Three.js r160 vendorizado** em `public/vendor/` (funciona offline, sem CDN)
+
+## Como rodar
+
+```
+node server.js
+```
+
+- Porta padrão: `3000` (customize com variável de ambiente `PORT`)
+- Abrir: http://localhost:3000
+- Sem dados salvos, o servidor sobe com 5 agentes de demonstração simulando trabalho
+- Desligar o simulador: `node server.js --no-sim`
+
+O estado é persistido em `data/agents.json` (criado automaticamente).
+
+## API REST
+
+| Método | Rota                | Descrição                                  |
+| ------ | ------------------- | ------------------------------------------ |
+| GET    | `/api/agents`       | Lista todos os agentes                     |
+| POST   | `/api/agents`       | Cria um agente                             |
+| GET    | `/api/agents/:id`   | Um agente                                  |
+| PATCH  | `/api/agents/:id`   | Atualização parcial                        |
+| PUT    | `/api/agents/:id`   | Substituição completa                      |
+| DELETE | `/api/agents/:id`   | Remove o agente                            |
+| GET    | `/stream`           | Stream SSE de atualizações em tempo real   |
+
+### Payload do agente
+
+```json
+{
+  "name": "Ana",
+  "role": "Pesquisa",
+  "emoji": "🔍",
+  "status": "working",
+  "task": "Buscando referências na web",
+  "progress": 42
+}
+```
+
+- `status`: `working` | `thinking` | `idle` | `done` | `error`
+- `progress`: 0–100
+- `id` é gerado pelo servidor na criação
+
+### Eventos SSE (`/stream`)
+
+| Evento          | `data`                          | Quando                  |
+| --------------- | ------------------------------- | ----------------------- |
+| `init`          | array de todos os agentes       | conexão estabelecida    |
+| `agent:create`  | o agente criado                 | POST                    |
+| `agent:update`  | o agente atualizado             | PATCH/PUT/simulador     |
+| `agent:delete`  | `{ "id": "..." }`               | DELETE                  |
+
+## Plugando um agente real
+
+```bash
+curl -X POST http://localhost:3000/api/agents \
+  -H "Content-Type: application/json" \
+  -d "{\"name\":\"Bot\",\"role\":\"Automação\",\"emoji\":\"🤖\",\"status\":\"working\",\"task\":\"Deploy\",\"progress\":10}"
+
+curl -X PATCH http://localhost:3000/api/agents/<id> \
+  -H "Content-Type: application/json" \
+  -d "{\"progress\":55,\"task\":\"Subindo container\"}"
+```
+
+O cartão no apartamento reflete a mudança instantaneamente (SSE).
+
+## Equipe e fluxo de orquestração
+
+Todos os agentes do site são **reais** (subagentes/custom agents do opencode em `~/.config/opencode/agents/`):
+
+```
+Usuário ➔ Tech Lead (analisa e divide) ➔ Front-end ⇄ Back-end (executam e alinham integração)
+        ➔ QA (valida) ➔ [erro: retorna ao agente responsável] ➔ Tech Lead (consolida) ➔ Usuário
+```
+
+| Agente       | ID opencode   | Modo       | Papel                                                          |
+| ------------ | ------------- | ---------- | -------------------------------------------------------------- |
+| `Tech Lead`  | `tech-lead`   | `primary`  | Orquestrador: ponto único de contato, divide, roteia, consolida; só entrega após "OK" do QA. O card do site espelha a **sessão primária ao vivo** (quem fala com o usuário); `tech-lead.md` também codifica o papel para runs assíncronos (`opencode run --agent tech-lead`) |
+| `Front-end`  | `front-end`   | `subagent` | Interface/usabilidade/responsividade; alinha contratos com Back-end |
+| `Back-end`   | `back-end`    | `subagent` | Regras de negócio, APIs, banco, segurança, performance; alinha contratos com Front-end |
+| `QA`         | `qa`          | `subagent` | Valida 100% das premissas; devolve retrabalho **direto** ao responsável; aprova ao Tech Lead |
+
+Regras de roteamento embutidas nas defs:
+
+- **Tech Lead** não edita código (deny `edit`) e só pode lançar `front-end`, `back-end`, `qa`
+- **Front-end ⇄ Back-end** alinham contratos diretamente: cada um pode consultar o outro como subagente aninhado e/ou registrar o acordo em `docs/contrato-api.md`
+- **QA** não corrige (deny `edit`); devolve retrabalho lançando o agente responsável diretamente (sem passar pelo Tech Lead)
+- **QA** só aprova ao Tech Lead com tudo validado
+
+### Governança e autonomia (regras dos 4 agentes)
+
+- **Contrato de integração:** Tech Lead ou Back-end fixam o contrato (rotas, métodos, payloads, respostas, erros) em `docs/contrato-api.md` antes da implementação paralela; alterar o contrato em andamento exige notificação imediata entre Front-end e Back-end
+- **Autonomia vs. escalação:** decisões técnicas (nomenclatura interna, refatoração local, padrões visuais existentes) resolvidas no agente e registradas só no resumo final; ambiguidade de regra de negócio não se inventa — Tech Lead consolida as dúvidas em lista única para o usuário
+- **Circuit breaker:** ciclo QA ⇄ FE/BE máximo de **3 iterações**; após a 3ª falha o QA escala o bloqueio ao Tech Lead (decisão técnica ou consulta ao usuário)
+- **Handoff padrão:** FE/BE→QA traz arquivos alterados, o que foi implementado e cenários de teste; QA→responsável traz requisito não atendido, esperado vs. atual e ação corretiva
+
+Execução avulsa de um elo do fluxo:
+
+```
+opencode run --agent tech-lead --dir <projeto> "<escopo do usuário>"
+```
+
+## Status reais via bridge (`bridge.js`)
+
+**Todo agente exibido no site espelha um agente real do opencode.** Um processo separado lê o banco de sessões (`~/.local/share/opencode/opencode.db`, tabelas `session`/`part`) e atualiza os cards sozinho (a cada 3s):
+
+| Agente        | Fonte no opencode                                             | Mapeamento                                       |
+| ------------- | ------------------------------------------------------------- | ------------------------------------------------ |
+| `opencode`    | última atividade de qualquer sessão (`part`)                  | `reasoning` → `thinking`; `tool` → `working`; quieto >25s → `idle` |
+| `Auditor CSS` | sessão mais recente com `session.agent = auditor-css`         | idem, por sessão; concluída → `done`             |
+
+```
+node bridge.js   # rode em paralelo ao server.js
+```
+
+## Criando um agente real (regra do site)
+
+Para qualquer agente novo exibido no apartamento:
+
+1. **Agente real**: crie `~/.config/opencode/agents/<id>.md` (frontmatter com `description`, `mode: subagent`, `permissions`; corpo = system prompt)
+2. **Registro no site**: `POST /api/agents` com `name` = nome de exibição
+3. **Bridge**: adicione `{ site: '<nome>', kind: 'byAgent', agent: '<id>' }` em `SOURCES` no topo do `bridge.js`
+4. **Execução**: `opencode run --agent <id> --dir <projeto> "<tarefa>"` — o card passa a mostrar a sessão real (título, ferramenta, raciocínio) ao vivo
+
+## Estrutura
+
+```
+server.js            # servidor HTTP, REST, SSE, persistência e simulador
+bridge.js            # observador: lê atividade real e atualiza status via API
+public/index.html    # canvas 3D + overlay de cartões + importmap
+public/scene3d.js    # cena Three.js: sala, mesas, robozinhos, iluminação, sombras
+public/app.js        # consome a API/SSE, projeta os cartões na tela via câmera
+public/style.css     # HUD, legendas e cartões
+public/vendor/       # three.module.min.js + addons/OrbitControls.js (r160)
+data/agents.json     # estado persistido
+```
+
+## Layout
+
+São 9 mesas em grade 3×3. Agentes preenchem os slots em ordem de criação. Arraste com o mouse para orbitar a câmera (scroll = zoom); os cartões acompanham cada mesa via projeção da câmera.
