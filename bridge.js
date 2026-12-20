@@ -1,6 +1,7 @@
 'use strict';
 
 const { DatabaseSync } = require('node:sqlite');
+const { scanDefs, nameFor } = require('./agent-defs');
 
 const API = 'http://localhost:3000';
 const DB = 'C:/Users/marco/.local/share/opencode/opencode.db';
@@ -8,16 +9,17 @@ const ACTIVE_MS = 10000;
 const LOOP_MS = 3000;
 
 // Todo agente exibido no site deve espelhar um agente REAL do opencode.
-// kind 'global'  -> última atividade de qualquer sessão (a instância opencode desta máquina)
-// kind 'byAgent' -> sessões cujo campo session.agent == agent (subagente real do opencode)
-const SOURCES = [
-  { site: 'Tech Lead', kind: 'global' },
-  { site: 'Front-end', kind: 'byAgent', agent: 'front-end' },
-  { site: 'Back-end', kind: 'byAgent', agent: 'back-end' },
-  { site: 'QA', kind: 'byAgent', agent: 'qa' },
-  { site: 'DevOps', kind: 'byAgent', agent: 'devops' },
-  { site: 'Produto', kind: 'byAgent', agent: 'produto' },
-];
+// As fontes agora são derivadas dos defs (~/.config/opencode/agents/*.md) a
+// cada tick, usando o MESMO nameFor do server (nomes casam 1:1 com os cards).
+// kind 'global'  -> mode primary (última atividade de qualquer sessão)
+// kind 'byAgent' -> sessões cujo campo session.agent == agent (subagente real)
+function buildSources() {
+  return scanDefs().map((d) => ({
+    site: nameFor(d.id),
+    kind: /primary/.test(d.mode || '') ? 'global' : 'byAgent',
+    agent: d.id,
+  }));
+}
 
 function detailFromPartData(raw) {
   try {
@@ -250,7 +252,8 @@ async function tick() {
     return;
   }
   try {
-    for (const src of SOURCES) {
+    const sources = buildSources();
+    for (const src of sources) {
       const res = src.kind === 'byAgent' ? agentState(db, src.agent) : globalState(db);
       if (!res) continue;
       const insights = res.state && res.sessionId ? buildInsights(db, res.sessionId) : null;
@@ -264,9 +267,9 @@ async function tick() {
 // Só inicia o loop de poll quando executado diretamente (node bridge.js).
 // Ao ser importado (ex.: testes/dumps isolados), apenas expõe as funções.
 if (require.main === module) {
-  console.log('bridge v2 iniciado — mapeando agentes reais:', SOURCES.map((s) => s.site + (s.agent ? '=' + s.agent : '=global')).join(', '));
+  console.log('bridge v2 iniciado — mapeando agentes reais:', buildSources().map((s) => s.site + '=' + (s.kind === 'global' ? 'global' : s.agent)).join(', '));
   tick();
   setInterval(tick, LOOP_MS);
 }
 
-module.exports = { buildInsights, globalState, agentState, tick, SOURCES, DB };
+module.exports = { buildInsights, globalState, agentState, tick, buildSources, DB };
