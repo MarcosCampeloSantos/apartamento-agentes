@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/OrbitControls.js';
 export const STATUS_HEX = {
   working: 0x4ade80,
   thinking: 0xfacc15,
+  esperando: 0xa78bfa,
   idle: 0x94a3b8,
   done: 0x60a5fa,
   error: 0xf87171,
