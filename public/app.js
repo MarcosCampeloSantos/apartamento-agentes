@@ -6,9 +6,10 @@ const STATUS_PT = {
   idle: 'ocioso',
   done: 'concluído',
   error: 'erro',
+  truncated: 'truncado',
 };
 
-const SPEED = { working: 2.2, thinking: 0.8, idle: 1, done: 1, error: 3 };
+const SPEED = { working: 2.2, thinking: 0.8, idle: 1, done: 1, error: 3, truncated: 1 };
 const ANCHOR = { x: 0.35, y: 1.62, z: -0.9 };
 
 const stage = document.querySelector('.stage');

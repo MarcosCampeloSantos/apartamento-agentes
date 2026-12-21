@@ -7,6 +7,7 @@ export const STATUS_HEX = {
   idle: 0x94a3b8,
   done: 0x60a5fa,
   error: 0xf87171,
+  truncated: 0xf59e0b,
 };
 
 // Fileiras da equipe: colunas deslocadas para oeste para abrir a faixa leste (zona executiva).
