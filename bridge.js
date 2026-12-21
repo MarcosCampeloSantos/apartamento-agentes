@@ -98,6 +98,212 @@ function lastMessageFinish(db, sessionId) {
   }
 }
 
+// A mensagem dona do último part da sessão está FINALIZADA no DB? (linha 3 da
+// tabela de precedência, refinada pelo TL no ciclo 2 / C6)
+// Sinalizador — evidência do DB real (2026-12-21): mensagem em andamento tem
+// `finish` ausente/null E `time.completed` ausente (9 assistentes nesse
+// estado; o caso vivo do C6 — text gravado ~3 ms após a part task running,
+// mesma mensagem aberta — é exatamente esse shape). Mensagens finalizadas têm
+// `time.completed` presente — inclusive as 32 variantes com finish null
+// (12 normais + 20 com error) — por isso o sinal é finish NÃO vazio OU
+// time.completed presente (finish sozinho classificaria as 32 como abertas).
+// Sem vínculo recuperável (message_id null/ausente, mensagem não encontrada)
+// ou erro de leitura → assume FINALIZADA (conservador = comportamento antigo:
+// suprime a espera). A query do último part espelha a ordenação dos chamadores
+// (globalState/agentState: ORDER BY time_updated DESC).
+function isLastPartInFinalizedMessage(db, sessionId) {
+  try {
+    const row = db
+      .prepare('SELECT message_id AS mid FROM part WHERE session_id = ? ORDER BY time_updated DESC LIMIT 1')
+      .get(sessionId);
+    if (!row || !row.mid) return true;
+    const m = db
+      .prepare(
+        `SELECT json_extract(data, '$.finish') AS finish,
+                json_extract(data, '$.time.completed') AS completed
+         FROM message WHERE id = ?`
+      )
+      .get(row.mid);
+    if (!m) return true;
+    const finish = typeof m.finish === 'string' ? m.finish.trim() : '';
+    return finish !== '' || (m.completed !== null && m.completed !== undefined);
+  } catch {
+    return true;
+  }
+}
+
+// ---------- status 'esperando' (demanda status_esperando, 2026-12-21) ----------
+// Parte tool 'task' mais recente com status 'running' na sessão de exibição
+// (D1: apenas a mais recente — 0 casos de simultâneas observados). Read-only;
+// qualquer erro (DB ilegível/query) -> null: sem espera neste tick, o próximo
+// tenta de novo. Trigger é SOMENTE 'running' ('pending' nunca foi observado no
+// DB — achado 1 do Produto; se um dia surgir, não dispara espera).
+function findRunningTask(db, sessionId) {
+  if (!sessionId) return null;
+  try {
+    const row = db
+      .prepare(
+        `SELECT data FROM part
+         WHERE session_id = ?
+           AND json_extract(data, '$.type') = 'tool'
+           AND (json_extract(data, '$.tool') = 'task' OR json_extract(data, '$.tool.name') = 'task')
+           AND json_extract(data, '$.state.status') = 'running'
+         ORDER BY time_updated DESC, id DESC
+         LIMIT 1`
+      )
+      .get(sessionId);
+    if (!row) return null;
+    return JSON.parse(row.data);
+  } catch {
+    return null;
+  }
+}
+
+// Nome de exibição do filho na ordem do contrato §1.2:
+// a) state.metadata.sessionId -> session.agent (link canônico — a filha nasce
+//    no spawn, verificado ao vivo pelo Produto);
+// b) fallback: filha mais recente via parent_id;
+// c) fallback: state.input.subagent_type;
+// d) nada resolvido -> '' (waitingFor omitido; chip só "esperando").
+// input.description NUNCA é fonte de nome (6/24 ocorrências não casam o padrão
+// "Nome: " — achado 4 do Produto).
+function resolveWaitingFor(db, taskData, parentSessionId) {
+  try {
+    const st = taskData && taskData.state;
+    const metaSid = st && st.metadata && typeof st.metadata.sessionId === 'string' ? st.metadata.sessionId.trim() : '';
+    if (metaSid) {
+      const row = db.prepare('SELECT agent FROM session WHERE id = ?').get(metaSid);
+      if (row && row.agent) return nameFor(row.agent);
+    }
+    if (parentSessionId) {
+      const row = db
+        .prepare('SELECT agent FROM session WHERE parent_id = ? ORDER BY time_created DESC LIMIT 1')
+        .get(parentSessionId);
+      if (row && row.agent) return nameFor(row.agent);
+    }
+    const subagent = st && st.input && typeof st.input.subagent_type === 'string' ? st.input.subagent_type.trim() : '';
+    if (subagent) return nameFor(subagent);
+  } catch {
+    // erro de leitura no meio da resolução — cai para omissão do nome
+  }
+  return '';
+}
+
+// ---------- limiar x filho vivo (ciclo 3 — decisão TL, contrato §2b) ----------
+// A linha 1 (quiet > IDLE_MS) NÃO suprime 'esperando' quando a task running tem
+// FILHO VIVO: sessão filha (mesma cadeia do ciclo 1 — metadata.sessionId,
+// fallback filhas parent_id mais recentes) com atividade recente (último
+// time_updated de partes/mensagens <= IDLE_MS — o mesmo limiar configurável).
+// Filho morto/ausente/sem atividade (ex.: só subagent_type resolvível — não
+// identifica sessão) -> false: linha 1 aplicada como hoje (órfãs voltam a
+// idle no limiar; espera permanente fica limitada à janela do limiar).
+// Consultas read-only extras só quando há task running no tick.
+function findLivingChildSession(db, taskData, parentSessionId) {
+  try {
+    const st = taskData && taskData.state;
+    const metaSid = st && st.metadata && typeof st.metadata.sessionId === 'string' ? st.metadata.sessionId.trim() : '';
+    if (metaSid) {
+      const row = db.prepare('SELECT id FROM session WHERE id = ?').get(metaSid);
+      if (row) return metaSid;
+    }
+    if (parentSessionId) {
+      const row = db
+        .prepare('SELECT id FROM session WHERE parent_id = ? ORDER BY time_created DESC LIMIT 1')
+        .get(parentSessionId);
+      if (row) return row.id;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Última atividade da filha (partes + mensagens), read-only; null sem nada.
+// UNION ALL + MAX numa query só; espelha o schema real (message.time_updated
+// existe no DB real — NOT NULL).
+function childLastActivity(db, childId) {
+  try {
+    const row = db
+      .prepare(
+        `SELECT MAX(t) AS last FROM (
+           SELECT time_updated AS t FROM part WHERE session_id = ?
+           UNION ALL
+           SELECT time_updated AS t FROM message WHERE session_id = ?
+         )`
+      )
+      .get(childId, childId);
+    if (!row || row.last === null || row.last === undefined) return null;
+    const n = Number(row.last);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasLivingChild(db, taskData, parentSessionId) {
+  const childId = findLivingChildSession(db, taskData, parentSessionId);
+  if (!childId) return false;
+  const last = childLastActivity(db, childId);
+  if (last === null) return false;
+  return Date.now() - last <= IDLE_MS;
+}
+
+// Estado 'esperando' para os ramos que decidem por si (limiar — ciclo 3):
+// task string = montagem atual do último part (detail), como nos ramos 1/2
+// (Produto §3.3 — a decisão de espera não altera a montagem); waitingFor
+// incluído só quando resolvido (contrato §0).
+function waitingState(db, taskData, taskText, parentSessionId) {
+  const state = { status: 'esperando', task: taskText };
+  const wf = resolveWaitingFor(db, taskData, parentSessionId);
+  if (wf) state.waitingFor = wf;
+  return state;
+}
+
+// Detecção de 'esperando' na janela ativa. Devolve o nome de exibição do filho
+// (pode ser '' — não resolvido, waitingFor omitido) ou null quando a regra atual
+// prevalece. Precedência (tabela do contrato §1 — obrigatória, com a linha 3
+// refinada pelo TL no ciclo 2 / C6):
+// - truncamento ganha: último part com reason 'length' (isTruncatedPart) OU
+//   última mensagem com finish 'length' (sinal terminal pré-existente);
+// - último part terminal (text/step-finish): task running é suprimida (resíduo
+//   de sessão interrompida — done/idle atuais) SOMENTE quando o part terminal
+//   pertence a uma mensagem REALMENTE FINALIZADA no DB (finish registrado ou
+//   time.completed — isLastPartInFinalizedMessage); mensagem em andamento
+//   (text gravado durante o streaming, após a part task) + task running → a
+//   espera vence working/thinking (caso vivo do C6);
+// - caso normal (task running é o último part): espera sobrepõe
+//   working/thinking.
+// Chamada apenas nas janelas quiet <= IDLE_MS: o limiar de ociosidade mata a
+// espera (regras atuais intactas no ramo 3 de agentState / ramo morto do
+// globalState).
+function detectEsperando(db, info, sessionId) {
+  try {
+    if (isTruncatedPart(info)) return null;
+    if (info && (info.type === 'text' || info.type === 'step-finish')) {
+      // Linha 3 refinada: resíduo só vale para mensagem finalizada no DB.
+      if (isLastPartInFinalizedMessage(db, sessionId)) return null;
+    }
+    const task = findRunningTask(db, sessionId);
+    if (!task) return null;
+    if (lastMessageFinish(db, sessionId) === 'length') return null; // truncamento (finish:'length') ganha
+    return resolveWaitingFor(db, task, sessionId);
+  } catch {
+    return null;
+  }
+}
+
+// Aplica 'esperando' sobre o estado já calculado: a string de task mantém a
+// montagem atual (Produto §3.3 — a decisão de espera vem da detecção, não do
+// último part); só o status muda e waitingFor entra apenas quando resolvido
+// (contrato §0: campo presente somente quando há nome).
+function applyWaiting(db, info, sessionId, current) {
+  const waitingFor = detectEsperando(db, info, sessionId);
+  if (waitingFor === null) return current;
+  const next = { status: 'esperando', task: current.task };
+  if (waitingFor) next.waitingFor = waitingFor;
+  return next;
+}
+
 // ---------- insights (raciocínio + tokens) ----------
 const INSIGHT_MAX_STEPS = 12;
 const INSIGHT_MAX_THINKING = 600;
@@ -282,11 +488,27 @@ function globalState(db) {
     if (isTruncatedPart(partInfo(row.d)) || lastMessageFinish(db, live.id) === 'length') {
       return { state: { status: 'truncated', task: 'Sessão truncada — teto de output atingido' }, sessionId: live.id };
     }
+    // Ciclo 3 (decisão TL, §2b): o limiar NÃO suprime esperando quando a task
+    // running tem filho vivo (atividade da filha <= IDLE_MS) — delegações
+    // longas (> IDLE_MS de silêncio do pai). Task string = montagem do último
+    // part (detail + título), como no ramo ativo; truncated (linha 2) ganha.
+    const deadTask = findRunningTask(db, live.id);
+    if (deadTask && hasLivingChild(db, deadTask, live.id)) {
+      const { detail } = detailFromPartData(row.d);
+      const title = row.title ? ' — sessão "' + row.title + '"' : '';
+      return { state: waitingState(db, deadTask, detail + title, live.id), sessionId: live.id };
+    }
     return { state: { status: 'idle', task: 'Sessão ociosa — aguardando comandos' }, sessionId: live.id };
   }
   const { status, detail } = detailFromPartData(row.d);
   const title = row.title ? ' — sessão "' + row.title + '"' : '';
-  return { state: { status, task: detail + title }, sessionId: live.id };
+  // Task 'task' running na sessão de exibição -> 'esperando' (contrato §1);
+  // truncamento bloqueia; último part terminal bloqueia somente se a mensagem
+  // está FINALIZADA no DB (linha 3 refinada, ciclo 2 / C6); ramo morto
+  // (acima) intacto.
+  const info = partInfo(row.d);
+  const state = applyWaiting(db, info, live.id, { status, task: detail + title });
+  return { state, sessionId: live.id };
 }
 
 function agentState(db, agentId) {
@@ -303,26 +525,39 @@ function agentState(db, agentId) {
   const info = partInfo(p.d);
 
   // 1) Atividade recente (<= ACTIVE_MS): status fino pelo último part
-  //    (step-finish com reason 'length' já mapeia para 'truncated').
+  //    (step-finish com reason 'length' já mapeia para 'truncated'). Task
+  //    'running' na sessão sobrepõe working/thinking -> 'esperando' (contrato
+  //    §1); truncamento e último part terminal bloqueiam a espera.
   if (quiet <= ACTIVE_MS) {
     const { status, detail } = detailFromPartData(p.d);
-    return { state: { status, task: title + ' — ' + detail }, sessionId: s.id };
+    const state = applyWaiting(db, info, s.id, { status, task: title + ' — ' + detail });
+    return { state, sessionId: s.id };
   }
 
   // 2) Janela de ociosidade (ACTIVE_MS..IDLE_MS): truncamento e fim de fluxo
   //    são terminais; ferramenta em andamento mantém o agente ativo (o part
   //    não atualiza enquanto a tool roda); o demais permanece ativo até o
-  //    limiar de ociosidade configurável.
+  //    limiar de ociosidade configurável. Task 'task' running vira
+  //    'esperando' nos ramos de atividade (working) e, na linha 3 refinada
+  //    (ciclo 2 / C6), também no ramo terminal quando a mensagem NÃO está
+  //    finalizada no DB — resíduo de mensagem finalizada mantém done.
   if (quiet <= IDLE_MS) {
     if (info.type === 'tool' && info.toolInProgress) {
-      return { state: { status: 'working', task: title + ' — Executando ferramenta: ' + info.toolName }, sessionId: s.id };
+      const state = applyWaiting(db, info, s.id, {
+        status: 'working',
+        task: title + ' — Executando ferramenta: ' + info.toolName,
+      });
+      return { state, sessionId: s.id };
     }
     if (isTruncatedPart(info)) {
       return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
     }
     const terminal = info.type === 'step-finish' || info.type === 'text';
     if (terminal) {
-      return { state: { status: 'done', task: title + ' concluída' }, sessionId: s.id };
+      // Linha 3 refinada: mensagem finalizada mantém done (resíduo); mensagem
+      // em andamento + task running → espera (a delegação viva não é "concluída").
+      const state = applyWaiting(db, info, s.id, { status: 'done', task: title + ' concluída' });
+      return { state, sessionId: s.id };
     }
     // Último part não-terminal (reasoning, tool finalizada, step-start…): a
     // sessão pode ter parado no teto de output (mensagem finish='length') —
@@ -330,14 +565,23 @@ function agentState(db, agentId) {
     if (lastMessageFinish(db, s.id) === 'length') {
       return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
     }
-    return { state: { status: 'working', task: title + ' — Atividade em curso' }, sessionId: s.id };
+    const state = applyWaiting(db, info, s.id, { status: 'working', task: title + ' — Atividade em curso' });
+    return { state, sessionId: s.id };
   }
 
   // 3) Além do limiar de ociosidade: truncamento persiste como sinal terminal;
   //    sem ele, concluída (done) ou encerrada (idle) conforme o último part.
+  //    Ciclo 3 (decisão TL, §2b): exceção — o limiar NÃO suprime esperando
+  //    quando a task running tem filho vivo (atividade da filha <= IDLE_MS);
+  //    sem isso (filha morta/ausente) as regras ATUAIS valem (órfãs no limiar).
   const terminal = info.type === 'step-finish' || info.type === 'text';
   if (isTruncatedPart(info) || (!terminal && lastMessageFinish(db, s.id) === 'length')) {
     return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
+  }
+  const deadTask = findRunningTask(db, s.id);
+  if (deadTask && hasLivingChild(db, deadTask, s.id)) {
+    const { detail } = detailFromPartData(p.d);
+    return { state: waitingState(db, deadTask, title + ' — ' + detail, s.id), sessionId: s.id };
   }
   return {
     state: {
@@ -369,7 +613,11 @@ function statsSig(stats) {
 
 async function push(name, state, insights, stats) {
   if (!state) return;
-  const key = state.status + '|' + state.task + '|' + insightsSig(insights) + '|' + statsSig(stats);
+  // A chave de mudança inclui waitingFor (contrato status_esperando / critério
+  // 16 do QA): sem isso, esperando Front-end -> esperando QA — com
+  // status/task estáveis e iguais — nunca seria enviado (lição da demanda
+  // anterior: stats fora da chave causava PATCH supérfluo/faltante).
+  const key = state.status + '|' + state.task + '|' + String(state.waitingFor || '') + '|' + insightsSig(insights) + '|' + statsSig(stats);
   if (cache.get(name) === key) return;
   cache.set(name, key);
   try {
@@ -378,6 +626,9 @@ async function push(name, state, insights, stats) {
     const agent = agents.find((a) => a.name === name);
     if (!agent) return;
     const body = { status: state.status, task: state.task };
+    // waitingFor só existe quando o estado é 'esperando' com nome resolvido
+    // (applyWaiting omitiu nos demais casos) — retrocompat garantida.
+    if (state.waitingFor) body.waitingFor = state.waitingFor;
     if (insights) body.insights = insights;
     if (stats) body.stats = stats;
     await fetch(API + '/api/agents/' + agent.id, {
@@ -420,4 +671,25 @@ if (require.main === module) {
   setInterval(tick, LOOP_MS);
 }
 
-module.exports = { buildInsights, globalState, agentState, tick, push, buildSources, buildAgentStats, originAgentsOf, statsSig, DB };
+module.exports = {
+  buildInsights,
+  globalState,
+  agentState,
+  tick,
+  push,
+  buildSources,
+  buildAgentStats,
+  originAgentsOf,
+  statsSig,
+  // demanda status_esperando (testáveis isoladamente — ver tests/ da demanda):
+  findRunningTask,
+  resolveWaitingFor,
+  detectEsperando,
+  applyWaiting,
+  isLastPartInFinalizedMessage,
+  // ciclo 3 (limiar x filho vivo):
+  findLivingChildSession,
+  childLastActivity,
+  hasLivingChild,
+  DB,
+};
