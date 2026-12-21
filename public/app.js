@@ -397,15 +397,19 @@ function closeDrawer() {
 
 function drawerStepEl(step, agentId, num, originAgent) {
   const wrap = el('div', 'drawer-step');
-  // Prefixo cronológico do bloco (contrato §2): "#N · <Agente> · <hh:mm:ss>".
+  // Prefixo cronológico do bloco (contrato drawer-desc §1): "#N · <Agente> · <hh:mm:ss>".
   // Sem originAgent (payload antigo) degrada para "#N · <hh:mm:ss>" sem erro.
   const hora = horaLocal(step.ts) || '—';
+  // Chave estável do passo (mesma fórmula de drawerOpenSteps): serve de estado
+  // expandir/recolher e de âncora de scroll em syncDrawer (data-anchor).
+  const stepKey = agentId + '#' + (step.id != null ? step.id : step.ts);
+  wrap.dataset.anchor = stepKey;
   wrap.appendChild(el('div', 'drawer-step-time',
     '#' + num + (originAgent ? ' · ' + originAgent : '') + ' · ' + hora));
 
   const thinking = typeof step.thinking === 'string' ? step.thinking.trim() : '';
   if (thinking) {
-    const key = agentId + '#' + (step.id != null ? step.id : step.ts);
+    const key = stepKey;
     const block = el('div', 'drawer-think', thinking);
     const btn = el('button', 'drawer-think-toggle', 'expandir');
     btn.type = 'button';
@@ -480,8 +484,13 @@ function buildReasonSection(steps, agentId, originAgent) {
   if (!steps.length) {
     rcSection.appendChild(el('div', 'drawer-empty', 'Sem dados de raciocínio para esta sessão'));
   } else {
-    // Numeração sequencial derivada da posição na lista já ordenada (contrato §2).
-    steps.forEach((step, i) => rcSection.appendChild(drawerStepEl(step, agentId, i + 1, originAgent)));
+    // Numeração cronológica #1..#N pela posição na lista ASC (empates preservam a
+    // ordem da API), exibição invertida: topo = mais recente = #N, base = #1
+    // (contrato drawer-desc §1). NÃO renumerar por posição visual — os números
+    // saem do índice ASC e a ordem de render é percorrida de trás para frente.
+    for (let i = steps.length - 1; i >= 0; i--) {
+      rcSection.appendChild(drawerStepEl(steps[i], agentId, i + 1, originAgent));
+    }
   }
   return rcSection;
 }
@@ -489,9 +498,9 @@ function buildReasonSection(steps, agentId, originAgent) {
 function renderDrawer(agent) {
   const insights = agent.insights && typeof agent.insights === 'object' ? agent.insights : null;
   const tokens = (insights && insights.tokens) || {};
-  // Ordem cronológica ASC — mais antigo no topo (#1, padrão log de conversa).
-  // Empate de ts mantém a ordem da API (sort estável). Desvio aprovado do DESC
-  // original pelo Tech Lead (contrato §2).
+  // Base de cálculo: ordem cronológica ASC estável por ts (empates preservam a
+  // ordem da API) — daí sai a numeração #1..#N; a exibição é invertida em
+  // buildReasonSection (topo = mais recente = #N, contrato drawer-desc §1).
   const steps = insights && Array.isArray(insights.steps)
     ? [...insights.steps].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')))
     : [];
@@ -544,10 +553,26 @@ function openDrawer(agent) {
   drawerSig = insightsSig(cur);
   drawerOpenSteps.clear();
   renderDrawer(cur);
+  // Abrir/troca de card: render novo ⇒ topo (contrato drawer-desc §1.3d) —
+  // o bloco mais recente (#N) fica visível com scrollTop = 0.
+  const nb = drawer.querySelector('.drawer-body');
+  if (nb) nb.scrollTop = 0;
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   const closeBtn = drawer.querySelector('.drawer-close');
   if (closeBtn) closeBtn.focus();
+}
+
+// Primeiro .drawer-step visível no viewport do container rolável: chave estável
+// (data-anchor = agentId#(id||ts)) + offsetTop — base da âncora de scroll.
+function drawerVisibleAnchor(body) {
+  const bodyTop = body.getBoundingClientRect().top;
+  for (const step of body.querySelectorAll('.drawer-step')) {
+    if (step.getBoundingClientRect().bottom > bodyTop) {
+      return { key: step.dataset.anchor, top: step.offsetTop };
+    }
+  }
+  return null;
 }
 
 function syncDrawer(agent) {
@@ -556,12 +581,35 @@ function syncDrawer(agent) {
   if (sig === drawerSig) return;
   drawerSig = sig;
   const body = drawer.querySelector('.drawer-body');
-  const nearTop = body ? body.scrollTop < 24 : true;
   const prevTop = body ? body.scrollTop : 0;
+  // (a) Usuário no topo: mantém 0 sem compensação — bloco novo nasce visível
+  // entrando em cima (feed natural), repaint instantâneo, sem animação.
+  const nearTop = !body || prevTop < 24;
+  // (b) Usuário no meio/fundo: registra o primeiro .drawer-step visível antes
+  // do render (chave + offsetTop) para compensar o delta depois.
+  const anchor = body && !nearTop ? drawerVisibleAnchor(body) : null;
   renderDrawer(agent);
   const nb = drawer.querySelector('.drawer-body');
   if (!nb) return;
-  nb.scrollTop = nearTop ? 0 : prevTop;
+  if (nearTop) {
+    nb.scrollTop = 0;
+    return;
+  }
+  if (anchor && anchor.key != null) {
+    let again = null;
+    for (const step of nb.querySelectorAll('.drawer-step')) {
+      if (step.dataset.anchor === anchor.key) { again = step; break; }
+    }
+    if (again) {
+      // Reencontrou o bloco: desloca o scrollTop para mantê-lo na mesma
+      // posição do viewport (deslocamento ≈ 0 px).
+      nb.scrollTop = prevTop + (again.offsetTop - anchor.top);
+      return;
+    }
+  }
+  // (c) Âncora descartada (bloco fora da janela de 12): mantém o scrollTop
+  // anterior com clamp ao novo scrollHeight (D2 do contrato drawer-desc).
+  nb.scrollTop = Math.max(0, Math.min(prevTop, nb.scrollHeight - nb.clientHeight));
 }
 
 // ---------- stats do card (contrato §3 da demanda ux-status-agentes) ----------
