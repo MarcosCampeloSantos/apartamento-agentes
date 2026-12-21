@@ -14,6 +14,16 @@ const LOOP_MS = 3000;
 // card cair para idle; tool presa em 'running' (sessão morta) vira idle no limiar.
 const IDLE_MS = Math.max(1, Number(process.env.BRIDGE_IDLE_SECONDS) || 120) * 1000;
 
+// Conjunto de sessões que alimenta o card 'global' (mode primary): o mesmo
+// filtro que globalState já usa para escolher a sessão de exibição.
+const GLOBAL_ORIGIN_AGENTS = ['build', 'plan', 'tech-lead'];
+
+// Teto de saída por mensagem — espelha o valor de "limit" -> "output" em
+// ~/.config/opencode/opencode.jsonc. Constante por contrato (demanda
+// ux-status-agentes, seção 3): o bridge reporta o mesmo número que o site
+// usa como denominador no card de stats.
+const OUTPUT_CAP = 8192;
+
 // Todo agente exibido no site deve espelhar um agente REAL do opencode.
 // As fontes agora são derivadas dos defs (~/.config/opencode/agents/*.md) a
 // cada tick, usando o MESMO nameFor do server (nomes casam 1:1 com os cards).
@@ -121,7 +131,7 @@ function toolStatusOf(d, hasFinish) {
 function buildInsights(db, sessionId) {
   const s = db
     .prepare(
-      `SELECT title, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost
+      `SELECT title, agent, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost
        FROM session WHERE id = ?`
     )
     .get(sessionId);
@@ -194,6 +204,10 @@ function buildInsights(db, sessionId) {
   return {
     sessionId,
     title: s.title || '',
+    // Nome de exibição do agente da sessão de origem (contrato §2): no card
+    // global (Tech Lead) a sessão exibida pode vir de build/plan — o prefixo
+    // do drawer revela a origem real. nameFor é o mesmo mapeamento dos cards.
+    originAgent: nameFor(s.agent),
     tokens: {
       input,
       output,
@@ -207,12 +221,54 @@ function buildInsights(db, sessionId) {
   };
 }
 
+// ---------- stats por agente (contrato §3 da demanda ux-status-agentes) ----------
+// Conjunto de origem do card = MESMO mapeamento que alimenta o status:
+//   global  -> session.agent IN GLOBAL_ORIGIN_AGENTS (D1/D2)
+//   demais  -> session.agent = defId
+// D2: contam TODAS as sessões do conjunto, inclusive sub-sessões (parent_id
+// NOT NULL — sub-execução via Task é uso real do agente).
+// D3: peakTokens ACUMULADO — máximo de tokens.output + tokens.reasoning de UMA
+// mensagem (tokens NULL contam 0) em todas as mensagens assistant dessas
+// sessões. Sem mensagem com tokens -> null. Retorna null em erro de DB
+// (tick seguinte tenta de novo); o campo stats fica ausente nesse tick.
+function originAgentsOf(src) {
+  return src.kind === 'global' ? GLOBAL_ORIGIN_AGENTS.slice() : [src.agent];
+}
+
+function buildAgentStats(db, agents) {
+  if (!Array.isArray(agents) || !agents.length) return null;
+  const ph = agents.map(() => '?').join(', ');
+  try {
+    const row = db.prepare(`SELECT COUNT(*) AS n FROM session WHERE agent IN (${ph})`).get(...agents);
+    const sessionCount = Number(row && row.n) || 0;
+    const peak = db
+      .prepare(
+        `SELECT MAX(COALESCE(json_extract(m.data, '$.tokens.output'), 0)
+                + COALESCE(json_extract(m.data, '$.tokens.reasoning'), 0)) AS peak
+         FROM message m JOIN session s ON s.id = m.session_id
+         WHERE s.agent IN (${ph}) AND json_extract(m.data, '$.role') = 'assistant'`
+      )
+      .get(...agents);
+    // MAX sem linhas correspondentes -> NULL: sem mensagem com tokens o pico
+    // é null (rotulo "pico —" no FE), nunca 0.
+    const rawPeak = peak && peak.peak !== null && peak.peak !== undefined ? Number(peak.peak) : NaN;
+    return {
+      sessionCount,
+      peakTokens: Number.isFinite(rawPeak) && rawPeak >= 0 ? Math.trunc(rawPeak) : null,
+      outputCap: OUTPUT_CAP,
+    };
+  } catch {
+    return null; // DB ilegível/erro de query — sem stats neste tick
+  }
+}
+
 // Retorna { state, sessionId } — state pode ser null (sem nada a publicar);
 // sessionId identifica a sessão de origem para extração de insights.
 function globalState(db) {
+  const ph = GLOBAL_ORIGIN_AGENTS.map(() => '?').join(', ');
   const live = db
-    .prepare("SELECT id FROM session WHERE agent IN ('build', 'plan', 'tech-lead') ORDER BY time_updated DESC LIMIT 1")
-    .get();
+    .prepare(`SELECT id FROM session WHERE agent IN (${ph}) ORDER BY time_updated DESC LIMIT 1`)
+    .get(...GLOBAL_ORIGIN_AGENTS);
   if (!live) return null;
   const row = db
     .prepare(
@@ -302,9 +358,18 @@ function insightsSig(insights) {
   return last + '|' + insights.tokens.total;
 }
 
-async function push(name, state, insights) {
+// Assinatura dos stats (contrato §3): os 3 campos DEVEM participar da chave de
+// mudança do push() — senão uma variação de stats com status/task/insights
+// estáveis nunca seria enviada. Serialização estável: ordem fixa dos campos,
+// peakTokens null distinto de 0 ('null' via String(null)).
+function statsSig(stats) {
+  if (!stats) return '';
+  return String(stats.sessionCount) + '|' + String(stats.peakTokens) + '|' + String(stats.outputCap);
+}
+
+async function push(name, state, insights, stats) {
   if (!state) return;
-  const key = state.status + '|' + state.task + '|' + insightsSig(insights);
+  const key = state.status + '|' + state.task + '|' + insightsSig(insights) + '|' + statsSig(stats);
   if (cache.get(name) === key) return;
   cache.set(name, key);
   try {
@@ -314,6 +379,7 @@ async function push(name, state, insights) {
     if (!agent) return;
     const body = { status: state.status, task: state.task };
     if (insights) body.insights = insights;
+    if (stats) body.stats = stats;
     await fetch(API + '/api/agents/' + agent.id, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -338,7 +404,8 @@ async function tick() {
       const res = src.kind === 'byAgent' ? agentState(db, src.agent) : globalState(db);
       if (!res) continue;
       const insights = res.state && res.sessionId ? buildInsights(db, res.sessionId) : null;
-      await push(src.site, res.state, insights);
+      const stats = buildAgentStats(db, originAgentsOf(src));
+      await push(src.site, res.state, insights, stats);
     }
   } finally {
     db.close();
@@ -353,4 +420,4 @@ if (require.main === module) {
   setInterval(tick, LOOP_MS);
 }
 
-module.exports = { buildInsights, globalState, agentState, tick, buildSources, DB };
+module.exports = { buildInsights, globalState, agentState, tick, push, buildSources, buildAgentStats, originAgentsOf, statsSig, DB };
