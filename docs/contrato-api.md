@@ -75,3 +75,98 @@ estático `STATUS_MEANING` e `title` nativo ficam só no FE.
 - `originAgent` preservado no sanitize (ida e volta via POST/PATCH/GET/SSE).
 - `stats` malformado (tipos errados, negativo, não-inteiro, objeto não-objeto)
   → campo descartado, resposta 2xx, sem 500.
+
+## Demanda status_esperando (2026-12-21)
+
+Sétimo status `esperando`: o agente chamou a ferramenta Task (delegação a um
+subagente) e o subagente ainda não concluiu. Fonte: arbitragem do Tech Lead
+congelada em `contrato.md` da demanda (§0/§1).
+
+### 1. `agent.waitingFor` (opcional) — nome de exibição do filho aguardado
+
+Campo novo e opcional na raiz do agente (POST/PATCH `​/api/agents[/:id]`,
+GET e SSE `agent:update`/`agent:create` preservam quando presentes):
+
+```json
+{
+  "status": "esperando",
+  "task": "Sessão \"Verificação de tokens por sessão\" — Executando ferramenta: task",
+  "waitingFor": "Front-end"
+}
+```
+
+- **Shape:** `string` — nome de exibição do filho (mapeamento `nameFor`, ex.
+  `front-end` → `"Front-end"`). Nunca é id bruto nem `input.description`
+  (6/24 descrições não casam o padrão "Nome: " — fonte não confiável).
+- **Quando presente:** somente quando o bridge detecta `status === 'esperando'`
+  E resolve o nome do filho. Sem resolução → campo **omitido** (chip só
+  "esperando"); payload antigo/manual/simulador nunca o envia (retrocompat).
+- **Quem calcula:** bridge, a cada tick (3 s), SQL read-only no DB do
+  opencode — na sessão de exibição do card (a mesma de `globalState`/
+  `agentState`).
+- **Detecção (trigger):** tool part `$.type='tool'` com
+  (`$.tool='task'` OU `$.tool.name='task'`) e `$.state.status='running'`,
+  mais recente (`ORDER BY time_updated DESC, id DESC LIMIT 1` — D1: múltiplas
+  tasks simultâneas exibem só a mais recente; 0 casos observados). Trigger é
+  **somente `running`**: `pending` nunca foi observado no DB real e, se um
+  dia surgir, não dispara `esperando` (limitação aceita na spec).
+- **Resolução do nome do filho** (ordem do contrato §1.2):
+  1. `state.metadata.sessionId` → `SELECT agent FROM session WHERE id=?` →
+     `nameFor` (link canônico — a filha nasce no spawn);
+  2. fallback: filha mais recente `SELECT agent FROM session WHERE
+     parent_id=? ORDER BY time_created DESC LIMIT 1` → `nameFor`;
+  3. fallback: `state.input.subagent_type` → `nameFor`;
+  4. nada resolvido → `waitingFor` omitido.
+- **Precedência** (tabela obrigatória do contrato §1):
+  | Situação (sessão de exibição) | Resultado |
+  |---|---|
+  | `quiet > IDLE_MS` (sessão morta) | regras atuais intactas; task `running` ignorada — **exceção (ciclo 3):** se a task `running` tem **filho vivo** (atividade da filha ≤ `IDLE_MS`), `esperando` vence mesmo com o pai quiet (delegações longas); `truncated` continua ganhando |
+  | task `running` + truncamento (`finish:'length'`/`reason:'length'`) na janela ativa | `truncated` (sinal terminal pré-existente ganha) |
+  | task `running` + último part terminal (`text`/`step-finish`) na janela ativa, pertencente a mensagem **finalizada** no DB (`finish` registrado ou `time.completed` presente) | `done`/`idle` atuais (task residual de sessão interrompida — não ressuscita espera) |
+  | task `running` + último part terminal (`text`/`step-finish`) na janela ativa, pertencente a mensagem **em andamento** (`finish` ausente/null E sem `time.completed`) | **`esperando`** — sobrepõe `working`/`thinking`/`done` (caso vivo do C6: text gravado durante o streaming após a part task; refinamento da linha 3 pelo TL, ciclo 2) |
+  | task `running` (caso normal: é o último part) | **`esperando`** — sobrepõe `working`/`thinking` |
+  | task `completed`/`error` | regras atuais |
+  | card manual/simulador (sem defId) | nunca `esperando` (bridge só publica auto-agentes) |
+- **Sinalizador de mensagem finalizada (refinamento linha 3, ciclo 2 / C6):**
+  `isLastPartInFinalizedMessage` (bridge, exportada para teste) segue o
+  `message_id` do último part → linha da `message`; finalizada = `finish`
+  string não-vazia OU `time.completed` presente. Evidência do DB real
+  (2026-12-21, read-only): mensagens assistant em andamento têm `finish`
+  ausente + `time` sem `completed` (9 no DB); todas as finalizadas têm
+  `time.completed` — inclusive 32 com `finish=null` (12 normais + 20 com
+  `error`), por isso o sinal é um OR (finish sozinho classificaria as 32 como
+  em andamento). Sem vínculo recuperável (`message_id` null/ausente, mensagem
+  não encontrada) ou erro de leitura → assume finalizada (conservador =
+  comportamento antigo: suprime a espera). A regra vale para as duas janelas
+  ativas (janela 1 via `detectEsperando`; ramo terminal da janela 2 passa a
+  consultar `applyWaiting` — mensagem finalizada mantém `done`).
+- **Limiar × filho vivo (refinamento linha 1, ciclo 3):** o limiar
+  `IDLE_MS` não suprime `esperando` quando a task `running` tem **filho
+  vivo**: sessão filha resolvida pela mesma cadeia do §1.2
+  (`metadata.sessionId` → fallback filha mais recente `parent_id`;
+  `subagent_type` não identifica sessão) com atividade recente — último
+  `time_updated` de partes **ou** mensagens da filha ≤ `BRIDGE_IDLE_SECONDS`
+  (mesmo limiar configurável; `childLastActivity` faz um `UNION ALL` +
+  `MAX` read-only; consulta extra só quando há task `running` no tick).
+  Filho morto/ausente/sem atividade → linha 1 aplicada como hoje (órfãs
+  voltam a `idle`; espera permanente fica limitada à janela do limiar).
+  Vale para os dois ramos de limiar (`agentState` ramo 3 e `globalState`
+  ramo morto); task string = montagem do último part (detail + título),
+  como nos ramos ativos. Decisão TL registrada em `contrato.md` §2b.
+- **Task do estado:** montagem atual mantida (a decisão de espera vem da
+  detecção, não do último part); `insights`/`stats` inalterados.
+- **Chave de mudança do `push()`:** inclui `String(agentState.waitingFor ||
+  '')` — sem isso, esperando Front-end → esperando QA (status/task estáveis)
+  nunca seria enviado (critério 16 do QA).
+- **Latência aceita:** transições para/de `esperando` podem levar ~3 s
+  (LOOP_MS do poll) + ~1 s SSE; QA não reprova atraso ≤ ~7 s. Fim da espera:
+  part vira `completed`/`error` → tick seguinte publica o status normal.
+- **Validação do server (`normalizeAgent`):** preserva `waitingFor` quando
+  string não-vazia após trim; malformado (número/objeto/null/vazio) → campo
+  **descartado**, resposta **2xx**, sem 500 (mesmo padrão all-or-nothing de
+  `sanitizeStats`). PATCH sem o campo preserva o valor anterior (merge
+  `{...agent, ...body}` existente) — o FE usa a guarda `status==='esperando'`
+  contra "nome zumbi".
+- **Whitelist:** `'esperando'` entra em `VALID_STATUS` do server (antes,
+  PATCH com o status novo responderia 400). Status fora da whitelist continua
+  400.

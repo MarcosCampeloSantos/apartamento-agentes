@@ -24,7 +24,9 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const VALID_STATUS = new Set(['working', 'thinking', 'idle', 'error', 'done', 'truncated']);
+// Whitelist fechada de status. 'esperando' entra na demanda status_esperando
+// (2026-12-21): agente delegou via Task e aguarda resposta do subagente.
+const VALID_STATUS = new Set(['working', 'thinking', 'idle', 'error', 'done', 'truncated', 'esperando']);
 
 // ---------- state ----------
 let agents = new Map();
@@ -177,6 +179,17 @@ function normalizeAgent(a) {
   // -> sanitizeStats devolve undefined -> campo descartado, sem erro 500.
   const stats = sanitizeStats(a.stats);
   if (stats) normalized.stats = stats;
+  // waitingFor (demanda status_esperando): string opcional na raiz do agente —
+  // nome de exibição do filho aguardado; presente somente quando
+  // status === 'esperando' (quem calcula é o bridge). Preservada quando
+  // string não-vazia após trim; malformado (número/objeto/null/vazio) -> campo
+  // descartado, resposta 2xx, sem 500 (mesmo padrão all-or-nothing de
+  // sanitizeStats). PATCH sem o campo: o merge {...agent, ...body} preserva o
+  // valor anterior (o FE usa a guarda status==='esperando' contra "nome zumbi").
+  if (typeof a.waitingFor === 'string') {
+    const waitingFor = a.waitingFor.trim();
+    if (waitingFor) normalized.waitingFor = waitingFor;
+  }
   return normalized;
 }
 

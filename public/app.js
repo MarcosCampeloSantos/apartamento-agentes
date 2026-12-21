@@ -3,6 +3,7 @@ import { createScene } from './scene3d.js';
 const STATUS_PT = {
   working: 'trabalhando',
   thinking: 'pensando',
+  esperando: 'esperando',
   idle: 'ocioso',
   done: 'concluído',
   error: 'erro',
@@ -15,13 +16,14 @@ const STATUS_PT = {
 const STATUS_MEANING = {
   working: 'Atividade em curso — executando ferramentas ou processando mensagens.',
   thinking: 'Gerando raciocínio antes de agir ou responder.',
+  esperando: 'Aguardando a resposta de um subagente — delegação em andamento.',
   idle: 'Sem atividade recente — aguardando novos comandos.',
   done: 'A última atividade terminou normalmente — tarefa concluída.',
   error: 'A última atividade terminou com falha.',
   truncated: 'A resposta atingiu o teto de 8.192 tokens de saída e foi cortada.',
 };
 
-const SPEED = { working: 2.2, thinking: 0.8, idle: 1, done: 1, error: 3, truncated: 1 };
+const SPEED = { working: 2.2, thinking: 0.8, esperando: 1.6, idle: 1, done: 1, error: 3, truncated: 1 };
 const ANCHOR = { x: 0.35, y: 1.62, z: -0.9 };
 
 const stage = document.querySelector('.stage');
@@ -619,6 +621,7 @@ function createCard(agent) {
   const dot = document.createElement('span');
   dot.className = 'dot';
   const statusLabel = document.createElement('span');
+  statusLabel.className = 'card-status-label';
   status.append(dot, statusLabel);
 
   // Linha de stats (contrato §3): imediatamente abaixo do chip de status e
@@ -665,6 +668,18 @@ function createCard(agent) {
   return refs;
 }
 
+// Texto do chip de status do card (contrato status_esperando §2): em
+// `esperando` acrescenta o nome do filho (`waitingFor`, string opcional que só
+// vem do bridge). A guarda é o próprio `status === 'esperando'` — o merge do
+// server preserva o valor anterior, então um PATCH sem o campo após uma espera
+// pode trazer um "nome zumbi". Payload antigo sem `waitingFor` => só o rótulo
+// base ("esperando"), sem espaço sobrando nem "undefined" (retrocompat).
+function statusChipText(agent) {
+  const base = STATUS_PT[agent.status] || agent.status;
+  if (agent.status === 'esperando' && agent.waitingFor) return base + ' ' + agent.waitingFor;
+  return base;
+}
+
 function updateCard(refs, agent) {
   refs.card.className = 'card st-' + agent.status;
   refs.emoji.textContent = agent.emoji || '🤖';
@@ -672,7 +687,7 @@ function updateCard(refs, agent) {
   refs.nameEl.title = agent.name || '';
   refs.roleEl.textContent = agent.role || '';
   refs.roleEl.title = agent.role || '';
-  refs.statusLabel.textContent = STATUS_PT[agent.status] || agent.status;
+  refs.statusLabel.textContent = statusChipText(agent);
   // Tooltip do status: atualizado junto com a troca de status via SSE (contrato §1).
   const meaning = STATUS_MEANING[agent.status];
   if (meaning) refs.statusEl.title = meaning;

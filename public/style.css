@@ -5,6 +5,7 @@
   --text-dim: #b8aed0;
   --working: #4ade80;
   --thinking: #facc15;
+  --esperando: #a78bfa;
   --idle: #94a3b8;
   --done: #60a5fa;
   --error: #f87171;
@@ -51,6 +52,7 @@ body {
 .sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 .sw-working { background: var(--working); }
 .sw-thinking { background: var(--thinking); }
+.sw-esperando { background: var(--esperando); }
 .sw-idle { background: var(--idle); }
 .sw-done { background: var(--done); }
 .sw-error { background: var(--error); }
@@ -180,7 +182,16 @@ canvas#scene:active { cursor: grabbing; }
   color: var(--accent, var(--idle));
   background: color-mix(in srgb, var(--accent, var(--idle)) 16%, transparent);
 }
-.card-status .dot { width: 7px; height: 7px; }
+.card-status .dot { width: 7px; height: 7px; flex-shrink: 0; }
+/* Label do chip com ellipsis (mesmo padrão de .card-name): "esperando <filho>"
+ * longo é truncado em vez de estourar o card (~165px). min-width: 0 permite o
+ * encolheamento do flex-item; o title do chip permanece o STATUS_MEANING. */
+.card-status-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
 
 /* Stats do agente (contrato §3): linha única 10px tabular-nums com ellipsis
  * (card ~165px). Some por completo (hidden) quando agent.stats não existe. */
@@ -226,6 +237,7 @@ canvas#scene:active { cursor: grabbing; }
 
 .card.st-working { --accent: var(--working); border-color: color-mix(in srgb, var(--working) 45%, transparent); }
 .card.st-thinking { --accent: var(--thinking); border-color: color-mix(in srgb, var(--thinking) 45%, transparent); }
+.card.st-esperando { --accent: var(--esperando); border-color: color-mix(in srgb, var(--esperando) 45%, transparent); }
 .card.st-idle { --accent: var(--idle); }
 .card.st-done { --accent: var(--done); }
 .card.st-error { --accent: var(--error); border-color: color-mix(in srgb, var(--error) 55%, transparent); }
@@ -233,6 +245,7 @@ canvas#scene:active { cursor: grabbing; }
 
 .card.st-working .card-status .dot { background: var(--working); box-shadow: 0 0 8px var(--working); animation: blink 1.2s infinite; }
 .card.st-thinking .card-status .dot { background: var(--thinking); box-shadow: 0 0 8px var(--thinking); animation: blink 1.6s infinite; }
+.card.st-esperando .card-status .dot { background: var(--esperando); box-shadow: 0 0 8px var(--esperando); animation: blink 2s infinite; }
 .card.st-idle .card-status .dot { background: var(--idle); }
 .card.st-done .card-status .dot { background: var(--done); box-shadow: 0 0 8px var(--done); }
 .card.st-error .card-status .dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
@@ -314,6 +327,8 @@ canvas#scene:active { cursor: grabbing; }
 .drawer-chip.chip-working .dot { background: var(--working); box-shadow: 0 0 8px var(--working); animation: blink 1.2s infinite; }
 .drawer-chip.chip-thinking { color: var(--thinking); }
 .drawer-chip.chip-thinking .dot { background: var(--thinking); box-shadow: 0 0 8px var(--thinking); animation: blink 1.6s infinite; }
+.drawer-chip.chip-esperando { color: var(--esperando); }
+.drawer-chip.chip-esperando .dot { background: var(--esperando); box-shadow: 0 0 8px var(--esperando); animation: blink 2s infinite; }
 .drawer-chip.chip-idle { color: var(--idle); }
 .drawer-chip.chip-idle .dot { background: var(--idle); }
 .drawer-chip.chip-done { color: var(--done); }
