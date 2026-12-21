@@ -182,6 +182,20 @@ canvas#scene:active { cursor: grabbing; }
 }
 .card-status .dot { width: 7px; height: 7px; }
 
+/* Stats do agente (contrato §3): linha única 10px tabular-nums com ellipsis
+ * (card ~165px). Some por completo (hidden) quando agent.stats não existe. */
+.card-stats {
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card-stats[hidden] { display: none; }
+
 .card-task {
   margin-top: 7px;
   font-size: 11px;

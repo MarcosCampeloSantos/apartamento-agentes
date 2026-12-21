@@ -9,6 +9,18 @@ const STATUS_PT = {
   truncated: 'truncado',
 };
 
+// Significado de cada status para o tooltip nativo (title) — contrato §1 da
+// demanda ux-status-agentes. Fonte ÚNICA dos textos: card (.card-status) e
+// legenda do rodapé (.lg). Textos do Produto (handoff §2.1), sem alteração.
+const STATUS_MEANING = {
+  working: 'Atividade em curso — executando ferramentas ou processando mensagens.',
+  thinking: 'Gerando raciocínio antes de agir ou responder.',
+  idle: 'Sem atividade recente — aguardando novos comandos.',
+  done: 'A última atividade terminou normalmente — tarefa concluída.',
+  error: 'A última atividade terminou com falha.',
+  truncated: 'A resposta atingiu o teto de 8.192 tokens de saída e foi cortada.',
+};
+
 const SPEED = { working: 2.2, thinking: 0.8, idle: 1, done: 1, error: 3, truncated: 1 };
 const ANCHOR = { x: 0.35, y: 1.62, z: -0.9 };
 
@@ -381,9 +393,13 @@ function closeDrawer() {
   if (restore && document.contains(restore)) restore.focus();
 }
 
-function drawerStepEl(step, agentId) {
+function drawerStepEl(step, agentId, num, originAgent) {
   const wrap = el('div', 'drawer-step');
-  wrap.appendChild(el('div', 'drawer-step-time', horaLocal(step.ts) || '—'));
+  // Prefixo cronológico do bloco (contrato §2): "#N · <Agente> · <hh:mm:ss>".
+  // Sem originAgent (payload antigo) degrada para "#N · <hh:mm:ss>" sem erro.
+  const hora = horaLocal(step.ts) || '—';
+  wrap.appendChild(el('div', 'drawer-step-time',
+    '#' + num + (originAgent ? ' · ' + originAgent : '') + ' · ' + hora));
 
   const thinking = typeof step.thinking === 'string' ? step.thinking.trim() : '';
   if (thinking) {
@@ -456,13 +472,14 @@ function buildTotalsSection(tokens) {
   return totSection;
 }
 
-function buildReasonSection(steps, agentId) {
+function buildReasonSection(steps, agentId, originAgent) {
   const rcSection = el('section', 'drawer-section');
   rcSection.appendChild(el('h2', 'drawer-section-title', 'Raciocínio'));
   if (!steps.length) {
     rcSection.appendChild(el('div', 'drawer-empty', 'Sem dados de raciocínio para esta sessão'));
   } else {
-    for (const step of steps) rcSection.appendChild(drawerStepEl(step, agentId));
+    // Numeração sequencial derivada da posição na lista já ordenada (contrato §2).
+    steps.forEach((step, i) => rcSection.appendChild(drawerStepEl(step, agentId, i + 1, originAgent)));
   }
   return rcSection;
 }
@@ -470,9 +487,17 @@ function buildReasonSection(steps, agentId) {
 function renderDrawer(agent) {
   const insights = agent.insights && typeof agent.insights === 'object' ? agent.insights : null;
   const tokens = (insights && insights.tokens) || {};
+  // Ordem cronológica ASC — mais antigo no topo (#1, padrão log de conversa).
+  // Empate de ts mantém a ordem da API (sort estável). Desvio aprovado do DESC
+  // original pelo Tech Lead (contrato §2).
   const steps = insights && Array.isArray(insights.steps)
-    ? [...insights.steps].sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || '')))
+    ? [...insights.steps].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')))
     : [];
+  // Agente de origem da sessão exibida (campo opcional novo; string já vem de
+  // nameFor no bridge). Ausente/vazio => prefixo do bloco degrada sem erro.
+  const originAgent = insights && typeof insights.originAgent === 'string'
+    ? insights.originAgent.trim()
+    : '';
 
   drawer.textContent = '';
 
@@ -499,7 +524,7 @@ function renderDrawer(agent) {
 
   const body = el('div', 'drawer-body');
   body.appendChild(buildTotalsSection(tokens));
-  body.appendChild(buildReasonSection(steps, agent.id));
+  body.appendChild(buildReasonSection(steps, agent.id, originAgent));
   drawer.appendChild(body);
 
   for (const block of drawer.querySelectorAll('.drawer-think')) {
@@ -537,6 +562,41 @@ function syncDrawer(agent) {
   nb.scrollTop = nearTop ? 0 : prevTop;
 }
 
+// ---------- stats do card (contrato §3 da demanda ux-status-agentes) ----------
+const OUTPUT_CAP_FALLBACK = 8192; // espelha limit.output do opencode.jsonc
+const STATS_TITLE = 'Sessões acumuladas do agente e pico de tokens de uma mensagem vs teto de saída';
+
+// Texto visível da linha de stats (pt-BR, milhar com ponto). Retorna null quando
+// não há o que renderizar (campo stats ausente/malformado — a linha some por
+// completo, sem placeholder). Formatos: "4 sessões · pico 7.936/8.192",
+// "1 sessão · pico ..." (singular), "0 sessões" (sem pico), "N sessões · pico —".
+function formatCardStats(stats) {
+  if (!stats || typeof stats !== 'object') return null;
+  const count = stats.sessionCount;
+  if (!Number.isInteger(count) || count < 0) return null;
+  const sessao = count === 1 ? '1 sessão' : numFmt.format(count) + ' sessões';
+  if (count === 0) return sessao; // não existe pico sem sessão
+  const peak = stats.peakTokens;
+  if (!Number.isInteger(peak) || peak < 0) return sessao + ' · pico —';
+  const cap = Number.isInteger(stats.outputCap) && stats.outputCap > 0
+    ? stats.outputCap
+    : OUTPUT_CAP_FALLBACK;
+  return sessao + ' · pico ' + numFmt.format(peak) + '/' + numFmt.format(cap);
+}
+
+function renderCardStats(statsEl, stats) {
+  const txt = formatCardStats(stats);
+  if (txt == null) {
+    statsEl.textContent = '';
+    statsEl.hidden = true;
+    statsEl.removeAttribute('title');
+  } else {
+    statsEl.textContent = txt;
+    statsEl.hidden = false;
+    statsEl.title = STATS_TITLE;
+  }
+}
+
 function createCard(agent) {
   const card = document.createElement('div');
   card.className = 'card';
@@ -561,6 +621,12 @@ function createCard(agent) {
   const statusLabel = document.createElement('span');
   status.append(dot, statusLabel);
 
+  // Linha de stats (contrato §3): imediatamente abaixo do chip de status e
+  // antes da tarefa; hidden até o agente ter stats válidos.
+  const statsEl = document.createElement('div');
+  statsEl.className = 'card-stats';
+  statsEl.hidden = true;
+
   const task = document.createElement('div');
   task.className = 'card-task';
 
@@ -579,9 +645,9 @@ function createCard(agent) {
   const fill = document.createElement('i');
   bar.appendChild(fill);
 
-  card.append(head, status, task, histEl, bar);
+  card.append(head, status, statsEl, task, histEl, bar);
   overlay.appendChild(card);
-  const refs = { card, emoji, nameEl, roleEl, statusLabel, task, fill, histBtn, histEl, hover: false };
+  const refs = { card, emoji, nameEl, roleEl, statusEl: status, statsEl, statusLabel, task, fill, histBtn, histEl, hover: false };
   card.addEventListener('mouseenter', () => { refs.hover = true; });
   card.addEventListener('mouseleave', () => { refs.hover = false; });
   if (expanded.has(agent.id)) card.classList.add('expanded');
@@ -607,6 +673,11 @@ function updateCard(refs, agent) {
   refs.roleEl.textContent = agent.role || '';
   refs.roleEl.title = agent.role || '';
   refs.statusLabel.textContent = STATUS_PT[agent.status] || agent.status;
+  // Tooltip do status: atualizado junto com a troca de status via SSE (contrato §1).
+  const meaning = STATUS_MEANING[agent.status];
+  if (meaning) refs.statusEl.title = meaning;
+  else refs.statusEl.removeAttribute('title');
+  renderCardStats(refs.statsEl, agent.stats);
   refs.task.textContent = agent.task || 'Sem tarefa no momento';
   refs.task.title = agent.task || '';
   refs.fill.style.width = (agent.progress || 0) + '%';
@@ -719,6 +790,21 @@ if (!hintEl) {
   hintEl.textContent = 'Nenhum agente por aqui…\nCadastre um via POST /api/agents';
   hintEl.style.whiteSpace = 'pre-line';
   overlay.appendChild(hintEl);
+}
+
+// Tooltips de status na legenda do rodapé (contrato §1): title nativo no item
+// inteiro (.lg) cobre hover no swatch E no rótulo. Textos do STATUS_MEANING
+// (fonte única); o status de cada item é derivado da classe sw-*.
+for (const item of document.querySelectorAll('.legend .lg')) {
+  const sw = item.querySelector('.sw');
+  let key = '';
+  if (sw) {
+    for (const cls of sw.classList) {
+      if (cls.startsWith('sw-')) { key = cls.slice(3); break; }
+    }
+  }
+  const meaning = STATUS_MEANING[key];
+  if (meaning) item.title = meaning;
 }
 
 function loop() {
