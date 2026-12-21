@@ -131,9 +131,27 @@ function sanitizeInsights(raw) {
   return {
     sessionId,
     title: typeof raw.title === 'string' ? raw.title : '',
+    // Nome de exibição do agente de origem dos steps (contrato §2 da demanda
+    // ux-status-agentes). Campo opcional: ausente/vazio degrada no FE sem erro
+    // (prefixo cai para "#N · hh:mm:ss") — preservar shape estável.
+    originAgent: typeof raw.originAgent === 'string' ? raw.originAgent.trim() : '',
     tokens,
     steps,
   };
+}
+
+// Sanitização do campo opcional `stats` (contrato §3 da demanda
+// ux-status-agentes): { sessionCount, peakTokens, outputCap }.
+// Validação leve e all-or-nothing: qualquer campo inválido (não inteiro >= 0;
+// peakTokens também aceita null; outputCap é sempre inteiro >= 0) descarta o
+// campo inteiro (undefined) — servidor nunca responde 500 por stats malformado.
+function sanitizeStats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const { sessionCount, peakTokens, outputCap } = raw;
+  if (!Number.isInteger(sessionCount) || sessionCount < 0) return undefined;
+  if (peakTokens !== null && (!Number.isInteger(peakTokens) || peakTokens < 0)) return undefined;
+  if (!Number.isInteger(outputCap) || outputCap < 0) return undefined;
+  return { sessionCount, peakTokens, outputCap };
 }
 
 function normalizeAgent(a) {
@@ -154,6 +172,11 @@ function normalizeAgent(a) {
   if (a.auto === true) normalized.auto = true;
   const insights = sanitizeInsights(a.insights);
   if (insights) normalized.insights = insights;
+  // Stats por card (contrato §3): opcional — ausente em cards manuais/simulador
+  // e PATCHs sem o campo (preserva o último valor válido do agente). Malformado
+  // -> sanitizeStats devolve undefined -> campo descartado, sem erro 500.
+  const stats = sanitizeStats(a.stats);
+  if (stats) normalized.stats = stats;
   return normalized;
 }
 
