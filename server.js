@@ -24,7 +24,7 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const VALID_STATUS = new Set(['working', 'thinking', 'idle', 'error', 'done']);
+const VALID_STATUS = new Set(['working', 'thinking', 'idle', 'error', 'done', 'truncated']);
 
 // ---------- state ----------
 let agents = new Map();
