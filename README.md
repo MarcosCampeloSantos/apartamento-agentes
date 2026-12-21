@@ -46,7 +46,7 @@ O estado é persistido em `data/agents.json` (criado automaticamente).
 }
 ```
 
-- `status`: `working` | `thinking` | `idle` | `done` | `error`
+- `status`: `working` | `thinking` | `idle` | `done` | `error` | `truncated`
 - `progress`: 0–100
 - `id` é gerado pelo servidor na criação
 
@@ -118,12 +118,14 @@ opencode run --agent tech-lead --dir <projeto> "<escopo do usuário>"
 
 | Agente                    | Fonte no opencode                                                        | Mapeamento                                                                 |
 | ------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `Tech Lead`               | sessão global mais ativa (`build`/`plan`/`tech-lead`)                       | `reasoning` → `thinking`; `tool` → `working`; quieto >10s → `idle`; concluída → `done` |
+| `Tech Lead`               | sessão global mais ativa (`build`/`plan`/`tech-lead`)                       | `reasoning` → `thinking`; `tool` → `working` (ferramenta em andamento mantém o agente ativo mesmo sem part novo); saída no teto (`finish`/`reason: length`) → `truncated`; concluída → `done`; quieta além do limiar `BRIDGE_IDLE_SECONDS` (default 120s) → `idle` |
 | `Front-end`, `Back-end`, `QA` | sessão mais recente com `session.agent = <id opencode>`                 | idem, por sessão                                                            |
 
 ```
 node bridge.js   # rode em paralelo ao server.js
 ```
+
+- `BRIDGE_IDLE_SECONDS` (default 120): limiar de inatividade para o card cair para `idle`; ferramenta em andamento mantém o agente `working` dentro dessa janela.
 
 ## Criando um agente real (regra do site)
 

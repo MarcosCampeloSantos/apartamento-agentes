@@ -8,6 +8,7 @@
   --idle: #94a3b8;
   --done: #60a5fa;
   --error: #f87171;
+  --truncated: #f59e0b;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -53,6 +54,7 @@ body {
 .sw-idle { background: var(--idle); }
 .sw-done { background: var(--done); }
 .sw-error { background: var(--error); }
+.sw-truncated { background: var(--truncated); }
 
 .stage {
   flex: 1;
@@ -213,12 +215,14 @@ canvas#scene:active { cursor: grabbing; }
 .card.st-idle { --accent: var(--idle); }
 .card.st-done { --accent: var(--done); }
 .card.st-error { --accent: var(--error); border-color: color-mix(in srgb, var(--error) 55%, transparent); }
+.card.st-truncated { --accent: var(--truncated); border-color: color-mix(in srgb, var(--truncated) 55%, transparent); }
 
 .card.st-working .card-status .dot { background: var(--working); box-shadow: 0 0 8px var(--working); animation: blink 1.2s infinite; }
 .card.st-thinking .card-status .dot { background: var(--thinking); box-shadow: 0 0 8px var(--thinking); animation: blink 1.6s infinite; }
 .card.st-idle .card-status .dot { background: var(--idle); }
 .card.st-done .card-status .dot { background: var(--done); box-shadow: 0 0 8px var(--done); }
 .card.st-error .card-status .dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
+.card.st-truncated .card-status .dot { background: var(--truncated); box-shadow: 0 0 8px var(--truncated); }
 
 @keyframes blink { 50% { opacity: 0.35; } }
 
@@ -302,6 +306,8 @@ canvas#scene:active { cursor: grabbing; }
 .drawer-chip.chip-done .dot { background: var(--done); box-shadow: 0 0 8px var(--done); }
 .drawer-chip.chip-error { color: var(--error); }
 .drawer-chip.chip-error .dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
+.drawer-chip.chip-truncated { color: var(--truncated); }
+.drawer-chip.chip-truncated .dot { background: var(--truncated); box-shadow: 0 0 8px var(--truncated); }
 
 .drawer-close {
   background: none;

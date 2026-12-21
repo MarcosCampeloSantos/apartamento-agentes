@@ -7,6 +7,12 @@ const API = 'http://localhost:3000';
 const DB = 'C:/Users/marco/.local/share/opencode/opencode.db';
 const ACTIVE_MS = 10000;
 const LOOP_MS = 3000;
+// BRIDGE_IDLE_SECONDS: segundos sem atividade para considerar o agente ocioso
+// (default 120s). Mesmo padrão de config do server.js (Number(process.env.X) || default).
+// Ferramenta em andamento mantém o agente 'working' dentro dessa janela — a row
+// do part não atualiza enquanto a tool roda, então tools longas não fariam o
+// card cair para idle; tool presa em 'running' (sessão morta) vira idle no limiar.
+const IDLE_MS = Math.max(1, Number(process.env.BRIDGE_IDLE_SECONDS) || 120) * 1000;
 
 // Todo agente exibido no site deve espelhar um agente REAL do opencode.
 // As fontes agora são derivadas dos defs (~/.config/opencode/agents/*.md) a
@@ -29,18 +35,56 @@ function detailFromPartData(raw) {
       const tool = typeof d.tool === 'string' ? d.tool : (d.tool && d.tool.name) || 'tool';
       return { status: 'working', detail: 'Executando ferramenta: ' + tool };
     }
-    if (d.type === 'step-finish') return { status: 'working', detail: 'Passo concluído' };
+    if (d.type === 'step-finish') {
+      // reason 'length': a mensagem bateu no teto de output (limit.output) e o
+      // fluxo parou anormalmente — status de telemetria 'truncated'.
+      if (d.reason === 'length') return { status: 'truncated', detail: 'Saída truncada — teto de tokens atingido' };
+      return { status: 'working', detail: 'Passo concluído' };
+    }
     return { status: 'working', detail: 'Processando mensagens' };
   } catch {
     return { status: 'working', detail: 'Atividade em curso' };
   }
 }
 
-function lastPartType(raw) {
+// Detalhes do último part usados na decisão de status quando a sessão está
+// quieta: type, reason do step-finish e se há ferramenta em andamento
+// ('running'/'pending' — tudo que ainda não é 'completed'/'error').
+function partInfo(raw) {
   try {
-    return JSON.parse(raw).type;
+    const d = JSON.parse(raw);
+    const info = { type: d.type, reason: d.reason };
+    if (d.type === 'tool') {
+      const st = d.state && d.state.status;
+      info.toolInProgress = st === 'running' || st === 'pending';
+      info.toolName = toolNameOf(d);
+    }
+    return info;
   } catch {
-    return '';
+    return { type: '' };
+  }
+}
+
+// Sinal de truncamento no último part: step-finish com reason 'length'
+// (a mensagem atingiu o teto de output — limit.output).
+function isTruncatedPart(info) {
+  return info.type === 'step-finish' && info.reason === 'length';
+}
+
+// finish da última mensagem da sessão ('length' = bateu no teto de output).
+// Complementar ao isTruncatedPart: cobre o caso de a mensagem ter registrado
+// finish='length' sem o part step-finish correspondente.
+function lastMessageFinish(db, sessionId) {
+  try {
+    const row = db
+      .prepare(
+        `SELECT json_extract(data, '$.finish') AS finish FROM message
+         WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 1`
+      )
+      .get(sessionId);
+    return row ? row.finish : null;
+  } catch {
+    return null;
   }
 }
 
@@ -176,7 +220,12 @@ function globalState(db) {
     )
     .get(live.id);
   if (!row) return { state: null, sessionId: live.id };
-  if (Date.now() - row.t > ACTIVE_MS) {
+  if (Date.now() - row.t > IDLE_MS) {
+    // Truncamento persiste como sinal terminal (o fluxo parou no teto de
+    // output); sem ele, a sessão está ociosa.
+    if (isTruncatedPart(partInfo(row.d)) || lastMessageFinish(db, live.id) === 'length') {
+      return { state: { status: 'truncated', task: 'Sessão truncada — teto de output atingido' }, sessionId: live.id };
+    }
     return { state: { status: 'idle', task: 'Sessão ociosa — aguardando comandos' }, sessionId: live.id };
   }
   const { status, detail } = detailFromPartData(row.d);
@@ -193,20 +242,52 @@ function agentState(db, agentId) {
     .prepare('SELECT time_updated AS t, data AS d FROM part WHERE session_id = ? ORDER BY time_updated DESC LIMIT 1')
     .get(s.id);
   if (!p) return { state: { status: 'idle', task: 'Sessão "' + (s.title || agentId) + '" registrada, sem atividade' }, sessionId: s.id };
-  if (Date.now() - p.t > ACTIVE_MS) {
-    const type = lastPartType(p.d);
-    const done = type === 'step-finish' || type === 'text';
-    return {
-      state: {
-        status: done ? 'done' : 'idle',
-        task: 'Sessão "' + (s.title || agentId) + '" ' + (done ? 'concluída' : 'encerrada'),
-      },
-      sessionId: s.id,
-    };
+  const title = 'Sessão "' + (s.title || agentId) + '"';
+  const quiet = Date.now() - p.t;
+  const info = partInfo(p.d);
+
+  // 1) Atividade recente (<= ACTIVE_MS): status fino pelo último part
+  //    (step-finish com reason 'length' já mapeia para 'truncated').
+  if (quiet <= ACTIVE_MS) {
+    const { status, detail } = detailFromPartData(p.d);
+    return { state: { status, task: title + ' — ' + detail }, sessionId: s.id };
   }
-  const { status, detail } = detailFromPartData(p.d);
+
+  // 2) Janela de ociosidade (ACTIVE_MS..IDLE_MS): truncamento e fim de fluxo
+  //    são terminais; ferramenta em andamento mantém o agente ativo (o part
+  //    não atualiza enquanto a tool roda); o demais permanece ativo até o
+  //    limiar de ociosidade configurável.
+  if (quiet <= IDLE_MS) {
+    if (info.type === 'tool' && info.toolInProgress) {
+      return { state: { status: 'working', task: title + ' — Executando ferramenta: ' + info.toolName }, sessionId: s.id };
+    }
+    if (isTruncatedPart(info)) {
+      return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
+    }
+    const terminal = info.type === 'step-finish' || info.type === 'text';
+    if (terminal) {
+      return { state: { status: 'done', task: title + ' concluída' }, sessionId: s.id };
+    }
+    // Último part não-terminal (reasoning, tool finalizada, step-start…): a
+    // sessão pode ter parado no teto de output (mensagem finish='length') —
+    // truncamento tem precedência; senão permanece ativa até o limiar.
+    if (lastMessageFinish(db, s.id) === 'length') {
+      return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
+    }
+    return { state: { status: 'working', task: title + ' — Atividade em curso' }, sessionId: s.id };
+  }
+
+  // 3) Além do limiar de ociosidade: truncamento persiste como sinal terminal;
+  //    sem ele, concluída (done) ou encerrada (idle) conforme o último part.
+  const terminal = info.type === 'step-finish' || info.type === 'text';
+  if (isTruncatedPart(info) || (!terminal && lastMessageFinish(db, s.id) === 'length')) {
+    return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
+  }
   return {
-    state: { status, task: 'Sessão "' + (s.title || agentId) + '" — ' + detail },
+    state: {
+      status: terminal ? 'done' : 'idle',
+      task: title + ' ' + (terminal ? 'concluída' : 'encerrada'),
+    },
     sessionId: s.id,
   };
 }
