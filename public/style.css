@@ -654,6 +654,10 @@ canvas#scene:active { cursor: grabbing; }
   text-overflow: ellipsis;
 }
 .hud-model-line[hidden] { display: none; }
+/* Linha de SUCESSO (agent_model_config §5.1): MESMO slot da linha de erro —
+ * troca de classe pelo JS (§5.1: "✓ Qwen4 pronto para usar"), tom --working;
+ * C29: erro/sucesso nunca simultâneos (é o mesmo elemento). */
+.hud-model-line.hud-model-line-success { color: var(--working); }
 
 /* Popover de confirmação de desligar (spec §3.4): ancorado abaixo do chip; o
  * JS reposiciona via inline styles (position/left/top) com clamp na viewport.
@@ -695,6 +699,84 @@ canvas#scene:active { cursor: grabbing; }
   background: color-mix(in srgb, var(--error) 12%, transparent);
 }
 .hud-popover-btn-danger:hover { color: var(--error); background: color-mix(in srgb, var(--error) 20%, transparent); }
+
+/* ---------- Modo de configuração dos modelos (demanda agent_model_config — Feature B) ---------- */
+/* Entrada (spec §3.2): MESMO padrão do chip Qwen4 (.drawer-chip/.hud-chip-btn);
+ * margin-left menor separa levemente do chip (grupos distintos: métricas |
+ * controle | modelos). .hud-chips tem flex-wrap — quebra sem overflow em
+ * ≤640px (C30); flex-shrink 0 evita amassagem do botão. */
+.hud-model-config {
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+/* Painel: base .hud-popover (fixed, z-index 1200 — contrato §6 UI B) com
+ * largura maior: min(340px, calc(100vw - 16px)). O JS ancora ABAIXO da entrada
+ * com clamp/inversão (mesmo algoritmo do popover de desligar, §3.3). */
+.hud-popover.hud-model-config-panel {
+  width: min(340px, calc(100vw - 16px));
+  max-width: none;
+  color-scheme: dark; /* dropdown nativo do select segue o tema escuro do site */
+}
+/* Nota de reinício (§3.3/§5.2): SIEMPRE visível, tom de aviso (--thinking) —
+ * é o custo de saber que o site não reinicia o opencode. */
+.mc-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--thinking);
+  margin: 2px 0 8px;
+}
+.mc-body { display: flex; flex-direction: column; gap: 8px; }
+.mc-rows { display: flex; flex-direction: column; gap: 6px; }
+.mc-rows[hidden] { display: none; }
+/* Linha agente: nome/emoji à esquerda, select à direita; wrap sem overflow em
+ * telas estreitas (C30). */
+.mc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.mc-row-label {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.mc-select {
+  flex: 1 1 130px;
+  min-width: 0;
+  max-width: 200px;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 3px 4px;
+  cursor: pointer;
+}
+.mc-select:disabled { opacity: 0.55; cursor: default; }
+.mc-select optgroup { font-size: 10px; color: var(--text-dim); }
+/* Linha de status ÚNICA (role=status polite — §3.3/§4.5): dim o padrão;
+ * variantes de tom aplicadas por classe no mcRender (erro ⚠ / sucesso ✓). */
+.mc-status { font-size: 11px; line-height: 1.45; color: var(--text-dim); }
+.mc-status[hidden] { display: none; }
+.mc-status-pulse { animation: hud-pulse 1.6s ease-in-out infinite; }
+.mc-status-error { color: var(--error); }
+.mc-status-success { color: var(--working); }
+.mc-retry-wrap { display: flex; }
+.mc-retry-wrap[hidden] { display: none; }
+/* Barra de descarte (§4.4): substitui o rodapé; texto à esquerda (margin-right
+ * auto), botões à direita. "Descartar" reusa o padrão --error do popover. */
+.mc-bar-text {
+  margin-right: auto;
+  align-self: center;
+  font-size: 11px;
+  color: var(--text-dim);
+}
 
 /* Conteúdo apenas para leitores de tela (live region do chip Qwen4). */
 .visually-hidden {

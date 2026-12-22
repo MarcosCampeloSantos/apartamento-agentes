@@ -44,10 +44,20 @@
           <span class="dot"></span>
           <span class="hud-chip-text"><span class="hud-chip-label">Qwen4</span> <span class="hud-chip-value">—</span></span>
         </button>
+        <!-- Entrada do modo de configuração de modelos (demanda agent_model_config,
+             spec §3.2): MESMO grupo do chip Qwen4, IMEDIATAMENTE depois dele.
+             O painel é criado/removido em app.js (build-on-open — lição F1). -->
+        <button class="drawer-chip hud-chip hud-chip-btn hud-model-config" id="btn-model-config" type="button"
+                aria-expanded="false" aria-controls="hud-model-config-panel"
+                aria-label="Modo de configuração dos modelos dos agentes" title="Modo de configuração dos modelos dos agentes">
+          <span class="hud-chip-text"><span aria-hidden="true">⚙️</span> Modelos</span>
+        </button>
       </div>
       <!-- Live region polite: anúncios de mudança de estado do Qwen4 (§4.6).
-           O contador "iniciando… <n> s" fica FORA daqui (não é anunciado).
-           A linha inline de erro do Qwen4 é criada em app.js (spec §3.2/§3.5). -->
+           O contador "Carregando… <n>%"/"<n> s" (§4.1 da demanda
+           agent_model_config) fica FORA daqui (não é anunciado — C2). A linha
+           inline do Qwen4 (erro ⚠ ou sucesso ✓) é criada em app.js
+           (spec §3.2/§3.5). -->
       <div class="visually-hidden" id="chip-model-live" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="hud-chart" id="hud-chart">
         <div class="hud-chart-canvas-wrap">

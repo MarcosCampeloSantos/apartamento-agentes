@@ -742,7 +742,10 @@ const MODEL_TOOLTIPS = {
   verificando: 'Qwen4 — verificando status…',
   offline: 'Qwen4 — offline. Clique para ligar.',
   online: 'Qwen4 — online. Clique para desligar.',
-  iniciando: 'Qwen4 — iniciando. Carregando o modelo (leva ~25 a 60 s). Aguarde…',
+  // §5.1 (agent_model_config): o tooltip de 'iniciando' muda para o texto
+  // literal abaixo (prefixo alinhado ao novo rótulo "Carregando…"); os demais
+  // estados permanecem idênticos à §5.2 da spec anterior.
+  iniciando: 'Qwen4 — carregando o modelo (leva ~25 a 60 s). Aguarde…',
   parando: 'Qwen4 — parando. Encerrando o processo local…',
 };
 // Linhas inline de erro (§5.4 — prefixo "⚠ " incluso). Mensagens do BE são
@@ -753,6 +756,12 @@ const MODEL_LINE_START_TIMEOUT = '⚠ Falha ao ligar o Qwen4 — o início não 
 const MODEL_LINE_STOP_TIMEOUT = '⚠ Falha ao desligar o Qwen4 — a parada não foi confirmada em 10 s.';
 const MODEL_LINE_QUERY_FAIL = '⚠ Não foi possível consultar o status do Qwen4.';
 const MODEL_LINE_BE_ERR_GENERIC = '⚠ Erro no Qwen4 — verifique o servidor local.';
+// Demanda agent_model_config (§5.1): linha inline de SUCESSO — mesmo slot
+// `.hud-model-line` da linha de erro, variante verde (classe
+// `hud-model-line-success`; C29: nunca simultâneas). Some por: 10 s (C6a),
+// mudança de estado do motor (C6b) ou entrada em overlay de erro (C6c) — o
+// que ocorrer primeiro; nunca reaparece sozinha.
+const MODEL_LINE_SUCCESS = '✓ Qwen4 pronto para usar';
 
 // F4 (ciclo 1): mensagem da API pode chegar com "." final e os templates §5.2/
 // §5.4 pontuam próprios — normaliza na fonte removendo a terminação pontuada
@@ -760,6 +769,20 @@ const MODEL_LINE_BE_ERR_GENERIC = '⚠ Erro no Qwen4 — verifique o servidor lo
 // mudam; contrato não muda.
 function modelMsgClean(m) {
   return typeof m === 'string' ? m.trim().replace(/\.+$/, '') : '';
+}
+
+// Progresso de carregamento (contrato da demanda agent_model_config §1 /
+// spec §2.1 + §4.1): 'progress' só vale durante 'iniciando'. percent aceito
+// APENAS como inteiro 0-100; ausente/null/não-numérico/string/fora da faixa ⇒
+// null = SEM percentual (o chip cai no contador/texto §4.1) — nunca clamp,
+// nunca erro, nunca announce, nunca console (C3); a resposta ainda conta como
+// sucesso de consulta (C3/C32).
+function modelParseProgress(data) {
+  const p = data && data.progress;
+  if (!p || typeof p !== 'object') return null;
+  const n = p.percent;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > 100) return null;
+  return n;
 }
 
 const chipModel = document.getElementById('chip-model');
@@ -787,6 +810,8 @@ let modelQueryFails = 0;     // falhas consecutivas de GET (§2.4.4)
 let modelTickTimer = null;   // contador 1 s (somente start local; §3.3)
 let modelIniciandoSince = 0; // instante do contador local (0 = sem contador)
 let modelIniciandoSecs = 0;
+let modelProgressPercent = null; // 'progress.percent' do GET durante 'iniciando' (null = sem percentual — C3)
+let modelSuccessTimer = null; // timer de 10 s da linha de sucesso (§5.1/C6a)
 let modelPopover = null;         // painel de confirmação de desligar (§3.4) ou null
 // Handler de "clique fora fecha" = function modelPopoverOutside(e) no bloco do popover (§3.4).
 
@@ -803,9 +828,11 @@ function modelRenderChip(state) {
   chipModel.dataset.state = state;
   let value = MODEL_VALUES[state];
   if (state === 'iniciando') {
-    // Contador SOMENTE em start clicado no site (§3.3): "iniciando… <n> s";
-    // start externo sem clique ⇒ só "iniciando…".
-    value = modelIniciandoSince ? 'iniciando… ' + modelIniciandoSecs + ' s' : 'iniciando…';
+    // §4.1 (agent_model_config): percent > contador local > texto simples.
+    // Contador SOMENTE em start clicado no site (§3.3); percent escrito
+    // direto no valor — NUNCA na live region (C2/C28).
+    if (modelProgressPercent != null) value = 'Carregando… ' + modelProgressPercent + '%';
+    else value = modelIniciandoSince ? 'Carregando… ' + modelIniciandoSecs + ' s' : 'Carregando…';
   }
   chipModelValue.textContent = value;
   if (state === 'erro') {
@@ -823,33 +850,71 @@ function modelRenderChip(state) {
   chipModel.classList.toggle('hud-loading', state === 'verificando' || state === 'iniciando');
 }
 
-// Linha inline de erro (§3.5): visível só em erro; title carrega o texto
-// completo (linha única com ellipsis — mensagem sem truncamento).
+// Linha inline (§3.5 erro / §5.1 agent_model_config sucesso): visível só
+// durante erro OU sucesso transitório; title carrega o texto completo (linha
+// única com ellipsis — mensagem sem truncamento).
 function modelShowLine(text) {
+  modelSuccessClear(); // C6c: entrada em overlay de erro derruba a linha de sucesso
   hudModelLine.hidden = false;
   hudModelLine.textContent = text;
   hudModelLine.title = text;
 }
 function modelHideLine() {
+  modelSuccessClear();
   hudModelLine.hidden = true;
   hudModelLine.textContent = '';
   hudModelLine.title = '';
 }
+// Linha de sucesso (§4.2 passo 4, §5.1): some por 10 s (C6a), mudança de
+// estado (C6b — modelShowState) ou overlay de erro (C6c — modelShowLine/model
+// HideLine); nunca reaparece sozinha (exigência C6).
+function modelSuccessClear() {
+  if (modelSuccessTimer) {
+    clearTimeout(modelSuccessTimer);
+    modelSuccessTimer = null;
+  }
+  hudModelLine.classList.remove('hud-model-line-success');
+}
+function modelShowSuccess() {
+  modelSuccessClear();
+  hudModelLine.hidden = false;
+  hudModelLine.textContent = MODEL_LINE_SUCCESS;
+  hudModelLine.title = MODEL_LINE_SUCCESS;
+  hudModelLine.classList.add('hud-model-line-success');
+  modelSuccessTimer = setTimeout(function () {
+    modelSuccessTimer = null;
+    modelHideLine();
+  }, 10000);
+}
 
 // Transição para estado normal (offline/online/iniciando/parando): limpa a
-// linha de erro; announce apenas em mudança real de estado (§4.6).
+// linha anterior; announce e linha de sucesso só em mudança REAL de estado
+// (§4.6 + §5.1 agent_model_config). Polls repetidos do MESMO estado nunca
+// redesenham a linha de sucesso (10 s — C6) nem reanunciam (C5/C10/C28).
 function modelShowState(state) {
   const prev = modelDisplayState;
-  // Sair de 'iniciando' mata o contador local: um 'iniciando' posterior
-  // (ex.: start externo) é exibido sem contador (§3.3).
-  if (state !== 'iniciando' && prev === 'iniciando') {
+  const changed = prev !== state;
+  // Sair de 'iniciando' mata o contador local e o percent (§3.3 + contrato
+  // §1): um 'iniciando' posterior (ex.: start externo) recomeça limpo.
+  if (changed && state !== 'iniciando' && prev === 'iniciando') {
     modelIniciandoSince = 0;
     modelIniciandoSecs = 0;
+    modelProgressPercent = null;
   }
+  if (changed) modelSuccessClear(); // C6b: mudança de estado derruba a linha de sucesso
   modelRenderChip(state);
-  modelHideLine();
+  if (changed) modelHideLine();
   modelSyncTick();
-  if (prev !== state) modelAnnounce(MODEL_LABEL + ': ' + state);
+  if (!changed) return;
+  // Announce (§4.6 + §5.1): entrada em 'iniciando' = "carregando o modelo"
+  // (substitui o antigo "iniciando", 1× — C10); 'iniciando'→'online' =
+  // "pronto para usar" + linha de sucesso; transição direta para 'online'
+  // sem 'iniciando' exibido mantém o announce vigente "Qwen4: online" (§5.1).
+  if (state === 'iniciando') modelAnnounce(MODEL_LABEL + ': carregando o modelo');
+  else if (state === 'online' && prev === 'iniciando') {
+    modelAnnounce(MODEL_LABEL + ': pronto para usar');
+    modelShowSuccess();
+  } else modelAnnounce(MODEL_LABEL + ': ' + state);
 }
 
 // Transição para erro (overlay client-side §2.4.1–§2.4.4 ou BE §2.4.6):
@@ -860,6 +925,7 @@ function modelEnterErro(overlay) {
   modelOverlay = overlay;
   modelIniciandoSince = 0; // operação resolvida: o contador local morre
   modelIniciandoSecs = 0;
+  modelProgressPercent = null; // idem percent (§5.1): morre com o estado transitório
   modelRenderChip('erro');
   modelShowLine(overlay.line);
   modelSyncTick();
@@ -880,7 +946,9 @@ function modelSyncTick() {
 function modelTimerTick() {
   if (modelDisplayState !== 'iniciando' || !modelIniciandoSince) return;
   modelIniciandoSecs = Math.max(0, Math.floor((Date.now() - modelIniciandoSince) / 1000));
-  chipModelValue.textContent = 'iniciando… ' + modelIniciandoSecs + ' s';
+  // §4.1 (agent_model_config): percent substitui o contador quando presente —
+  // o tick NUNCA sobrescreve o valor escrito pelo render/poll nesse caso.
+  if (modelProgressPercent == null) chipModelValue.textContent = 'Carregando… ' + modelIniciandoSecs + ' s';
 }
 
 // ---- polling GET /api/model (§2.5: 5 s / 2 s / imediato pós-ação) ----
@@ -949,6 +1017,11 @@ function handleModelQueryOk(data) {
   // Estado normal de MOTOR: atualiza a base do clique (§4.1).
   modelEngineState = state;
   modelEngineMsg = '';
+  // Progresso (contrato agent_model_config §1 / spec §4.1): 'progress' só vale
+  // durante 'iniciando'; nos demais estados é ignorado. Malformado ⇒ null =
+  // sem percentual (C3) — sem exceção no console, sem announce, e a resposta
+  // continua contando como sucesso de consulta (contagem já zerada acima).
+  modelProgressPercent = state === 'iniciando' ? modelParseProgress(data) : null;
   // Sticky overlay (§2.4.5): motor informando o MESMO estado pré-operação
   // mantém o erro visível (falha de stop com modelo ainda online ⇒ continua
   // 'erro'); estado diferente — ou pré-operação desconhecida (falha de
@@ -1009,9 +1082,11 @@ async function modelDoStart() {
   modelQueryFails = 0;
   // Pré-operação lembrada p/ sticky (§2.4.1/§2.4.5): estado de motor agora.
   const preOp = modelEngineState;
-  // Otimista 'iniciando' (§4.1/§4.3): contador local a partir de 0 (§3.3).
+  // Otimista 'iniciando' (§4.1/§4.3): contador local a partir de 0 (§3.3);
+  // percent ainda não chegou (virá no poll — §4.2 passo 2 da nova spec).
   modelIniciandoSince = Date.now();
   modelIniciandoSecs = 0;
+  modelProgressPercent = null;
   modelShowState('iniciando');
   const res = await modelPost('/api/model/start');
   if (!res || !res.ok) {
@@ -1249,6 +1324,666 @@ function modelClosePopover() {
 // "—", title e disabled); o render sincroniza tooltip/classes/contador.
 modelRenderChip('verificando');
 modelPollImmediate();
+
+// ==================== Modo de configuração dos modelos (demanda agent_model_config — Feature B) ====================
+// Entrada `#btn-model-config` (⚙️ Modelos, imediatamente depois do chip Qwen4 —
+// §3.2) abre um painel build-on-open / remove-on-close (lição F1) ancorado
+// ABAIXO da entrada, com o MESMO algoritmo de clamp/inversão do popover de
+// desligar (§3.3). Linhas de agente com <select> nativo: 1ª option
+// `(padrão — <globalModel>)` (selecionar = limpar override), optgroups por
+// provider com `basalt (local)` primeiro (§3.3). Staging local + UMA escrita
+// no "Salvar" (D5a/§4.4): PUT só com as entradas staged (contrato §3 — "FE
+// envia SOMENTE os staged; BE aceita subconjunto"); 200 {ok:true} SEM echo
+// ⇒ refaz o GET (§4.3.5/B2). Nada é cacheado no FE: cada abrir refaz o GET
+// (§4.3.7). Textos: §5.2/§5.3 (fonte única — não alterar).
+const MC_TITLE = 'Modelos dos agentes';
+const MC_RESTART_NOTE = '⚠ As alterações só valem após reiniciar o opencode — o site não reinicia o opencode.';
+const MC_STATUS_LOADING = 'Carregando configuração e modelos…';
+const MC_STATUS_SAVING = 'Salvando configuração…';
+const MC_STATUS_SUCCESS = '✓ Configuração salva. Reinicie o opencode para aplicar.';
+const MC_SAVE = 'Salvar';
+const MC_SAVING = 'Salvando…';
+const MC_CANCEL = 'Cancelar';
+const MC_RETRY = 'Tentar de novo';
+const MC_BAR_TEXT = 'Descartar as alterações não salvas?';
+const MC_KEEP = 'Manter';
+const MC_DISCARD = 'Descartar';
+const MC_ERR_LIST_WITH = '⚠ Não foi possível listar os modelos do opencode — ';
+const MC_ERR_LIST_GENERIC = '⚠ Não foi possível listar os modelos do opencode.';
+const MC_ERR_CONFIG_WITH = '⚠ Não foi possível ler a configuração de modelos — ';
+const MC_ERR_CONFIG_GENERIC = '⚠ Não foi possível ler a configuração de modelos.';
+const MC_ERR_SAVE_WITH = '⚠ Falha ao salvar — ';
+const MC_ERR_SAVE_GENERIC = '⚠ Falha ao salvar — tente novamente.';
+const MC_DEFAULT_PREFIX = '(padrão — ';
+// Mesmo shape do BE (server.js MODEL_ID_RE): provider/model em minúsculas.
+const MC_MODEL_ID_RE = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
+const MC_GET_TIMEOUT_MS = 12000; // pior caso BE ~8-10 s (contrato §2) + margem
+const MC_PUT_TIMEOUT_MS = 15000; // §2.2 B2 — o FE espera até ~15 s o PUT
+
+// ---- estado ----
+let mcPanel = null;         // referências do painel aberto, ou null (fechado)
+let mcState = 'carregando'; // carregando | pronto | erro-lista | erro-config
+let mcSaving = false;       // PUT em voo (§4.3.4)
+let mcGetRefresh = false;   // retry da próxima carga usa ?refresh=1 (só erro-lista — contrato §6/D7a)
+let mcGetErrorMessage = ''; // message do BE do estado de erro vigente ('' = genérico)
+let mcGlobalModel = '';     // "model" global do jsonc (compõe a 1ª option)
+let mcRows = [];            // [{ id, select }] na ordem do GET (já alfabética por defIds)
+let mcBaseline = new Map(); // id → valor EFETIVO persistido (null ou id completo)
+let mcStaged = new Map();   // id → seleção atual da UI (local até o "Salvar")
+let mcGetSeq = 0;           // descarta resposta velha de GET (retry/reabertura)
+let mcSaveErrorMessage = null; // save: null sem falha; '' genérica; string = message do BE
+let mcSaveSuccess = false;     // ✓ Configuração salva — até o próximo change/reabertura
+
+const mcEntryBtn = document.getElementById('btn-model-config');
+
+// Nome de exibição/emoji: mesma fonte dos cards (agent-defs.js NAME_OVERRIDES/
+// EMOJIS aplicados pelo BE nos auto-agentes — server.js syncAutoAgents). O
+// match usa `defId` PRIMEIRO: o card auto tem `id` gerado (UUID) e `defId` =
+// id da def; `id` só casa como fallback. Ausente na lista ⇒ prettify do id
+// (mesma regra do nameFor: palavra ≤2 letras só-letras vai para MAIÚSCULA)
+// + 🤖 genérico (defensivo — o contrato garante os 7, mas C32 exige robustez).
+function mcFindAgent(id) {
+  return list.find((a) => a && a.defId === id) || list.find((a) => a && a.id === id) || null;
+}
+function mcNameFor(id) {
+  const a = mcFindAgent(id);
+  if (a && typeof a.name === 'string' && a.name.trim()) return a.name.trim();
+  return String(id)
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((w) => (/^[a-zA-Z]{1,2}$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(' ');
+}
+function mcEmojiFor(id) {
+  const a = mcFindAgent(id);
+  return a && typeof a.emoji === 'string' && a.emoji ? a.emoji : '🤖';
+}
+
+// Validação defensiva do payload (C32 — sem exceção não tratada): qualquer
+// campo fora do shape do contrato ⇒ falha. globalModel ausente/null/vazio ⇒
+// config malformada (a option `(padrão…)` não tem como compor o rótulo — edge
+// documentado no handoff). `model` null/ausente/vazio ⇒ override limpo (null).
+function mcParseConfig(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false };
+  const gm = data.globalModel;
+  if (typeof gm !== 'string' || !gm.trim()) return { ok: false };
+  if (!Array.isArray(data.agents)) return { ok: false };
+  const agents = [];
+  for (const a of data.agents) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) return { ok: false };
+    if (typeof a.id !== 'string' || !a.id) return { ok: false };
+    const m = a.model;
+    if (m !== null && m !== undefined && typeof m !== 'string') return { ok: false };
+    agents.push({ id: a.id, model: typeof m === 'string' && m.trim() ? m.trim() : null });
+  }
+  return { ok: true, globalModel: gm.trim(), agents };
+}
+// Metade "lista": items array de strings no shape do regex ⇒ ok (vazios são
+// descartados item a item — 96 options com um inválido não derrubam o painel,
+// C32); não-array ou sem nenhum válido ⇒ falha (C19 "saída vazia" também é
+// erro); message do BE quando string (§5.3 linha 1), senão genérica (C19).
+function mcParseModels(data) {
+  const models = data && data.models;
+  if (!models || typeof models !== 'object' || Array.isArray(models)) return { ok: false, message: '' };
+  if (Array.isArray(models.items)) {
+    const clean = models.items.filter((x) => typeof x === 'string' && MC_MODEL_ID_RE.test(x.trim()));
+    if (!clean.length) return { ok: false, message: '' };
+    return { ok: true, items: clean };
+  }
+  const err = typeof models.error === 'string' ? modelMsgClean(models.error) : '';
+  return { ok: false, message: err };
+}
+
+// Agrupamento por provider (§3.3): `basalt (local)` PRIMEIRO, demais em ordem
+// alfabética; dentro do grupo, a ordem da CLI. Label da option = segmento após
+// a barra; value = id completo.
+function mcBuildGroups(items) {
+  const byProvider = new Map();
+  for (const raw of items) {
+    const t = raw.trim();
+    const slash = t.indexOf('/');
+    const provider = t.slice(0, slash);
+    if (!byProvider.has(provider)) byProvider.set(provider, []);
+    byProvider.get(provider).push({ value: t, label: t.slice(slash + 1) });
+  }
+  const providers = Array.from(byProvider.keys()).sort((a, b) => {
+    if (a === 'basalt' && b !== 'basalt') return -1;
+    if (b === 'basalt' && a !== 'basalt') return 1;
+    return a.localeCompare(b);
+  });
+  return providers.map((prov) => ({ label: prov === 'basalt' ? 'basalt (local)' : prov, items: byProvider.get(prov) }));
+}
+
+// Dirty = algum staged ≠ baseline (§4.4.3). O PUT leva SOMENTE as diferenças
+// (contrato §3 "SOMENTE os staged" + C15 "contendo SOMENTE os staged"; BE
+// aceita subconjunto — merge cirúrgico por id). `null` ⇒ limpar override (§3).
+// Guard defensivo: staged vazio (0 mudanças) ⇒ PUT {} evitado no chamador.
+function mcDirty() {
+  for (const entry of mcStaged) {
+    if (entry[1] !== mcBaseline.get(entry[0])) return true;
+  }
+  return false;
+}
+function mcStagedChanges() {
+  const out = {};
+  for (const entry of mcStaged) {
+    if (entry[1] !== mcBaseline.get(entry[0])) {
+      // QA ciclo 1 (C16): a option "(padrão — …)" tem value '' no select; no
+      // corpo do PUT, '' significa LIMPAR override ⇒ converte para null
+      // (contrato §3: null apaga a chave `model` no jsonc). Dirty, baseline e
+      // re-render seguem com '' — a conversão acontece só aqui, na fronteira
+      // de rede (a UI não muda).
+      out[entry[0]] = entry[1] === '' ? null : entry[1];
+    }
+  }
+  return out;
+}
+
+// ---- construção do painel (build-on-open — lição F1) ----
+function mcBuildPanel() {
+  const root = document.createElement('div');
+  root.className = 'hud-popover hud-model-config-panel';
+  root.id = 'hud-model-config-panel'; // mira estática do aria-controls da entry
+  root.setAttribute('role', 'dialog');
+  root.setAttribute('aria-modal', 'false'); // não bloqueia o site (§3.3)
+  root.setAttribute('aria-labelledby', 'mc-panel-title');
+  root.tabIndex = -1; // foco inicial do container (§4.4.1)
+
+  const title = document.createElement('div');
+  title.className = 'hud-popover-title mc-title';
+  title.id = 'mc-panel-title';
+  title.textContent = MC_TITLE; // §5.2
+
+  const note = document.createElement('div');
+  note.className = 'mc-note';
+  note.textContent = MC_RESTART_NOTE; // §5.2 — sempre visível, tom warning
+
+  const body = document.createElement('div');
+  body.className = 'mc-body';
+  const rowsEl = document.createElement('div');
+  rowsEl.className = 'mc-rows';
+  const status = document.createElement('div');
+  status.className = 'mc-status';
+  status.setAttribute('role', 'status'); // §3.3/§4.5 — anúncio polite
+  status.setAttribute('aria-live', 'polite');
+  status.setAttribute('aria-atomic', 'true');
+  const retryWrap = document.createElement('div');
+  retryWrap.className = 'mc-retry-wrap';
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'hud-popover-btn mc-retry';
+  retryBtn.textContent = MC_RETRY; // §5.2
+  retryWrap.appendChild(retryBtn);
+  retryWrap.hidden = true;
+  body.append(rowsEl, status, retryWrap);
+
+  const footer = document.createElement('div');
+  footer.className = 'hud-popover-actions mc-footer';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'hud-popover-btn';
+  cancelBtn.textContent = MC_CANCEL; // §5.2
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'hud-popover-btn hud-popover-btn-save';
+  saveBtn.textContent = MC_SAVE; // §5.2
+  footer.append(cancelBtn, saveBtn);
+
+  root.append(title, note, body, footer);
+  document.body.appendChild(root); // position:fixed (CSS) — fora do fluxo do chip
+
+  const mc = { root, rowsEl, status, retryWrap, retryBtn, footer, cancelBtn, saveBtn, bar: null };
+  cancelBtn.addEventListener('click', () => mcRequestClose());
+  saveBtn.addEventListener('click', () => mcDoSave());
+  retryBtn.addEventListener('click', () => {
+    // Refaz o GET (§4.3.3): erro-lista força lista fresca (?refresh=1 —
+    // contrato §6/D7a); erro-config refaz simples (a config é o que falhou).
+    mcLoad(mcGetRefresh);
+  });
+  root.addEventListener('keydown', mcOnKeydown); // trap de Tab (C27)
+  return mc;
+}
+
+// ---- render único por estado (§4.3) ----
+function mcRender() {
+  if (!mcPanel) return;
+  const p = mcPanel;
+  const loading = mcState === 'carregando';
+  const erro = mcState === 'erro-lista' || mcState === 'erro-config';
+  const saving = mcSaving;
+  const dirty = mcDirty();
+
+  // Linhas de agente: só em pronto/salvando (§4.3.1 ocultos no carregando;
+  // §4.3.3 sem linhas nos erros — sem lista não há options válidas).
+  p.rowsEl.hidden = loading || erro;
+  for (const row of mcRows) row.select.disabled = saving;
+
+  // Linha de status (role=status polite): texto único do ciclo de vida —
+  // carregando / salvando / sucesso / falha (§3.3, §4.3.4–6, §5.3). Em pronto
+  // fica vazia e oculta (não há texto de "pronto" na §5.2). Texto idêntico
+  // não é reescrito ⇒ não reanuncia (C28).
+  let statusText = '';
+  let pulse = false;
+  if (saving) statusText = MC_STATUS_SAVING;
+  else if (loading) { statusText = MC_STATUS_LOADING; pulse = true; }
+  else if (erro) {
+    statusText = mcState === 'erro-lista'
+      ? (mcGetErrorMessage ? MC_ERR_LIST_WITH + mcGetErrorMessage + '.' : MC_ERR_LIST_GENERIC)
+      : (mcGetErrorMessage ? MC_ERR_CONFIG_WITH + mcGetErrorMessage + '.' : MC_ERR_CONFIG_GENERIC);
+  }
+  else if (mcSaveErrorMessage !== null) {
+    statusText = mcSaveErrorMessage === '' ? MC_ERR_SAVE_GENERIC : MC_ERR_SAVE_WITH + mcSaveErrorMessage + '.';
+  }
+  else if (mcSaveSuccess) statusText = MC_STATUS_SUCCESS; // §4.3.5: ✓ até o próximo change/abrir
+  if (p.status.textContent !== statusText) p.status.textContent = statusText;
+  p.status.hidden = !statusText;
+  p.status.classList.toggle('mc-status-pulse', pulse);
+  // Tom de erro/sucesso na MESMA região role=status (§3.3): classes espelham o
+  // texto vigente — erro ⚠ (--error), sucesso ✓ (--working).
+  p.status.classList.toggle('mc-status-error', erro || mcSaveErrorMessage !== null);
+  p.status.classList.toggle('mc-status-success', mcSaveSuccess && !saving);
+
+  // Retry: visível apenas nos estados de erro (§4.3.3 — corpo = linha ⚠ + botão).
+  p.retryWrap.hidden = !erro;
+
+  // Rodapé: Cancelar habilitado fora de carregando/salvando; Save só com dirty
+  // e sem PUT em voo (C14; §4.3.4 "Salvando…"). Rede de segurança de foco
+  // (§4.5 — o foco nunca cai no body): elementos que o render desabilitou/
+  // escondeu ⇒ volta ao container (root é position:fixed ⇒ offsetParent null,
+  // excluído da checagem).
+  const af = document.activeElement;
+  if (af && af !== p.root && (af === document.body || !document.contains(af) || af.disabled || (p.root.contains(af) && af.offsetParent === null))) {
+    p.root.focus(); // foco no body, elemento detachmentado (rebuild de linhas)
+    // ou desabilitado/escondido pelo render ⇒ volta ao container (§4.5).
+  }
+  p.cancelBtn.disabled = loading || saving;
+  p.saveBtn.disabled = saving || !dirty;
+  p.saveBtn.textContent = saving ? MC_SAVING : MC_SAVE; // §5.2 (em voo: "Salvando…")
+  mcPositionPanel(); // altura muda por estado (linhas/rodapé/barra) — mantém a âncora
+}
+
+// Âncora ABAIXO da entrada, alinhado à esquerda; MESMO algoritmo do popover
+// (§3.3): estourando à direita alinha a borda direita a 8px da viewport; sem
+// espaço abaixo inverte para cima. position:fixed recalculada em scroll/resize
+// enquanto aberto (a entrada acompanha o layout da página).
+function mcPositionPanel() {
+  if (!mcPanel) return;
+  const root = mcPanel.root;
+  root.style.visibility = 'hidden'; // mede sem flash na posição antiga
+  const r = mcEntryBtn.getBoundingClientRect();
+  const w = root.offsetWidth;
+  const h = root.offsetHeight;
+  let left = r.left;
+  if (left + w > window.innerWidth - 8) left = window.innerWidth - 8 - w; // clamp direita
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = r.top - h - 6; // inverte para cima
+  top = Math.max(8, top);
+  root.style.left = left + 'px';
+  root.style.top = top + 'px';
+  root.style.visibility = '';
+}
+
+// ---- trap de Tab (C27): circula DENTRO do painel ----
+// Ciclo literal da spec: selects (habilitados) → Cancelar → Salvar (habilitado)
+// → wrap; Shift+Tab reverso. Sem focáveis (carregando/salvando: ocultos/
+// desabilitados) o Tab mantém o foco no container. Com a barra de descarte
+// visível: selects → Manter → Descartar. O container (tabindex -1) recebe o
+// foco inicial e o de volta após as operações — fora do ciclo. Setas/type-ahead
+// dos <select> são NATIVOS (só Tab é interceptado, §4.5).
+function mcFocusableNodes() {
+  const p = mcPanel;
+  if (!p) return [];
+  if (p.bar) {
+    const nodes = [];
+    if (!p.rowsEl.hidden) for (const row of mcRows) if (!row.select.disabled) nodes.push(row.select);
+    nodes.push(p.bar.keep, p.bar.discard);
+    return nodes;
+  }
+  if (mcState === 'pronto' && !mcSaving) {
+    const nodes = [];
+    for (const row of mcRows) if (!row.select.disabled) nodes.push(row.select);
+    nodes.push(p.cancelBtn); // no estado de erro só Cancelar continua acessível
+    if (!p.saveBtn.disabled) nodes.push(p.saveBtn); // Salvar sai do ciclo quando desabilitado (C14)
+    return nodes;
+  }
+  if (mcState === 'erro-lista' || mcState === 'erro-config') return [p.retryBtn, p.cancelBtn];
+  return []; // carregando / salvando ⇒ Tab mantém o foco no container
+}
+function mcOnKeydown(e) {
+  if (e.key !== 'Tab') return;
+  const nodes = mcFocusableNodes();
+  const idx = nodes.indexOf(document.activeElement);
+  e.preventDefault(); // o foco SEMPRE fica dentro do painel (§4.5)
+  if (idx === -1) { // container/body: entra pelo 1º focável do ciclo
+    if (nodes.length) nodes[0].focus();
+    else mcPanel.root.focus();
+    return;
+  }
+  if (!nodes.length) { mcPanel.root.focus(); return; }
+  const next = e.shiftKey ? (idx - 1 + nodes.length) % nodes.length : (idx + 1) % nodes.length;
+  nodes[next].focus();
+}
+
+// ---- barra de confirmação de descarte (§4.4 — substitui o rodapé) ----
+function mcShowDiscardBar() {
+  const p = mcPanel;
+  if (!p || p.bar) return;
+  const bar = document.createElement('div');
+  bar.className = 'hud-popover-actions mc-bar';
+  const text = document.createElement('span');
+  text.className = 'mc-bar-text';
+  text.textContent = MC_BAR_TEXT; // §5.2 literal
+  const keep = document.createElement('button');
+  keep.type = 'button';
+  keep.className = 'hud-popover-btn';
+  keep.textContent = MC_KEEP; // §5.2
+  const discard = document.createElement('button');
+  discard.type = 'button';
+  discard.className = 'hud-popover-btn hud-popover-btn-danger';
+  discard.textContent = MC_DISCARD; // §5.2
+  keep.addEventListener('click', () => mcKeepChanges());
+  discard.addEventListener('click', () => mcDiscardChanges());
+  bar.append(text, keep, discard);
+  p.root.appendChild(bar);
+  p.bar = { el: bar, keep, discard };
+  p.footer.hidden = true; // a barra SUBSTITUI o rodapé enquanto visível
+  keep.focus(); // foco em "Manter" (default seguro — Enter não descarta)
+}
+function mcHideDiscardBar() {
+  const p = mcPanel;
+  if (!p || !p.bar) return;
+  p.bar.el.remove();
+  p.bar = null;
+  p.footer.hidden = false;
+}
+// "Manter" (§4.5): barra sai, staged é PRESERVADO, foco volta ao container.
+function mcKeepChanges() {
+  if (!mcPanel || !mcPanel.bar) return;
+  mcHideDiscardBar();
+  mcPanel.root.focus();
+}
+// "Descartar" (C21): staging limpo (seleções voltam ao persistido), painel
+// fecha, foco volta à entrada; reabrir mostra os valores salvos (§4.4).
+function mcDiscardChanges() {
+  if (!mcPanel || !mcPanel.bar) return;
+  mcHideDiscardBar();
+  for (const row of mcRows) row.select.value = mcBaseline.get(row.id) === null ? '' : mcBaseline.get(row.id);
+  mcStaged.clear();
+  mcRender(); // Salvar desabilita (limpo) antes do nó sair
+  mcClosePanel(); // foco volta à entrada
+}
+
+// ---- fechar/toggle (§4.4) ----
+// Esc/outside/Cancelar com: PUT em voo ⇒ ignorado (§4.3.4, painel travado);
+// barra visível ⇒ "Manter" (§4.5 — nunca descarta sem clique explícito);
+// staged ≠ persistido ⇒ pede confirmação (barra); limpo ⇒ fecha direto.
+function mcRequestClose() {
+  if (!mcPanel) return;
+  if (mcSaving) return;
+  if (mcPanel.bar) { mcKeepChanges(); return; }
+  if (!mcDirty()) { mcClosePanel(); return; }
+  mcShowDiscardBar();
+}
+
+// Clique fora fecha (§4.4, crit. 10 — padrão do popover, C10): a entrada fica
+// EXCLUÍDA (toggle próprio); `#chip-model` NÃO é excluído: com o painel aberto
+// é "fora" (fecha com regra dirty) e o clique do chip segue a semântica dele.
+function mcPanelOutside(e) {
+  if (!mcPanel) return;
+  if (mcPanel.root.contains(e.target) || mcEntryBtn.contains(e.target)) return;
+  // C10 (ciclo 1): o default do mousedown move o foco (para o body) DEPOIS do
+  // handler; o preventDefault bloqueia isso. O click do alvo externo acontece
+  // normalmente (preventDefault no mousedown não cancela o click).
+  e.preventDefault();
+  mcRequestClose();
+}
+
+function mcOpenPanel() {
+  if (mcPanel) return; // já aberto — toggle tratado pelo clique da entrada
+  // Estado zero por abertura (§4.3.7 — cada abrir refaz o GET; nada de cache):
+  mcState = 'carregando';
+  mcSaving = false;
+  mcGetRefresh = false;
+  mcGetErrorMessage = '';
+  mcGlobalModel = '';
+  mcRows = [];
+  mcBaseline = new Map();
+  mcStaged = new Map();
+  mcGetSeq++;
+  mcPanel = mcBuildPanel();
+  mcPositionPanel();
+  mcRender(); // skeleton 'carregando' (linhas ocultas, status pulsando)
+  document.addEventListener('mousedown', mcPanelOutside);
+  window.addEventListener('resize', mcPositionPanel);
+  window.addEventListener('scroll', mcPositionPanel, true);
+  mcPanel.root.focus(); // §4.4.1: foco inicial no container (tabindex -1)
+  mcEntryBtn.setAttribute('aria-expanded', 'true');
+  mcLoad(false);
+}
+
+function mcClosePanel() {
+  if (!mcPanel) return;
+  document.removeEventListener('mousedown', mcPanelOutside);
+  window.removeEventListener('resize', mcPositionPanel);
+  window.removeEventListener('scroll', mcPositionPanel, true);
+  mcGetSeq++; // GET em voo vira órfão — resposta tardia não toca estado nenhum
+  mcPanel.root.remove(); // F1 (ciclo 1): node SAI DO DOM — nunca 2 nós/ids duplicados
+  mcPanel = null;
+  mcEntryBtn.setAttribute('aria-expanded', 'false');
+  mcEntryBtn.focus(); // por qualquer motivo, o foco volta à entry (§4.4)
+}
+
+// Toggle da entrada: com painel aberto, o clique segue a regra de fechamento
+// (dirty ⇒ barra), limpo ⇒ fecha (C21) — nunca fecha o drawer junto (C22).
+mcEntryBtn.addEventListener('click', () => {
+  if (mcPanel) mcRequestClose();
+  else mcOpenPanel();
+});
+
+// ---- carga (§4.3.1/§4.3.2) ----
+// Um GET ao abrir o painel (sem cache no FE — §4.3.7); retry refaz. Resposta
+// só é aplicada se pertencer à abertura vigente (seq) — fechamento/reabertura
+// descartam resposta órfã. Falha da metade config (ou payload malformado,
+// C32) ⇒ erro-config; falha da metade lista ⇒ erro-lista com a message do BE
+// quando houver (§5.3 linha 1), genérica senão (C19). Rede/timeout sem
+// resposta ⇒ erro-config genérico (não dá para afirmar qual metade falhou).
+function mcLoad(withRefresh) {
+  if (!mcPanel) return;
+  mcSaveErrorMessage = null; // novo ciclo de carga: status de save antigos saem
+  mcSaveSuccess = false;
+  mcState = 'carregando';
+  mcGetErrorMessage = '';
+  mcRender(); // skeleton: linhas ocultas + status "Carregando configuração e modelos…"
+  const seq = mcGetSeq;
+  const url = withRefresh ? '/api/model-config?refresh=1' : '/api/model-config';
+  fetch(url, { signal: AbortSignal.timeout(MC_GET_TIMEOUT_MS) })
+    .then(async (res) => {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; } // corpo inválido ⇒ malformado
+      if (!res.ok) {
+        // 500 com {error} string (§5.3 linha 4) ou sem corpo legível (linha 5).
+        const msg = res.status === 500 && data && typeof data.error === 'string' ? modelMsgClean(data.error) : '';
+        mcShowGetError('config', msg, seq);
+        return;
+      }
+      const cfg = mcParseConfig(data);
+      if (!cfg.ok) { mcShowGetError('config', '', seq); return; }
+      const models = mcParseModels(data);
+      if (!models.ok) { mcShowGetError('lista', models.message, seq); return; }
+      mcApplyLoaded(cfg, models.items, seq);
+    })
+    .catch(() => mcShowGetError('config', '', seq));
+}
+
+// Estado de erro de carga (§4.3.3): corpo = linha ⚠ + "Tentar de novo" (sem
+// linhas de agente). Retry de erro-lista re-busca lista fresca (?refresh=1 —
+// contrato §6/D7a); erro-config refaz simples. Resposta órfã (seq velho /
+// painel fechado) ⇒ no-op.
+function mcShowGetError(half, message, seq) {
+  if (!mcPanel || seq !== mcGetSeq) return;
+  mcGetErrorMessage = message || '';
+  mcGetRefresh = half === 'lista';
+  mcState = half === 'lista' ? 'erro-lista' : 'erro-config';
+  mcRows = [];
+  mcSaveErrorMessage = null;
+  mcSaveSuccess = false;
+  mcRender();
+}
+
+// Sucesso da carga (§4.3.2): preenche as linhas NA ORDEM DO GET (o BE já
+// entrega alfabética por defIds — sem reordenação no cliente) e congela o
+// baseline. 1ª option `(padrão — <globalModel>)` (value '' = limpar override);
+// optgroups `basalt (local)` primeiro, demais alfabéticas (§3.3). Valor
+// persistido fora da lista vigente ⇒ degrada para a 1ª option e o baseline
+// acompanha: nada fica phantom-dirty e o PUT cirúrgico não toca o que o
+// usuário não mexeu (edge documentado no handoff).
+function mcApplyLoaded(cfg, items, seq) {
+  if (!mcPanel || seq !== mcGetSeq) return; // resposta órfã
+  mcGlobalModel = cfg.globalModel;
+  const groups = mcBuildGroups(items);
+  const values = new Set(items.map((x) => x.trim()));
+  mcRows = [];
+  mcBaseline.clear();
+  mcStaged.clear();
+  const frag = document.createDocumentFragment();
+  for (const agent of cfg.agents) {
+    const row = document.createElement('label');
+    row.className = 'mc-row';
+    row.setAttribute('for', 'mc-sel-' + agent.id);
+    const select = document.createElement('select');
+    select.className = 'mc-select';
+    select.id = 'mc-sel-' + agent.id;
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = MC_DEFAULT_PREFIX + cfg.globalModel + ')'; // ex.: "(padrão — basalt/qwen4)"
+    select.appendChild(def);
+    for (const g of groups) {
+      const og = document.createElement('optgroup');
+      og.label = g.label;
+      for (const it of g.items) {
+        const opt = document.createElement('option');
+        opt.value = it.value; // id completo 'provider/model'
+        opt.textContent = it.label; // só o segmento após a barra
+        og.appendChild(opt);
+      }
+      select.appendChild(og);
+    }
+    const base = agent.model !== null && values.has(agent.model) ? agent.model : '';
+    select.value = base;
+    select.addEventListener('change', () => mcOnSelectChange(agent.id, select.value));
+    const label = document.createElement('span');
+    label.className = 'mc-row-label';
+    label.textContent = mcEmojiFor(agent.id) + ' ' + mcNameFor(agent.id); // mesmo nome/emoji do card (§3.3)
+    row.append(label, select);
+    frag.appendChild(row);
+    mcRows.push({ id: agent.id, select });
+    mcBaseline.set(agent.id, base); // persistido efetivo (o que está EXIBIDO)
+    mcStaged.set(agent.id, base);
+  }
+  mcPanel.rowsEl.replaceChildren(frag); // substitui linhas sem innerHTML
+  mcState = 'pronto';
+  mcRender(); // selects habilitados; "Salvar" desabilitado enquanto limpo (C14)
+}
+
+// change no <select> = staging LOCAL (§4.4): nada sai para o servidor antes
+// do "Salvar"; "Salvar" habilita na primeira diferença (C14). Status de
+// sucesso/erro do save anterior sai (novo ciclo do usuário).
+function mcOnSelectChange(id, value) {
+  mcStaged.set(id, value);
+  mcSaveErrorMessage = null;
+  mcSaveSuccess = false;
+  mcRender();
+}
+
+// ---- "Salvar" (§4.3.4–6) ----
+// UM PUT no envelope { agents: {...} } (contrato §3 — corpo flat recebe 400
+// "corpo inválido"; QA ciclo 1/C15) com SOMENTE as entradas staged ("FE envia
+// SOMENTE os staged; BE aceita subconjunto", merge cirúrgico por id no jsonc).
+// O value '' da option "(padrão)" já chega convertido para null (C16). 200
+// {ok:true} SEM echo ⇒ refaz o GET silenciosamente para re-renderizar o
+// estado persistido (§4.3.5/B2). Falha ⇒ staged PRESERVADO (§4.3.6).
+function mcDoSave() {
+  if (!mcPanel || mcSaving) return; // PUT em voo ⇒ ignora (§4.3.4)
+  const changes = mcStagedChanges();
+  if (Object.keys(changes).length === 0) return; // guard: limpo ⇒ nunca escreve (C14)
+  mcSaving = true;
+  mcSaveErrorMessage = null;
+  mcSaveSuccess = false;
+  // O foco estava em "Salvar"/selects que agora desabilitam — move para o
+  // container ANTES do render (§4.5: o foco nunca cai no body).
+  mcPanel.root.focus();
+  mcRender(); // "Salvando configuração…" + "Salvar"="Salvando…", tudo travado
+  const seq = mcGetSeq;
+  fetch('/api/model-config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    // QA ciclo 1 (C15): envelope { agents: {...} } exigido pelo contrato §3
+    // (BE rejeita corpo flat com 400). Dentro de `agents`, SOMENTE os staged.
+    body: JSON.stringify({ agents: changes }), // ex.: {"agents":{"tech-lead":"basalt/qwen4","qa":null}}
+    signal: AbortSignal.timeout(MC_PUT_TIMEOUT_MS),
+  })
+    .then(async (res) => {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { res, data };
+    })
+    .then(({ res, data }) => {
+      if (!mcPanel || seq !== mcGetSeq) return; // órfã (fechar durante save é ignorado — defensivo)
+      if (res.ok) {
+        // Sucesso (§4.3.5): status ✓ (mcSaveSuccess) enquanto o refetch
+        // silencioso re-renderiza o estado persistido nos selects. Estado
+        // OTIMISTA: baseline adota o que foi salvo (UI converge aos valores
+        // enviados, sem dirty); o refetch confirma/sobrescreve com o
+        // persistido real — se falhar, a UI fica coerente com o que o BE
+        // gravou (handoff item 12).
+        mcSaving = false;
+        mcSaveSuccess = true;
+        mcBaseline = new Map(mcStaged);
+        mcRender();
+        mcSilentRefresh(seq);
+        return;
+      }
+      // Falha (§4.3.6): staged preservado, selects/"Salvar" reabilitados
+      // (ainda dirty). 4xx/5xx com {error} string ⇒ message (§5.3 linha 6);
+      // corpo ilegível/malformado ⇒ genérica.
+      mcSaveError(data && typeof data.error === 'string' ? modelMsgClean(data.error) : '');
+    })
+    .catch(() => mcSaveError('')); // rede/timeout ⇒ "tente novamente" (C23)
+}
+
+// Falha ao salvar (§4.3.6/C23): painel volta ao estado operativo com status ⚠
+// (message '' ⇒ genérica — rede/timeout/corpo sem message; string ⇒ com
+// message). Staged PRESERVADO — "Salvar" segue habilitado (dirty).
+function mcSaveError(message) {
+  if (!mcPanel) return;
+  mcSaving = false;
+  mcSaveErrorMessage = message || '';
+  mcSaveSuccess = false;
+  mcRender();
+}
+
+// Refetch silencioso pós-PUT (§4.3.5/B2 — 200 sem echo): re-renderiza os
+// selects com o estado persistido devolvido pelo BE. NÃO toca o status ✓
+// (mcSaveSuccess segue) e não marca dirty (baseline/staged vêm juntos da
+// resposta). Se o usuário já avançou (dirty na chegada) ⇒ aplica-pular — não
+// sobrescreve mudança local nova. Falha: mantém o que há (painel funcional;
+// o próximo abrir recarrega) — erro silencioso por decisão de UX (§4.3.5).
+function mcSilentRefresh(seq) {
+  fetch('/api/model-config', { signal: AbortSignal.timeout(MC_GET_TIMEOUT_MS) })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      try { return await res.json(); } catch (e) { return null; }
+    })
+    .then((data) => {
+      if (!mcPanel || seq !== mcGetSeq || mcDirty()) return; // órfã ou usuário avançou
+      const cfg = mcParseConfig(data);
+      const models = cfg.ok ? mcParseModels(data) : { ok: false };
+      if (!cfg.ok || !models.ok) return; // falha silenciosa: mantém o último estado conhecido
+      mcApplyLoaded(cfg, models.items, seq);
+    })
+    .catch(() => {}); // rede na ressincronização ⇒ estado atual continua valendo
+}
 
 // ---------- stats do card (contrato §3 da demanda ux-status-agentes) ----------
 const OUTPUT_CAP_FALLBACK = 8192; // espelha limit.output do opencode.jsonc
@@ -1518,8 +2253,12 @@ function loop() {
 window.addEventListener('resize', resize);
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  // §4.6/crit. 22: com o popover de desligar aberto, Esc fecha SÓ o popover
-  // (não propaga para o drawer); com o popover fechado, o drawer fecha como antes.
+  // Prioridade de Esc (crit. 22 + §4.4/§4.5 da Feature B): com o painel de
+  // modelos aberto, Esc trata SÓ o painel — barra de descarte visível ⇒
+  // "Manter" (§4.5, nunca descarta), dirty ⇒ pede confirmação (barra),
+  // limpo ⇒ fecha SEM tocar no drawer (C22). Popover de desligar ⇒ fecha só
+  // o popover (não propaga); sem nenhum dos dois ⇒ o drawer fecha como antes.
+  if (mcPanel) { mcRequestClose(); return; }
   if (modelPopover) { modelClosePopover(); return; }
   if (drawerAgentId !== null) closeDrawer();
 });
