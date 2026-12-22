@@ -8,6 +8,9 @@ const crypto = require('crypto');
 const readline = require('readline');
 const { spawn } = require('child_process');
 const { scanDefs, nameFor, emojiFor } = require('./agent-defs');
+// SQLite nativo do node (precedente bridge.js:3) — projeto zero-dep; o
+// ExperimentalWarning do node:sqlite é aceito (mesmo precedente do bridge).
+const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const ROOT = __dirname;
@@ -1466,6 +1469,101 @@ const SERVE_CALL_TIMEOUT_MS = 10000; // chamadas de controle (abort/legacy reply
 // POST de mensagem: SEM timeout — turno de modelo pode levar minutos (§2).
 const CHAT_CACHE_MS = 30000; // TTL do cache sid -> agentId e da varredura de defs
 
+// ---- SQLite do site (demanda chat-sqlite-historico — contrato §1) ----
+// Persistência PRÓPRIA das sessões de chat por agente: chat_session (ciclo
+// active/archived + resumo + timestamps + last_status) e chat_active (ponteiro
+// da sessão ativa — D2/R6). Journal default — processo único síncrono não
+// precisa de WAL (-wal/-shm ainda gitignored por precaução). R1: rows de
+// chat_session NUNCA são removidas; arquivar apenas muda status (a única
+// transação que arquiva é a rotação). Init idempotente no boot (IF NOT
+// EXISTS); clone fresco não tem data/ — mkdirSync recursivo do dir do DB.
+const CHAT_DB_FILE = process.env.CHAT_DB_FILE || path.join(ROOT, 'data', 'apartamento.db');
+let chatDb = null;
+
+function initChatDb() {
+  try {
+    fs.mkdirSync(path.dirname(CHAT_DB_FILE), { recursive: true });
+    chatDb = new DatabaseSync(CHAT_DB_FILE);
+    chatDb.exec(`
+      CREATE TABLE IF NOT EXISTS chat_session (
+        session_id  TEXT PRIMARY KEY,
+        agent_id    TEXT NOT NULL,               -- defId (D1)
+        status      TEXT NOT NULL CHECK (status IN ('active','archived')),
+        summary     TEXT NOT NULL DEFAULT '',    -- trunc(120)+'…' da 1ª msg user; '' legado até backfill (F2)
+        created_at  TEXT NOT NULL,               -- ISO-8601 UTC
+        archived_at TEXT,                        -- NULL quando active
+        last_status TEXT CHECK (last_status IN ('done','truncated','error'))
+      );
+      CREATE INDEX IF NOT EXISTS ix_chat_session_agent ON chat_session(agent_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_session_active ON chat_session(agent_id) WHERE status = 'active';
+      CREATE TABLE IF NOT EXISTS chat_active (
+        agent_id   TEXT PRIMARY KEY,             -- ponteiro (D2); ≤1 por agente por construção
+        session_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL                 -- ISO-8601 UTC
+      );
+    `);
+  } catch (err) {
+    // DB corrompido/inderrotável não derruba o site (padrão graceful do repo —
+    // cf. loadAgents): chatDb fica null e as rotas de chat que tocam o DB
+    // caem no 500 do dispatcher via chatDbx().
+    console.error('[chat-db] init falhou:', err.message);
+    chatDb = null;
+  }
+}
+
+// ---- helpers do SQLite do site ----
+// Guard único: init falhou (chatDb null) => erro claro que o dispatcher
+// mapeia em 500, em vez de TypeError críptico em cada prepare.
+function chatDbx() {
+  if (!chatDb) throw new Error('chat db indisponível (ver log [chat-db])');
+  return chatDb;
+}
+
+// Ponteiro da sessão ativa (D2/R6): ≤1 por agente por construção (PK agent_id).
+function chatActivePointer(agentId) {
+  const row = chatDbx().prepare('SELECT session_id FROM chat_active WHERE agent_id = ?').get(agentId);
+  return row ? row.session_id : null;
+}
+
+// Upsert do ponteiro (adoção D3 / reparo F4 / 1ª mensagem R2b).
+function chatSetActivePointer(agentId, sid) {
+  chatDbx()
+    .prepare('INSERT OR REPLACE INTO chat_active (agent_id, session_id, updated_at) VALUES (?, ?, ?)')
+    .run(agentId, sid, new Date().toISOString());
+}
+
+// Row active de sessão nova (R2a adoção / R2b 1ª mensagem). INSERT OR IGNORE:
+// PK session_id já presente (corrida entre GETs concorrentes) mantém a row
+// existente — a adoção é idempotente por construção.
+function chatInsertActiveSession(agentId, sid, createdAtIso, summary) {
+  chatDbx()
+    .prepare(
+      "INSERT OR IGNORE INTO chat_session (session_id, agent_id, status, summary, created_at, archived_at, last_status) VALUES (?, ?, 'active', ?, ?, NULL, NULL)"
+    )
+    .run(sid, agentId, summary, createdAtIso);
+}
+
+// ISO-8601 UTC a partir do epoch ms do runtime (S.time.created — adoção D3);
+// string ISO também aceita (defensivo); ausente/inválido => agora (adoção
+// nunca pode falhar por timestamp malformado).
+function chatIsoFromEpoch(v) {
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return new Date(t).toISOString();
+  }
+  const n = Number(v);
+  const d = Number.isFinite(n) && n > 0 ? new Date(n) : new Date();
+  return d.toISOString();
+}
+
+// Resumo da sessão (R12): whitespace colapsado + truncagem no padrão do FE
+// (chat.js trunc: >120 chars => slice(0,120)+'…'). Usado na criação (1ª msg)
+// e no backfill do arquivamento (F2).
+function chatTruncSummary(s) {
+  const t = typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : '';
+  return t.length > 120 ? t.slice(0, 120) + '…' : t;
+}
+
 let serveUp = false; // último estado conhecido do probe de health
 let serveFails = 0; // falhas consecutivas do probe
 let serveRestarts = 0; // tentativas de restart já gastas na janela atual
@@ -1925,20 +2023,17 @@ async function chatMessage(req, res) {
   let sid = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
 
   if (!sid) {
-    // R3.1: resolve a última sessão top-level do agente; cria se não houver
-    // (directory = repo — decisão Q3 do contrato §5).
-    let list;
-    try {
-      list = await serveHttp('GET', '/session', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
-    } catch (err) {
-      console.error('[chat] resolve de sessão falhou:', err.message);
-      return chatErr(res, 502, 'falha no runtime do serve');
-    }
-    if (list.status !== 200 || !Array.isArray(list.body)) return chatUpstreamErr(res, list);
-    const prev = list.body.find((s) => !s.parentID && !s.parent_id && s.agent === agentId);
-    if (prev && prev.id) {
-      sid = prev.id;
-    } else {
+    // AJUSTE DE CONTRATO (R4-ii/F4 — demanda chat-sqlite-historico): a regra
+    // R3.1 ("reutilizar última sessão top-level") MORRE — o vetor de
+    // ressurreição de sessão arquivada fecha aqui. sessionId ausente => PONTEIRO
+    // (D2/R6): existe => usa o sid do ponteiro; NULL => cria sessão NOVA (R2b —
+    // a adoção retrocompat vive só no GET /api/chat/active, §2.2/F4).
+    sid = chatActivePointer(agentId);
+    if (!sid) {
+      // R2b: 1ª mensagem pós-rotação/ponteiro NULL — sessão NOVA no serve
+      // (directory = repo — decisão Q3 inalterada) + persistência da row active
+      // e do ponteiro. Summary capturado na CRIAÇÃO (F2): whitespace colapsado
+      // do text da mensagem + trunc(120). created_at = agora.
       let created;
       try {
         created = await serveHttp('POST', '/session?directory=' + encodeURIComponent(ROOT), {
@@ -1953,6 +2048,18 @@ async function chatMessage(req, res) {
         return chatUpstreamErr(res, created);
       }
       sid = created.body.id;
+      // Transação única row+pointer: falha no meio não deixa ponteiro órfão
+      // (sessão órfã no serve é absorvida pela adoção F4 no próximo GET active).
+      const db = chatDbx();
+      db.exec('BEGIN');
+      try {
+        chatInsertActiveSession(agentId, sid, new Date().toISOString(), chatTruncSummary(text));
+        chatSetActivePointer(agentId, sid);
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch { /* já revertido */ }
+        throw err; // dispatcher => 500 'erro interno'
+      }
     }
   }
   rememberSessionAgent(sid, agentId);
@@ -2089,9 +2196,183 @@ async function chatStatus(req, res, url) {
   return sendJson(res, 200, { status: 'idle' });
 }
 
+// ---- demanda chat-sqlite-historico (§2 do contrato congelado) ----
+
+// Sonda best-effort do history da sessão (R14 last_status + F2 backfill do
+// summary — UMA leitura do serve serves os dois): GET /session/{sid}/message
+// com limit 500 (teto defensivo do chatHistory). Falha do serve/404/shape
+// inesperado => { lastStatus:null, firstUserText:null } — a rotação NUNCA é
+// bloqueada pela sonda (D7: last_status best-effort; resumo cai no fallback
+// A.11 'Sessão sem mensagens').
+async function chatRotateProbe(sid) {
+  try {
+    const r = await serveHttp('GET', '/session/' + encodeURIComponent(sid) + '/message?limit=500', {
+      timeoutMs: SERVE_CALL_TIMEOUT_MS,
+    });
+    if (r.status !== 200 || !Array.isArray(r.body)) return { lastStatus: null, firstUserText: null };
+    let lastAssistant = null; // info da última msg assistant (percorre ASC — a última wins)
+    let firstUserText = null; // text das parts da 1ª msg user (F2/R12)
+    for (const m of r.body) {
+      if (!m || !m.info) continue;
+      if (m.info.role === 'assistant') {
+        lastAssistant = m.info;
+      } else if (m.info.role === 'user' && firstUserText === null && Array.isArray(m.parts)) {
+        const txt = m.parts
+          .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
+          .map((p) => p.text)
+          .join(' ');
+        if (txt.trim()) firstUserText = txt; // collapse de whitespace fica no chatTruncSummary
+      }
+    }
+    // R14/F3: precedência truncated>error espelhando bridge.js:232-239 —
+    // finish==='length' (teto de output) VENCE; 'error' só sem truncamento;
+    // senão 'done'. Sem msg assistant => null (chip ausente no seletor do FE).
+    let lastStatus = null;
+    if (lastAssistant) {
+      if (lastAssistant.finish === 'length') lastStatus = 'truncated';
+      else if (lastAssistant.error) lastStatus = 'error';
+      else lastStatus = 'done';
+    }
+    return { lastStatus, firstUserText };
+  } catch {
+    return { lastStatus: null, firstUserText: null };
+  }
+}
+
+// POST /api/chat/rotate — "Nova sessão" (§2.1). Serve UP: ordem do contrato
+// integral — 400 agente desconhecido > 200 no-op {archived:false} sem
+// ponteiro (R10 — rotação dupla: a 2ª cai aqui) > 409 busy/retry (R8) >
+// last_status best-effort (R14) > backfill summary (F2) > transação única
+// archive+delete (R7) > 200. Serve DOWN: 503 {error:'serve_down'} pelo guard
+// do dispatcher (antes do dispatch — mesmo padrão das demais rotas de chat
+// existentes; D7/R9).
+async function chatRotate(req, res) {
+  const body = await chatBody(req, res);
+  if (!body) return;
+  // uuid do card OU defId (mesmo resolvedor/catálogo de chatSessions).
+  const agentIdRaw = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+  const agentId = resolveSiteAgentId(agentIdRaw);
+  if (!agentId) return chatErr(res, 400, 'agente desconhecido: ' + (agentIdRaw || '(vazio)'));
+  const sid = chatActivePointer(agentId);
+  if (!sid) return sendJson(res, 200, { ok: true, archived: false }); // R10: no-op idempotente
+  // R8: entrada busy/retry do mapa global do serve bloqueia a rotação (mesma
+  // fonte do chatStatus; sid ausente do mapa = idle — não bloqueia).
+  let st;
+  try {
+    st = await serveHttp('GET', '/session/status', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+  } catch (err) {
+    console.error('[chat] rotate: GET /session/status falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (st.status !== 200 || !st.body || typeof st.body !== 'object') return chatUpstreamErr(res, st);
+  const entry = st.body[sid];
+  if (entry && typeof entry === 'object' && (entry.type === 'busy' || entry.type === 'retry')) {
+    return chatErr(res, 409, 'busy');
+  }
+  const probe = await chatRotateProbe(sid);
+  // F2: summary='' (sessão legada pré-demanda) => backfill da 1ª msg user do
+  // history (trunc 120); sem msg user/falha => 'Sessão sem mensagens' (A.11 —
+  // texto vazio após collapse também cai aqui). Summary já capturado na
+  // criação é IMUTÁVEL (R1).
+  const row = chatDbx().prepare('SELECT summary FROM chat_session WHERE session_id = ?').get(sid);
+  let summary = row ? row.summary : '';
+  if (!summary) summary = chatTruncSummary(probe.firstUserText || '') || 'Sessão sem mensagens';
+  // R7: transação única — archive da row + delete do ponteiro. Rows nunca
+  // removidas (R1); nada além daqui arquiva (R3 — bridge/SSE/reabertura/F5 não).
+  const db = chatDbx();
+  db.exec('BEGIN');
+  try {
+    db.prepare(
+      "UPDATE chat_session SET status = 'archived', archived_at = ?, last_status = ?, summary = ? WHERE session_id = ?"
+    ).run(new Date().toISOString(), probe.lastStatus, summary, sid);
+    db.prepare('DELETE FROM chat_active WHERE agent_id = ?').run(agentId);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* já revertido */ }
+    throw err; // dispatcher => 500 'erro interno'
+  }
+  return sendJson(res, 200, { ok: true, archived: true, sessionId: sid });
+}
+
+// GET /api/chat/active?agent=<id> — seleção inicial do FE (R6/D2). Site-DB-first:
+// o ponteiro é lido do SQLite do site (funciona com serve down — NUNCA 503;
+// D-prod-3). Ponteiro NULL + serve up => adoção retrocompat F4/D3 — ÚNICO lugar
+// onde adoção vive (o AJUSTE R4-ii no chatMessage fechou o vetor R3.1).
+// Idempotente: adoção só na 1ª vez (depois o ponteiro responde direto).
+async function chatActive(req, res, url) {
+  const agentQ = url.searchParams.get('agent');
+  const agentId = resolveSiteAgentId(agentQ);
+  if (!agentId) return chatErr(res, 400, 'agente desconhecido: ' + (agentQ || '(vazio)'));
+  const sid = chatActivePointer(agentId);
+  if (sid) return sendJson(res, 200, { sessionId: sid });
+  if (!serveUp) return sendJson(res, 200, { sessionId: null }); // graceful — adoção tenta no próximo GET
+  let r;
+  try {
+    r = await serveHttp('GET', '/session', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+  } catch (err) {
+    console.error('[chat] active: GET /session falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status !== 200 || !Array.isArray(r.body)) return chatUpstreamErr(res, r);
+  // Mesmo filtro da listagem (chatSessions): top-level do agente, mais recente
+  // primeiro — o /session do serve já vem por time.updated desc.
+  const isTop = (s) => !s.parentID && !s.parent_id;
+  const top = r.body.filter(isTop).filter((s) => s.agent === agentId && s.id);
+  const S = top.length ? top[0] : null;
+  if (!S) return sendJson(res, 200, { sessionId: null });
+  // F4 (anti-ressurreição): só adota sid AUSENTE em chat_session; row 'active'
+  // (deriva: row active + ponteiro NULL) => repara o ponteiro e retorna; row
+  // 'archived' => NUNCA adota (R4 — rotação é soberana) => null.
+  const row = chatDbx().prepare('SELECT status FROM chat_session WHERE session_id = ?').get(S.id);
+  if (row && row.status === 'archived') return sendJson(res, 200, { sessionId: null });
+  const db = chatDbx();
+  db.exec('BEGIN');
+  try {
+    if (!row) chatInsertActiveSession(agentId, S.id, chatIsoFromEpoch(S.time && S.time.created), ''); // summary='' legado — F2 backfill no arquivamento
+    chatSetActivePointer(agentId, S.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* já revertido */ }
+    throw err;
+  }
+  rememberSessionAgent(S.id, agentId); // priming do cache SSE (mesma fonte da listagem)
+  return sendJson(res, 200, { sessionId: S.id });
+}
+
+// GET /api/chat/archive?agent=<id> — §2.3: SOMENTE sessões archived do agente,
+// created_at DESC. SQLite do site PURO (D-prod-3): nunca toca o serve, nunca
+// 503 — serve down não muda a resposta (summary/last_status já capturados no
+// arquivamento; o CONTEÚDO é que exige serve — endpoint history existente, D4).
+// createdAt = epoch ms Number (mesmo tipo de time.created do runtime);
+// lastStatus ∈ 'done'|'truncated'|'error'|null (F3 — FE renderiza via STATUS_PT).
+// Array vazio OK (FE oculta o seletor — R18).
+async function chatArchive(req, res, url) {
+  const agentQ = url.searchParams.get('agent');
+  const agentId = resolveSiteAgentId(agentQ);
+  if (!agentId) return chatErr(res, 400, 'agente desconhecido: ' + (agentQ || '(vazio)'));
+  const rows = chatDbx()
+    .prepare(
+      "SELECT session_id, summary, created_at, last_status FROM chat_session WHERE agent_id = ? AND status = 'archived' ORDER BY created_at DESC"
+    )
+    .all(agentId);
+  const sessions = rows.map((r) => {
+    const t = Date.parse(r.created_at); // ISO-8601 UTC gravado pelo BE => epoch ms
+    return {
+      sessionId: r.session_id,
+      summary: r.summary,
+      createdAt: Number.isFinite(t) ? t : 0,
+      lastStatus: r.last_status || null,
+    };
+  });
+  return sendJson(res, 200, { sessions });
+}
+
 // Dispatcher do prefixo /api/chat (chamado por handleApi antes das rotas
 // genéricas). Mapa de métodos explícito; health NUNCA cai no guard 503 (é o
-// endpoint que o FE usa para detectar serve down — contrato §1/§2).
+// endpoint que o FE usa para detectar serve down — contrato §1/§2). Demanda
+// chat-sqlite-historico: active/archive também são EXCEÇÕES ao guard 503 —
+// leem só o SQLite do site (contrato §2.2/§2.3, D-prod-3: site-DB-first);
+// rotate segue exigindo serveUp (D7/R9 — o guard original já cobre).
 const CHAT_ROUTES = {
   health: 'GET',
   sessions: 'GET',
@@ -2101,7 +2382,14 @@ const CHAT_ROUTES = {
   cancel: 'POST',
   permission: 'POST',
   question: 'POST',
+  rotate: 'POST',
+  active: 'GET',
+  archive: 'GET',
 };
+
+// Rotas site-DB-first: NUNCA respondem 503 por serve down (decidem internamente
+// com graceful/null ou leitura pura do SQLite do site).
+const CHAT_SITE_DB_ROUTES = new Set(['active', 'archive']);
 
 async function handleChatApi(req, res, url, parts) {
   const sub = parts.slice(2); // ex.: ['sessions'], ['message'], []
@@ -2110,7 +2398,7 @@ async function handleChatApi(req, res, url, parts) {
     if (req.method !== 'GET') return chatErr(res, 405, 'método não permitido');
     return sendJson(res, 200, { serveUp, port: SERVE_PORT });
   }
-  if (!serveUp) return sendJson(res, 503, { error: 'serve_down' });
+  if (!serveUp && !CHAT_SITE_DB_ROUTES.has(route)) return sendJson(res, 503, { error: 'serve_down' });
   if (sub.length !== 1 || !Object.prototype.hasOwnProperty.call(CHAT_ROUTES, route)) {
     return chatErr(res, 404, 'rota não encontrada');
   }
@@ -2131,6 +2419,12 @@ async function handleChatApi(req, res, url, parts) {
         return await chatPermission(req, res);
       case 'question':
         return await chatQuestion(req, res);
+      case 'rotate':
+        return await chatRotate(req, res);
+      case 'active':
+        return await chatActive(req, res, url);
+      case 'archive':
+        return await chatArchive(req, res, url);
       default:
         return chatErr(res, 404, 'rota não encontrada');
     }
@@ -2409,6 +2703,7 @@ const server = http.createServer((req, res) => {
 });
 
 loadAgents();
+initChatDb(); // SQLite do site (demanda chat-sqlite-historico) — idempotente no boot
 syncAutoAgents();
 const AGENT_SYNC_MS = Number(process.env.AGENT_SYNC_MS) || 30000;
 const agentSyncTimer = setInterval(syncAutoAgents, AGENT_SYNC_MS);
@@ -2433,5 +2728,7 @@ server.listen(PORT, () => {
   console.log(`[model-config] arquivo=${opencodeConfigFile()} listagem="${String(process.env.OPENCODE_MODELS_CMD || '').trim() || 'cmd /c opencode models'}"`);
   // Log do runtime de chat (demanda chat-agentes) — informativo, sem segredos (AC-23).
   console.log(`[chat] serve isolado: http://${SERVE_HOST}:${SERVE_PORT} (OPENCODE_SITE_PORT) script=scripts\\start-serve.ps1`);
+  // Log do SQLite do site (demanda chat-sqlite-historico) — informativo.
+  console.log(`[chat-db] arquivo=${CHAT_DB_FILE}`);
   if (process.argv.includes('--no-sim')) console.log('Simulador desativado (--no-sim)');
 });

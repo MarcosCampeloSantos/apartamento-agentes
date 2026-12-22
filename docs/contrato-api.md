@@ -643,3 +643,124 @@ QA: instância de site com `PORT` ≥ 3123 + `AGENTS_DATA_FILE` temp +
 `SERVE_SITE_DIR` temp + `OPENCODE_SITE_PORT` ≥ 3124 — produção (3000/4096),
 engine (8080) e dir default do runtime intocados; limpeza obrigatória
 (`start-serve.ps1 -Action Stop` +taskkill + portas livres) ao final.
+
+## Demanda chat-sqlite-historico (2026-12-22)
+
+Histórico de sessões do chat persistido em SQLite próprio do site (`node:sqlite`
+`DatabaseSync` — projeto zero-dep, precedente bridge.js): a rotação ("Nova
+sessão") ARQUIVA a sessão ativa em vez de descartá-la, a seleção inicial do FE
+passa a vir do ponteiro no DB do site (nunca mais `list[0]` do serve) e o
+histórico arquivado fica navegável em modo read-only pelo `history` existente.
+Contrato de implementação congelado pelo TL em 2026-12-22 (cópia:
+`Temp\opencode\demandas\chat-sqlite-historico\contrato-congelado.md`). Prefixo
+`/api/chat/`; catálogo de erros herdado do chat-agentes (seção acima): `400`
+validação (PT-BR) · `409 {error:'busy'}` · `503 {error:'serve_down'}` (guard
+do dispatcher — exceções: `health`, `active` e `archive`) · `502
+{error:'falha no runtime do serve'}` · `404` rota desconhecida.
+
+### 1. SQLite do site — schema e caminho
+
+- Caminho: env **`CHAT_DB_FILE`** || `<repo>\data\apartamento.db`;
+  `mkdirSync(recursive)` do diretório no boot (clone fresco não tem `data/`).
+  Journal default (processo único síncrono — sem WAL); `*.db`/`*.db-wal`/
+  `*.db-shm` gitignored (§4 do contrato). Init falho não derruba o site: log
+  `[chat-db]`, `chatDb` fica nulo e as rotas que tocam o DB caem em `500`
+  (padrão graceful do repo, cf. `loadAgents`).
+- Schema (boot, `CREATE ... IF NOT EXISTS`):
+  - `chat_session`: `session_id` PK · `agent_id` (defId — D1) · `status`
+    `active|archived` (CHECK) · `summary` (trunc(120)+'…' da 1ª msg user;
+    `''` legado até backfill — F2) · `created_at`/`archived_at` ISO-8601 UTC ·
+    `last_status` `done|truncated|error` (CHECK; NULL sem assistente final).
+  - Índices: `(agent_id, status)` para listagens e UNIQUE **parcial**
+    `ux_chat_session_active (agent_id) WHERE status='active'` — ≤1 sessão
+    ativa por agente por construção.
+  - `chat_active`: ponteiro da sessão ativa (D2/R6) — PK `agent_id` (≤1 por
+    agente), `session_id`, `updated_at` ISO-8601 UTC.
+- **Rows NUNCA removidas de `chat_session`** (R1). Rotação é a única escrita
+  de `status` (R3/R7): transação única `UPDATE ... 'archived'` + `DELETE` do
+  ponteiro; bridge/SSE/reabertura não arquiam.
+
+### 2. Endpoints novos (+ ajuste em `message`)
+
+- `POST /api/chat/rotate` `{agentId}` (uuid do card OU defId — mesmo
+  resolvedor do AJUSTE chat-agentes) — "Nova sessão". Com serve UP, ordem do
+  contrato: `400` agente desconhecido > `200 {ok:true, archived:false}` NO-OP
+  quando o ponteiro é NULL (R10 — rotação dupla é idempotente) > `409
+  {error:'busy'}` se o sid está `busy|retry` no mapa global `GET
+  /session/status` (mesma fonte do `status`; R8) > `last_status` best-effort
+  (R14/F3): `GET /session/{sid}/message` — última msg assistant
+  `finish==='length'` ⇒ `truncated` (**vence** — precedência bridge.js),
+  senão `error` presente ⇒ `error`, senão ⇒ `done`; sem assistente/falha ⇒
+  `null` > backfill do `summary` se `''` (F2): 1ª msg user (parts de texto)
+  trunc(120) com whitespace colapsado; sem msg user/falha ⇒ `Sessão sem
+  mensagens` (A.11) > transação archive+delete (R7) ⇒ `200 {ok:true,
+  archived:true, sessionId}`. Serve DOWN ⇒ `503 {error:'serve_down'}` pelo
+  guard do dispatcher (antes do dispatch — mesmo padrão das demais rotas).
+- `GET /api/chat/active?agent=<id>` → `200 {sessionId:<sid>|null}` — seleção
+  inicial do FE (R6). **Site-DB-first: NUNCA 503** (o ponteiro lido do SQLite
+  do site funciona com serve down). Ponteiro presente ⇒ leitura pura.
+  Ponteiro NULL: serveDown ⇒ `{sessionId:null}` (graceful — adoção tenta no
+  próximo GET); serveUp ⇒ `GET /session` (top-level `!parentID && !parent_id`,
+  `s.agent === defId`, mais recente primeiro — mesmo filtro do `sessions`) e
+  **F4** sobre o sid mais recente S: ausente em `chat_session` ⇒ adotar
+  (INSERT row active com `created_at` = `S.time?.created` epoch→ISO ?? agora e
+  `summary=''` + ponteiro) ⇒ `{sessionId:S}`; `active` (deriva: row ativa +
+  ponteiro NULL) ⇒ repara o ponteiro ⇒ `{sessionId:S}`; `archived` ⇒ NÃO adota
+  ⇒ `{sessionId:null}` (R4 — rotação é soberana). Nenhum top-level ⇒
+  `{sessionId:null}`. Falha do serve na adoção ⇒ `502` (padrão existente).
+  Idempotente — adoção só na 1ª vez (efeito colateral documentado: migração
+  preguiçosa retrocompat D3).
+- `GET /api/chat/archive?agent=<id>` → `200 {sessions:[{sessionId, summary,
+  createdAt, lastStatus}]}` — SOMENTE `archived` do agente, `ORDER BY
+  created_at DESC`. SQLite do site PURO (D-prod-3): nunca toca o serve, serve
+  down não muda a resposta (o CONTEÚDO é que exige serve — endpoint `history`
+  existente, D4). `createdAt` = epoch ms (**Number**, mesmo tipo de
+  `time.created` do runtime); `lastStatus` ∈ `done|truncated|error|null`
+  (F3 — FE renderiza via `STATUS_PT`). Array vazio OK (FE oculta o seletor —
+  R18).
+
+> **AJUSTE DE CONTRATO (demanda chat-sqlite-historico — R4-ii/F4 congelado
+> pelo TL):** em `POST /api/chat/message`, a regra R3.1 (reutilizar a última
+> sessão top-level do serve) **MORRE** — era o vetor de ressurreição de
+> sessão arquivada. Com `body.sessionId` presente, o fluxo está inalterado (o
+> FE nunca manda sid arquivado — F5). Sem `sessionId`: usa o **ponteiro** (D2);
+> NULL ⇒ cria sessão **NOVA** no serve (`POST /session?directory=<repo>`
+> `{agent, title:'Chat <agentId>'}` inalterado) + transação única: INSERT row
+> active (`summary` = trunc(120) colapsando whitespace do `text` da 1ª msg —
+> capturado na CRIAÇÃO, F2; `created_at` = agora) + ponteiro. A adoção
+> retrocompat (F4/D3) vive exclusivamente no `GET /api/chat/active`. Response
+> `{sessionId, messageId}` inalterada. `GET /api/chat/sessions` permanece no
+> contrato com shape/behavior inalterados (o FE deixa de usá-lo para seleção
+> inicial).
+
+### 3. Intactos (D5) e limitação aceita (F5)
+
+- **Intactos**: `bridge.js`, `scripts\start-serve.ps1`, `/api/model*`,
+  `/api/model-config`, SSE `/stream`, `history`, `status`, `cancel`,
+  `permission`, `question`, `health`, `sessions` — nada tocado (Apêndice B do
+  contrato). `history` continua servindo conteúdo de sessão arquivada e
+  `pending` continua retornado (o FE ignora `pending` em arquivada — R17).
+- **F5 (limitação conhecida v1 — documentada, sem código de guarda)**: 2 abas
+  do mesmo agente — a aba com sid stale pode enviar mensagem para sessão já
+  arquivada (BE não bloqueia; o ponteiro não é tocado). O FE nunca envia sid
+  arquivado (read-only não tem input; rotação reseta o estado local). Aceito
+  para v1.
+
+### 4. Envs e QA
+
+| Env | Default | Uso |
+|---|---|---|
+| `CHAT_DB_FILE` | `<repo>\data\apartamento.db` | SQLite do chat do site (D6; QA ⇒ temp isolado) |
+
+Mantidas: `PORT`, `AGENTS_DATA_FILE`, `SITE_DIR`, `OPENCODE_SITE_PORT`,
+`SERVE_SITE_DIR`, `MODEL_*`, `OPENCODE_*`. QA (§6 do contrato — instância
+isolada, precedente chat-agentes §5 acima): `PORT` ≥ 3123 ·
+`AGENTS_DATA_FILE` temp · `SERVE_SITE_DIR` temp · `OPENCODE_SITE_PORT` ≥ 3124 ·
+`CHAT_DB_FILE` temp (**mesmo arquivo** entre restarts para o teste de
+persistência C5) · engine local 8080 APENAS consumido (NÃO matar/reiniciar) ·
+produção (site 3000 / serve 4096) intocada · hash dos DBs do OpenCode
+(principal `~\.local\share\opencode\opencode.db` e
+`<SERVE_SITE_DIR>\data\opencode\opencode.db`) capturado ANTES/depois (C7) ·
+checks diretos no `CHAT_DB_FILE` (sqlite read-only) para C2/C4 · limpeza
+final (C9): portas livres, `start-serve.ps1 -Action Stop`/taskkill,
+temporários removidos.

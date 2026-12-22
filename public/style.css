@@ -839,13 +839,103 @@ canvas#scene:active { cursor: grabbing; }
   .chat-msg-user { max-width: 94%; }
 }
 
+/* ---------- Rotação + histórico read-only (demanda `chat-sqlite-historico`, contrato §3.2-§3.4) ---------- */
+/* Linha de controles fixa entre o título e os banners (R18: não rola junto com
+ * a lista): botão "Nova sessão" (A.1) + seletor "Histórico" (A.2) + aviso
+ * estático A.4/A.9 (E3/C6 — assertável no DOM, não só tooltip). flex-wrap sem
+ * overflow horizontal em tela estreita (C7/360px); padding 16px alinha com
+ * .drawer-head/.drawer-title. */
+.chat-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.chat-new-btn {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
+}
+.chat-new-btn:disabled { opacity: 0.5; cursor: default; }
+/* Seletor: mesmo padrão visual do .mc-select (precedente do repo p/ selects),
+ * com largura fluida — opções longas "<resumo> · dd/mm hh:mm · <status>" (A.3)
+ * encolhem sem estourar a linha (min-width 0 + max-width 100%). */
+.chat-hist-select {
+  flex: 1 1 120px;
+  min-width: 0;
+  max-width: 100%;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+.chat-hist-select:disabled { opacity: 0.55; cursor: default; }
+/* Aviso estático de bloqueio A.4 / falha A.9 (E3/E8): ocupa a linha inteira
+ * (flex-basis 100% => quebra própria no wrap); tom --esperando p/ bloqueio e
+ * --error p/ falha de rotação (classe .warn-error aplicada no syncControls). */
+.chat-rotate-warn {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--esperando);
+}
+.chat-rotate-warn.warn-error { color: var(--error); }
+/* Faixa read-only (§3.4): MESMO pattern visual de .chat-banner (padding/font/
+ * flex), porém elemento próprio — independe dos banners delegação/offline e o
+ * offline pode coexistir (histórico lê o SQLite do site; R18/E4). Indicação
+ * fixa A.5 + ação de saída (aria-label idêntico ao texto; sempre habilitada). */
+.chat-robar {
+  padding: 7px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.05);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.chat-robar-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-robar-btn {
+  background: none;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* guarda `hidden`: regras display do autor teriam precedência sobre o padrão
  * da UA — mesmos elementos são alternados via propriedade `hidden` no chat.js
- * (precedente no projeto: .drawer-toggle[hidden] acima) */
+ * (precedente no projeto: .drawer-toggle[hidden] acima). Inclui os novos da
+ * demanda chat-sqlite-historico: controles/robar (display:flex próprio) e o
+ * chip/área de input, que passam a ser ocultados no modo read-only (E5). */
 .chat-send-error[hidden],
 .chat-msg-foot[hidden],
 .chat-tool-detail[hidden],
-.chat-hydrate-error[hidden] { display: none; }
+.chat-hydrate-error[hidden],
+.chat-controls[hidden],
+.chat-robar[hidden],
+.chat-rotate-warn[hidden],
+.drawer-chip[hidden],
+.chat-input-area[hidden] { display: none; }
 
 /* ---------- HUD de consumo do PC ---------- */
 /* Terceira linha do header .hud: chips + botão de expansão + gráfico (colapsável). */
