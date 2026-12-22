@@ -133,10 +133,10 @@ function Start-SiteService([string]$Name, [string]$Script) {
   Set-Content -LiteralPath $vbsFile -Value $vbs -Encoding ASCII
   $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('wscript.exe //B "' + $vbsFile + '"'); CurrentDirectory = $SiteDir }
   if ($r.ReturnValue -ne 0) {
-    Write-Output ($Name + ': FALHA Win32_Process.Create ReturnValue=' + $r.ReturnValue)
+    Write-Host ($Name + ': FALHA Win32_Process.Create ReturnValue=' + $r.ReturnValue)
     return 0
   }
-  Write-Output ($Name + ': criado via WMI (wscript oculto), wrapper PID=' + $r.ProcessId)
+  Write-Host ($Name + ': criado via WMI (wscript oculto), wrapper PID=' + $r.ProcessId)
   return [int]$r.ProcessId
 }
 
