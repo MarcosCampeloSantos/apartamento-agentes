@@ -237,3 +237,120 @@ usuário tem turns recentes (margem do SELECT = 16 mensagens DESC por tick).
 - `insightsSig` (bridge): dedupe do push agora inclui os ids dos events
   (`<lastStepId>|<tokens.total>|<eventIds join ','>`) — evento novo (task
   surgindo, nova msg do usuário) gera PATCH; conteúdo estável não gera.
+
+## Demanda model_toggle (2026-12-22)
+
+Toggle do modelo Qwen4 no site (chip `#chip-model` + popover no FE; BE =
+`server.js`): API de controle do processo do modelo. Polling puro — bridge/SSE
+**não** mudam (arbitragens D1–D5 do TL, opção (a): popover inline; `iniciando`
+só p/ spawn próprio; clique durante `iniciando` ignorado — botão disabled;
+confirmação sempre ao desligar). Fonte: arbitragem do Tech Lead congelada em
+`contrato.md` da demanda (2026-12-21).
+
+### 1. `GET /api/model` → 200
+
+```json
+{ "state": "offline|online|iniciando|parando|erro", "message": "<PT-BR, opcional>" }
+```
+
+- **Probe:** `GET {MODEL_API_BASE}/v1/models` com timeout **1500 ms**
+  (AbortController); HTTP 200 + `data[].id` contendo `qwen4`
+  (case-insensitive) ⇒ `online`; qualquer falha (recusa de conexão, timeout,
+  não-200, JSON malformado) ⇒ `offline`. Probe **nunca** produz `erro` —
+  `erro` só por falha real de start/stop (§4 lastOp).
+- **Precedência:** operação em curso (`iniciando`/`parando`) > `erro`
+  (lastOp falho ainda não limpo) > probe (`online`/`offline`). Resposta sempre
+  **≤ 2 s** — nunca espera carregamento do modelo.
+- `message` presente apenas em `erro`. `iniciando`: start próprio em curso
+  (child vivo + probe ainda não-online); `parando`: stop em curso (espera de
+  liberação da porta roda em background, ≤ 5 s).
+
+### 2. `POST /api/model/start` — ≤ 3 s, `200 { "ok": true }`
+
+- Probe já `online` ⇒ **no-op de sucesso** (não reinicia; limpa lastOp pendente).
+- Lock (fase ≠ idle) ⇒ `409 { "error": "Operação em andamento no Qwen4 — aguarde." }`
+  (mesma mensagem exata para start e stop).
+- **Spawn default** (contrato §2): cwd `MODEL_DIR`, exec `MODEL_PYTHON`, args
+  `-m serve.server --engine-bin <MODEL_DIR>\bin\basalt.exe --config
+  <MODEL_DIR>\basalt_config.json`; `detached:true` + `windowsHide:true` +
+  `stdio:'ignore'` + `unref()` (child sobrevive à saída do server); PID
+  trackado em memória.
+- **Override `MODEL_START_CMD`:** linha de comando completa executada via
+  `cmd.exe /d /s /c "<cmd>"` com `windowsVerbatimArguments` (caminhos entre
+  aspas com espaços funcionam). Processo que morre na janela de spawn
+  (**500 ms**) conta como falha de spawn (ex.: `.exe` inexistente — o cmd sai
+  com code ≠ 0 na hora).
+- Falha de spawn ⇒ `500 { "error": "não foi possível iniciar o Qwen4: <motivo
+  curto PT-BR>." }` + lastOp falho (§4).
+
+### 3. `POST /api/model/stop` — ≤ 3 s, `200 { "ok": true }`
+
+`200` = **kill despachado**; confirmação via GET.
+
+- Alvo: PID próprio vivo (start pelo site), senão o listener da porta do probe
+  (enumeração `netstat -ano`) — mata a **árvore** (`taskkill /pid <pid> /T /F`).
+- Nada escutando na porta e nenhum child vivo ⇒ **no-op de sucesso**
+  `200 {ok:true}` (limpa lastOp pendente).
+- Lock ⇒ 409 (mesma mensagem). Falha de kill conhecida na resposta ⇒ `500
+  { "error": "não foi possível encerrar o Qwen4: <motivo>." }` + lastOp.
+- Porta não liberada em 5 s (verificação em background) ⇒ lastOp `"o processo
+  do Qwen4 não foi encerrado — a porta continua ocupada."`; se o modelo ainda
+  estiver `online`, o probe limpa o lastOp e o GET devolve `online` (FE mantém
+  overlay sticky — spec §2.4.5).
+
+### 4. lastOp / estado `erro`
+
+Após falha de start/stop, o GET devolve `state:'erro'` + `message` PT-BR
+enquanto o probe indicar `offline`, o usuário não tiver iniciado nova operação
+e o probe não tiver voltado a `online`. Limpeza: **nova operação aceita** OU
+**probe `online`**. Processo spawnado que morre antes de `online` (fora da
+janela de spawn) ⇒ `offline` **sem** lastOp (contrato §2).
+
+### 5. Erros e roteamento
+
+- Não-2xx sempre `{ "error": "<mensagem PT-BR>" }`; FE exibe como veio
+  (spec §5.4).
+- `/api/model/<outro>` ⇒ `404 { "error": "rota não encontrada" }`; método
+  errado em rota existente ⇒ `405 { "error": "método não permitido" }`.
+- Rotas **sem parâmetros de request**, sem corpo e sem shell com input externo
+  (segurança, contrato §2); respostas são shapes estáticos.
+
+### 6. Overrides de env (testabilidade — OBRIGATÓRIO, contrato §3)
+
+| Env | Default | Uso |
+|---|---|---|
+| `MODEL_API_BASE` | `http://127.0.0.1:8080` | alvo do probe/stop (porta derivada dela) |
+| `MODEL_DIR` | `C:\IAs\basalt` | cwd do start default |
+| `MODEL_PYTHON` | `<MODEL_DIR>\.venv\Scripts\python.exe` | exec do start default |
+| `MODEL_START_CMD` | (ausente ⇒ default §2) | override completo da linha de comando do start (QA aponta p/ stub) |
+
+O boot loga `[model] probe=… porta=… start=…`.
+
+### 7. `scripts/start-site.ps1` (novo, no repo)
+
+Starter self-contained do site (PS 5.1, **ASCII puro** — convenção do helper
+de deploy): porta 3000 — shutdown da execução anterior (arquivo de PIDs salvos
++ listeners da porta; `taskkill /T /F` só desses PIDs), spawn **oculto** de
+server+bridge via WMI `Win32_Process.Create` embrulhado em `wscript.exe //B`
+(`WScript.Shell.Run(cmd, 0, True)`), readiness ≤ 10 s (HTTP `/api/agents` +
+log "mapeando" ≤ 8 s), status final; logs em `Temp\opencode\site-*.log`.
+Idempotente (reinicia se já rodando). Bridge só é spawnado na porta 3000 (API
+hardcoded no bridge — nunca spawnar em porta de teste). O `.lnk` da área de
+trabalho é artefato OS do DevOps pós-merge (fora do repo, fora do QA).
+
+### 8. QA (stub — contrato §5)
+
+Smoke BE automatizado: `Temp\opencode\model_toggle\smoke-be.js` — stub node em
+porta 3124 (modos `ok`/`malformed`/`status500`/`noqwen`/`hang`) + duas
+instâncias de site (3125/3126) com `AGENTS_DATA_FILE` temporário e
+`MODEL_API_BASE`/`MODEL_START_CMD`/`MODEL_DIR` apontando p/ stub. Resultado
+atual: **59/59 checagens (S0–S10)** — guardas de porta e baseline de produção
+(8080/3000 intocados), no-ops de start/stop, spawn próprio com load ~3 s ⇒
+`online` ≤ 10 s, kill da árvore cmd→node, lock 409 com mensagem exata durante
+`starting`, spawn falho ⇒ 500 + `erro` + limpeza via probe, degradação do
+probe ⇒ `offline` em ≤ 2 s, 404/405 e guardas (`/api/agents`, SSE `/stream`
+intactos). **O "load" simulado é atraso do LISTEN do stub** (porta fechada ⇒
+probe recusa ⇒ `iniciando`; porta aberta ⇒ resposta imediata ⇒ `online`) —
+atraso na *resposta* não pode exceder o timeout do probe (1500 ms). NUNCA
+tocar o qwen4 real (porta 8080, pid 10184, `C:\IAs\basalt`); toggle do
+modelo real só pós-merge, pelo usuário (contrato §5).

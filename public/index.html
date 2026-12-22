@@ -35,7 +35,20 @@
           <span class="hud-chip-text"><span class="hud-chip-label">VRAM</span> <span class="hud-chip-value">—</span></span>
         </span>
         <button class="hud-expand-btn" id="hud-expand-btn" type="button" aria-expanded="false" aria-controls="hud-chart" aria-label="Mostrar/ocultar gráfico de uso do PC" title="Mostrar/ocultar gráfico de uso do PC">▾</button>
+        <!-- Controle liga/desliga do Qwen4 (demanda model_toggle): botão chip na
+             linha de métricas, DEPOIS do ▾ (margin-left maior separa o grupo).
+             Popover de confirmação e linha de erro são criados/controlados em
+             app.js (precedente: drawer). data-state ∈ {verificando, offline,
+             online, iniciando, parando, erro} para QA. -->
+        <button class="drawer-chip hud-chip hud-model hud-chip-btn" id="chip-model" type="button" data-state="verificando" title="Qwen4 — verificando status…" disabled>
+          <span class="dot"></span>
+          <span class="hud-chip-text"><span class="hud-chip-label">Qwen4</span> <span class="hud-chip-value">—</span></span>
+        </button>
       </div>
+      <!-- Live region polite: anúncios de mudança de estado do Qwen4 (§4.6).
+           O contador "iniciando… <n> s" fica FORA daqui (não é anunciado).
+           A linha inline de erro do Qwen4 é criada em app.js (spec §3.2/§3.5). -->
+      <div class="visually-hidden" id="chip-model-live" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="hud-chart" id="hud-chart">
         <div class="hud-chart-canvas-wrap">
           <canvas id="hud-chart-canvas" aria-hidden="true"></canvas>

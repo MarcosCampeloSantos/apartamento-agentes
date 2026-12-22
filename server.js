@@ -604,6 +604,391 @@ function handleStream(req, res) {
   });
 }
 
+// ---------- controle do modelo Qwen4 (demanda model_toggle) ----------
+// Liga/desliga o motor de IA local + indicador online/offline. Contrato
+// congelado: docs/contrato-api.md — seção "Demanda model_toggle".
+// Envs de override (§3 do contrato): MODEL_API_BASE, MODEL_DIR, MODEL_PYTHON,
+// MODEL_START_CMD. QA usa stub em porta >= 3123 (contrato §5).
+const MODEL_API_BASE = process.env.MODEL_API_BASE || 'http://127.0.0.1:8080';
+const MODEL_DIR = process.env.MODEL_DIR || 'C:\\IAs\\basalt';
+const MODEL_PYTHON = process.env.MODEL_PYTHON || path.join(MODEL_DIR, '.venv', 'Scripts', 'python.exe');
+// Override completo da linha de comando do start (QA aponta p/ stub).
+// Ausente => comando default do contrato §2 (módulo python em MODEL_DIR).
+const MODEL_START_CMD = process.env.MODEL_START_CMD || '';
+const MODEL_PROBE_TIMEOUT_MS = 1500;   // timeout do probe (AbortController)
+const MODEL_SPAWN_WAIT_MS = 500;       // janela p/ capturar falha de spawn (ENOENT etc. ou morte imediata)
+const MODEL_NETSTAT_TIMEOUT_MS = 1200; // teto da enumeração netstat (resposta <= 3 s)
+const MODEL_KILL_TIMEOUT_MS = 1200;    // teto da espera do taskkill (resposta <= 3 s)
+const MODEL_RELEASE_POLL_MS = 250;     // polling da liberação da porta no stop
+const MODEL_RELEASE_MAX_MS = 5000;     // teto da espera de liberação (contrato §2)
+const MODEL_IDLE_POLL_MS = 20000;      // revalidação lazy da fase idle com child morto
+
+// Porta do alvo do probe derivada de MODEL_API_BASE (alvo do stop/kill).
+// BASE sem porta explícita => porta default do protocolo; BASE malformada =>
+// 0 (sem tracking de porta — o probe falha e degrada p/ offline).
+const MODEL_PORT = (function () {
+  try {
+    const u = new URL(MODEL_API_BASE);
+    if (u.port) return Number(u.port);
+    return u.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return 0;
+  }
+})();
+
+// Máquina de estados em memória: um lock por vez (idle | starting | stopping)
+// + lastOp { ok:false, message, ts } — apenas falhas REAIS de start/stop (probe
+// falho nunca vira lastOp/erro). Limpeza do lastOp: nova operação aceita OU
+// probe voltar a online (contrato §2/§3).
+const modelState = {
+  phase: 'idle', // idle | starting | stopping
+  phaseSince: Date.now(), // ts da última troca de fase (revalidação lazy)
+  child: null,   // ChildProcess trackeado do start próprio (null = nenhum)
+  lastOp: null,  // { ok:false, message, ts } | null
+};
+
+function modelSetPhase(phase) {
+  modelState.phase = phase;
+  modelState.phaseSince = Date.now();
+}
+
+const MODEL_LOCK_MSG = 'Operação em andamento no Qwen4 — aguarde.';
+const MODEL_START_FAIL = 'não foi possível iniciar o Qwen4';
+const MODEL_STOP_FAIL = 'não foi possível encerrar o Qwen4';
+
+function modelSetLastOp(message) {
+  modelState.lastOp = { ok: false, message, ts: Date.now() };
+}
+
+// Child trackeado vivo? exitCode/signalCode null = ainda não saiu.
+function modelChildAlive() {
+  const c = modelState.child;
+  return !!(c && c.pid && c.exitCode === null && c.signalCode === null);
+}
+
+// Trackeado: zera a ref quando o child sai (morreu antes de online => o estado
+// cai p/ offline no próximo GET, contrato §2) e loga saída/erro 1x.
+function modelTrackChild(child) {
+  modelState.child = child;
+  const isCurrent = () => modelState.child === child;
+  child.on('exit', (code, signal) => {
+    if (!isCurrent()) return;
+    modelState.child = null;
+    console.error(`[model] processo do Qwen4 (pid ${child.pid}) saiu — code=${code} signal=${signal}`);
+  });
+  child.on('error', (err) => {
+    if (!isCurrent()) return;
+    modelState.child = null;
+    console.error(`[model] erro no processo do Qwen4: ${err && err.message ? err.message : err}`);
+  });
+}
+
+// Motivo curto PT-BR p/ mensagens de erro do contrato (clamp 120 chars).
+function modelShortReason(err) {
+  const code = err && err.code ? String(err.code) : '';
+  if (code === 'ENOENT') return 'executável não encontrado';
+  if (code === 'EACCES' || code === 'EPERM') return 'permissão negada';
+  const msg = String((err && err.message) || err || 'motivo desconhecido').trim().slice(0, 120);
+  return msg || 'motivo desconhecido';
+}
+
+// Spawn do processo do modelo. Default (contrato §2): workdir MODEL_DIR, exec
+// MODEL_PYTHON, args "-m serve.server --engine-bin <MODEL_DIR>\bin\basalt.exe
+// --config <MODEL_DIR>\basalt_config.json" (com MODEL_DIR default, os caminhos
+// são exatamente os do contrato). Override MODEL_START_CMD: linha de comando
+// completa via cmd.exe /d /s /c — env de config/deploy-teste, NÃO input de
+// request (segurança do contrato: sem shell com input externo). Ambos:
+// detached/windowsHide/stdio ignore + unref + track de PID. Resolve
+// { ok:false, message } se o spawn falhar na janela de espera (ENOENT etc. ou
+// o processo morrer na hora — ex.: MODEL_START_CMD inexistente: o cmd.exe sai
+// com code!=0 em ~100 ms; isso é falha de start — 500 + lastOp, §2/§3 — e NÃO
+// o "morreu durante o load" que cai p/ offline, §2) ou { ok:true } após
+// MODEL_SPAWN_WAIT_MS sem erro — start responde <= 3 s. O modelo real demora
+// >25 s p/ subir e o stub de QA usa delay >= 1 s: a janela de 500 ms não colide.
+function modelSpawn() {
+  return new Promise((resolve) => {
+    let exec, args;
+    const opts = { cwd: MODEL_DIR, detached: true, windowsHide: true, stdio: 'ignore' };
+    if (MODEL_START_CMD) {
+      // Override = linha de comando completa. windowsVerbatimArguments passa a
+      // linha CRAVA pro cmd.exe (o escaping do Node transformaria aspas
+      // internas em \" que o cmd não entende — caminhos entre aspas com
+      // espaços quebrariam). Envolvemos em um par de aspas externas: o /s do
+      // cmd remove exatamente esse par e o resto é interpretado pelo cmd
+      // (pipes/rediretores/bat funcionam). Env de config/deploy — NÃO input
+      // de request (segurança do contrato: sem shell com input externo).
+      exec = process.env.ComSpec || 'cmd.exe';
+      args = ['/d', '/s', '/c', '"' + MODEL_START_CMD + '"'];
+      opts.windowsVerbatimArguments = true;
+    } else {
+      exec = MODEL_PYTHON;
+      args = [
+        '-m', 'serve.server',
+        '--engine-bin', path.join(MODEL_DIR, 'bin', 'basalt.exe'),
+        '--config', path.join(MODEL_DIR, 'basalt_config.json'),
+      ];
+    }
+    let child;
+    try {
+      child = spawn(exec, args, opts);
+    } catch (err) {
+      return resolve({ ok: false, message: modelShortReason(err) });
+    }
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => done({ ok: true }), MODEL_SPAWN_WAIT_MS);
+    timer.unref();
+    child.once('error', (err) => {
+      if (!settled) return done({ ok: false, message: modelShortReason(err) });
+      console.error(`[model] falha de spawn fora da janela: ${err && err.message ? err.message : err}`);
+    });
+    // Morte DENTRO da janela de spawn => comando falhou na hora (ex.:
+    // MODEL_START_CMD inexistente => cmd.exe sai code!=0). Falha de start
+    // (500 + lastOp), não o "morreu durante o load" (§2 => offline).
+    child.once('exit', (code, signal) => {
+      if (settled) return;
+      let reason;
+      if (typeof code === 'number' && code !== 0) reason = `processo falhou ao iniciar (code ${code})`;
+      else if (signal) reason = `processo foi encerrado (sinal ${signal})`;
+      else reason = 'processo encerrou imediatamente';
+      done({ ok: false, message: reason });
+    });
+    child.unref();
+    modelTrackChild(child);
+  });
+}
+
+// Probe do modelo: GET {MODEL_API_BASE}/v1/models com timeout 1500 ms via
+// AbortController. HTTP 200 + data[].id contendo "qwen4" (case-insensitive)
+// => online; qualquer falha (recusa/conexão, timeout, não-200, JSON malformado)
+// => offline. Probe NÃO é "erro" (contrato §1).
+function probeModel() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (online) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ online });
+    };
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      try { ac.abort(); } catch { /* já finalizado */ }
+      done(false);
+    }, MODEL_PROBE_TIMEOUT_MS);
+    timer.unref();
+    const url = MODEL_API_BASE.replace(/\/+$/, '') + '/v1/models';
+    try {
+      fetch(url, { signal: ac.signal, headers: { accept: 'application/json' } })
+        .then(async (r) => {
+          if (!r.ok) return done(false);
+          let body;
+          try { body = await r.json(); } catch { return done(false); }
+          const list = body && Array.isArray(body.data) ? body.data : [];
+          const online = list.some((m) => m && typeof m.id === 'string' && m.id.toLowerCase().includes('qwen4'));
+          done(online);
+        })
+        .catch(() => done(false));
+    } catch {
+      done(false); // URL malformada etc. — probe falho é offline, nunca exceção
+    }
+  });
+}
+
+// PIDs LISTENING na porta via `netstat -ano -p TCP` (contrato §2:
+// Get-NetTCPConnection-equivalente). Sem shell; porta numérica validada.
+// Falha/timeout => [] (degrada p/ "sem listener" — só afeta o stop).
+function modelPortListeners(port) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return resolve([]);
+    let child;
+    try {
+      child = spawn('netstat.exe', ['-ano', '-p', 'TCP'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      return resolve([]);
+    }
+    let out = '';
+    let settled = false;
+    const done = (pids) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(pids);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* já morto */ }
+      done([]);
+    }, MODEL_NETSTAT_TIMEOUT_MS);
+    timer.unref();
+    child.stdout.on('data', (d) => { out += d; });
+    child.stdout.on('error', () => done([]));
+    child.on('error', () => done([]));
+    child.on('close', () => {
+      const pids = [];
+      // Linhas tipo: "  TCP  0.0.0.0:8080  0.0.0.0:0  LISTENING  10184"
+      // (IPv6 vem colchetado: [::]:8080 — \S* cobre ambos).
+      const re = /^\s*TCP(?:v6)?\s+\S*:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/gim;
+      let m;
+      while ((m = re.exec(out))) {
+        if (Number(m[1]) === port) pids.push(Number(m[2]));
+      }
+      done([...new Set(pids)]);
+    });
+  });
+}
+
+// Espera a liberação da porta do probe (contrato §2, teto 5 s) após o kill.
+// Critério de sucesso: porta sem listener E child trackeado morto/ausente.
+// Roda em background (a resposta do stop já foi despachada — "confirmação via
+// GET"); timeout => fase idle + lastOp falho (GET vira 'erro' enquanto o probe
+// indicar offline).
+async function modelWaitRelease(port) {
+  const deadline = Date.now() + MODEL_RELEASE_MAX_MS;
+  for (;;) {
+    const listeners = port > 0 ? await modelPortListeners(port) : [];
+    if (!listeners.length && !modelChildAlive()) return true;
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    await new Promise((r) => setTimeout(r, Math.min(MODEL_RELEASE_POLL_MS, left)));
+  }
+}
+
+// Kill de ÁRVORE (contrato §2): taskkill /pid <pid> /T /F via spawn — PID
+// inteiro validado, sem shell. Resolve { ok:false } só quando o próprio
+// taskkill falha ao ser despachado (spawn error); exit code != 0 é ambíguo
+// (ex.: processo já morreu) e é resolvido pela espera de liberação.
+function modelKillTree(pid) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(pid) || pid <= 0) return resolve({ ok: true }); // nada a matar
+    let child;
+    try {
+      child = spawn('taskkill.exe', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } catch (err) {
+      return resolve({ ok: false, message: modelShortReason(err) });
+    }
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => done({ ok: true }), MODEL_KILL_TIMEOUT_MS); // travou: seguir
+    timer.unref();
+    child.once('error', () => done({ ok: false, message: 'falha ao executar o encerramento (taskkill)' }));
+    child.on('exit', () => done({ ok: true })); // 0 = morto; demais => espera decide
+  });
+}
+
+// POST /api/model/start — resposta <= 3 s, operação assíncrona.
+// Probe já online => no-op de sucesso (NÃO reinicia). Lock => 409.
+// Falha de spawn => 500 + lastOp. Fase 'starting' só sai p/ online (probe),
+// morte do child (cai p/ offline, sem lastOp — contrato §2) ou falha de spawn.
+async function modelStartOp() {
+  if (modelState.phase !== 'idle') return { status: 409, body: { error: MODEL_LOCK_MSG } };
+  const probe = await probeModel(); // <= ~1,6 s — dentro do orçamento de 3 s
+  if (probe.online) {
+    modelState.lastOp = null; // no-op: limpeza de lastOp pendente
+    return { status: 200, body: { ok: true } };
+  }
+  modelState.lastOp = null; // nova operação aceita => limpeza do lastOp (§3)
+  modelSetPhase('starting');
+  const spawned = await modelSpawn();
+  if (!spawned.ok) {
+    modelSetPhase('idle');
+    modelSetLastOp(`${MODEL_START_FAIL}: ${spawned.message}.`);
+    return { status: 500, body: { error: `${MODEL_START_FAIL}: ${spawned.message}.` } };
+  }
+  console.log('[model] start aceito — processo do Qwen4 spawnado (fase starting)');
+  return { status: 200, body: { ok: true } };
+}
+
+// POST /api/model/stop — resposta <= 3 s (kill despachado; confirmação via
+// GET). Alvo: PID próprio vivo (start pelo site) OU listener da porta do
+// probe (netstat). Nada escutando e nenhum child vivo => no-op 200.
+// Lock => 409. Falha de kill conhecida na resposta (taskkill não despacha) =>
+// 500 + lastOp; falha posterior (porta não libera em 5 s) => lastOp via
+// background (GET 'erro' enquanto o probe indicar offline — §2/§3).
+async function modelStopOp() {
+  if (modelState.phase !== 'idle') return { status: 409, body: { error: MODEL_LOCK_MSG } };
+  const ownPid = modelChildAlive() ? modelState.child.pid : 0;
+  const listeners = ownPid ? [] : await modelPortListeners(MODEL_PORT);
+  if (!ownPid && !listeners.length) {
+    modelState.lastOp = null; // no-op: limpeza de lastOp pendente
+    modelState.child = null;
+    return { status: 200, body: { ok: true } };
+  }
+  modelState.lastOp = null; // nova operação aceita => limpeza (§3)
+  modelSetPhase('stopping');
+  const target = ownPid || listeners[0];
+  const kill = await modelKillTree(target);
+  if (!kill.ok) {
+    modelSetPhase('idle');
+    modelSetLastOp(`${MODEL_STOP_FAIL}: ${kill.message}.`);
+    return { status: 500, body: { error: `${MODEL_STOP_FAIL}: ${kill.message}.` } };
+  }
+  console.log(`[model] stop aceito — kill despachado (pid ${target}); aguardando liberação da porta`);
+  // Background: fase 'stopping' (GET => 'parando') até liberar (idle) ou 5 s
+  // (idle + lastOp). Stop falho com modelo ainda online => GET devolve
+  // 'online' (probe online limpa o lastOp — §3) e o FE mantém overlay sticky.
+  modelWaitRelease(MODEL_PORT).then((released) => {
+    if (modelState.phase !== 'stopping') return; // estado mudou no meio (defensivo)
+    modelSetPhase('idle');
+    modelState.child = null;
+    if (released) {
+      console.log('[model] stop concluído — porta do probe liberada');
+    } else {
+      modelSetLastOp('o processo do Qwen4 não foi encerrado — a porta continua ocupada.');
+      console.error('[model] stop falhou: porta ainda ocupada após 5 s');
+    }
+  });
+  return { status: 200, body: { ok: true } };
+}
+
+// GET /api/model — resposta sempre <= 2 s (probe com timeout 1500 ms; nunca
+// espera carregamento de modelo). Precedência (contrato §1): operação em curso
+// ('iniciando'/'parando') > 'erro' (lastOp falho ainda não limpo) > probe
+// (online/offline). Probe online limpa lastOp; spawn morto antes de online cai
+// p/ offline (sem lastOp — contrato §2).
+async function modelGetState() {
+  if (modelState.phase === 'stopping') {
+    // Revalidação lazy: sem child vivo e fase parada há >= 20 s (rede de
+    // segurança p/ wait de liberação órfão; o normal encerra em <= 5 s via
+    // wait em background do stop) => confere a porta e converge p/ idle.
+    if (
+      !modelChildAlive() &&
+      MODEL_PORT > 0 &&
+      Date.now() - modelState.phaseSince >= MODEL_IDLE_POLL_MS
+    ) {
+      const listeners = await modelPortListeners(MODEL_PORT);
+      if (!listeners.length) modelSetPhase('idle');
+    }
+    if (modelState.phase === 'stopping') return { state: 'parando' };
+  }
+  const probe = await probeModel();
+  if (probe.online) {
+    modelState.lastOp = null; // limpeza: probe online (§3)
+    if (modelState.phase === 'starting') modelSetPhase('idle'); // child segue trackeado
+    return { state: 'online' };
+  }
+  if (modelState.phase === 'starting') {
+    if (modelChildAlive()) return { state: 'iniciando' };
+    modelSetPhase('idle'); // processo morreu antes de online => offline (§2)
+  }
+  if (modelState.lastOp) return { state: 'erro', message: modelState.lastOp.message };
+  return { state: 'offline' };
+}
+
+// Roteamento interno das rotas /api/model* feito em handleApi (dispatch por
+// pathname, como o resto da API). Segurança (contrato §2): rotas SEM
+// parâmetros de request, sem corpo e sem shell com input externo — respostas
+// são shapes estáticos do contrato.
+
 // ---------- API ----------
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', 'agents', id?]
@@ -616,6 +1001,21 @@ async function handleApi(req, res, url) {
       'Access-Control-Allow-Headers': 'Content-Type',
     });
     return res.end();
+  }
+
+  // ---------- rotas /api/model* (demanda model_toggle) ----------
+  // Dispatch antes das rotas genéricas de /api/agents (parts.length coincide).
+  if (parts[0] === 'api' && parts[1] === 'model') {
+    if (parts.length === 2) {
+      if (req.method !== 'GET') return sendJson(res, 405, { error: 'método não permitido' });
+      return sendJson(res, 200, await modelGetState());
+    }
+    if (parts.length === 3 && (parts[2] === 'start' || parts[2] === 'stop')) {
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'método não permitido' });
+      const r = parts[2] === 'start' ? await modelStartOp() : await modelStopOp();
+      return sendJson(res, r.status, r.body);
+    }
+    return sendJson(res, 404, { error: 'rota não encontrada' });
   }
 
   if (req.method === 'GET' && parts.length === 2) {
@@ -840,5 +1240,8 @@ if (!process.argv.includes('--no-sim') && agents.size === 0) {
 
 server.listen(PORT, () => {
   console.log(`Apartamento de Agentes rodando em http://localhost:${PORT}`);
+  // Log de configuração do modelo (demanda model_toggle): visível no log do
+  // site; em produção é só informativo (nunca logar segredos — envs aqui não são).
+  console.log(`[model] probe=${MODEL_API_BASE} porta=${MODEL_PORT || '(sem porta)'} start=${MODEL_START_CMD ? 'override (MODEL_START_CMD)' : 'default (python em ' + MODEL_DIR + ')'}`);
   if (process.argv.includes('--no-sim')) console.log('Simulador desativado (--no-sim)');
 });
