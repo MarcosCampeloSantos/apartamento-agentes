@@ -1,10 +1,18 @@
 'use strict';
 
 const { DatabaseSync } = require('node:sqlite');
+const fs = require('fs');
+const path = require('path');
 const { scanDefs, nameFor } = require('./agent-defs');
 
 const API = 'http://localhost:3000';
 const DB = 'C:/Users/marco/.local/share/opencode/opencode.db';
+// Dual-read (demanda chat-agentes §1): DB do runtime isolado do site
+// (opencode serve da instância do site). Só é consultado quando o arquivo
+// existe; leitura readOnly com as MESMAS queries do DB principal. A união é
+// por agente: a atividade mais recente (sessão/part) entre os dois DBs vence
+// o card. A fonte 'global' (tech-lead) continua SÓ no DB principal (R1).
+const SITE_DB = path.join(__dirname, '.opencode-site', 'data', 'opencode', 'opencode.db');
 const LOOP_MS = 3000;
 // BRIDGE_IDLE_SECONDS: segundos sem atividade para considerar o agente ocioso
 // (default 120s). Mesmo padrão de config do server.js (Number(process.env.X) || default).
@@ -1030,6 +1038,59 @@ function buildAgentStats(db, agents) {
   }
 }
 
+// ---------- dual-read por agente (demanda chat-agentes §1) ----------
+// Timestamp mais recente de atividade do agente num DB (sessão OU qualquer
+// part das sessões dele). Sem sessão/atividade ou em erro => -1 (perde de
+// qualquer fonte real; empate mantém o DB principal — espelho TUI/esteira).
+function latestActivity(db, agentId) {
+  try {
+    const row = db
+      .prepare(
+        `SELECT MAX(t) AS t FROM (
+           SELECT time_updated AS t FROM session WHERE agent = ?
+           UNION ALL
+           SELECT p.time_updated AS t FROM part p JOIN session s ON s.id = p.session_id WHERE s.agent = ?
+         )`
+      )
+      .get(agentId, agentId);
+    const t = row && row.t !== null && row.t !== undefined ? Number(row.t) : NaN;
+    return Number.isFinite(t) ? t : -1;
+  } catch {
+    return -1;
+  }
+}
+
+// Escolhe a fonte do card byAgent: DB com atividade mais recente vence.
+// Sem siteDb => comportamento IDÊNTICO ao anterior (só DB principal).
+function pickByAgent(mainDb, siteDb, agentId) {
+  if (!siteDb) return { db: mainDb, res: agentState(mainDb, agentId) };
+  const tMain = latestActivity(mainDb, agentId);
+  const tSite = latestActivity(siteDb, agentId);
+  if (tSite > tMain) return { db: siteDb, res: agentState(siteDb, agentId) };
+  return { db: mainDb, res: agentState(mainDb, agentId) };
+}
+
+// União de stats por agente (§1): sessionCount SOMA os dois DBs; peakTokens é
+// o MÁXIMO (null quando ambos sem mensagem com tokens). Erro no DB principal
+// => null (sem stats no tick — semântica original preservada); site ausente/
+// com erro => stats só do principal.
+function mergeAgentStats(a, b) {
+  if (!a) return null;
+  if (!b) return a;
+  return {
+    sessionCount: (a.sessionCount || 0) + (b.sessionCount || 0),
+    peakTokens:
+      a.peakTokens === null || a.peakTokens === undefined
+        ? b.peakTokens === null || b.peakTokens === undefined
+          ? null
+          : b.peakTokens
+        : b.peakTokens === null || b.peakTokens === undefined
+          ? a.peakTokens
+          : Math.max(a.peakTokens, b.peakTokens),
+    outputCap: a.outputCap,
+  };
+}
+
 // Retorna { state, sessionId } — state pode ser null (sem nada a publicar);
 // sessionId identifica a sessão de origem para extração de insights.
 // R1 (demanda status_precisao): os ramos do global (ativo E morto) espelham a
@@ -1174,20 +1235,49 @@ async function tick() {
   } catch {
     return;
   }
+  // Dual-read (demanda chat-agentes §1): o DB do site só abre quando o arquivo
+  // existe; ilegível => degradação silenciosa (só o principal). Abrir/fechar
+  // por tick mantém o loop em ~3 s (custo medido no handoff do BE).
+  let siteDb = null;
+  try {
+    if (fs.existsSync(SITE_DB)) siteDb = new DatabaseSync(SITE_DB, { readOnly: true });
+  } catch {
+    siteDb = null;
+  }
   try {
     const sources = buildSources();
     for (const src of sources) {
-      const res = src.kind === 'byAgent' ? agentState(db, src.agent) : globalState(db);
+      let dbUse = db;
+      let res;
+      if (src.kind === 'byAgent') {
+        const picked = pickByAgent(db, siteDb, src.agent);
+        dbUse = picked.db;
+        res = picked.res;
+      } else {
+        res = globalState(db); // R1: fonte global continua SÓ no DB principal
+      }
       if (!res) continue;
       // userEvents somente para fonte global (spec §4.5 — cards de subagente
       // nunca trazem entradas "Você"; a única msg user da filha é o prompt de
       // delegação, já representado pela entrada task).
-      const insights = res.state && res.sessionId ? buildInsights(db, res.sessionId, { userEvents: src.kind === 'global' }) : null;
-      const stats = buildAgentStats(db, originAgentsOf(src));
+      const insights = res.state && res.sessionId ? buildInsights(dbUse, res.sessionId, { userEvents: src.kind === 'global' }) : null;
+      // Stats: união com o DB do site quando ele existe (soma de sessões +
+      // pico máximo); sem ele, idêntico ao comportamento anterior.
+      const stats =
+        src.kind === 'byAgent' && siteDb
+          ? mergeAgentStats(buildAgentStats(db, originAgentsOf(src)), buildAgentStats(siteDb, originAgentsOf(src)))
+          : buildAgentStats(db, originAgentsOf(src));
       await push(src.site, res.state, insights, stats);
     }
   } finally {
     db.close();
+    if (siteDb) {
+      try {
+        siteDb.close();
+      } catch {
+        /* ignorado */
+      }
+    }
   }
 }
 
@@ -1231,5 +1321,10 @@ module.exports = {
   taskEventCache,
   rememberTaskEvent,
   TASK_CACHE_MAX,
+  // demanda chat-agentes (dual-read do DB do site — testáveis isoladamente):
+  latestActivity,
+  pickByAgent,
+  mergeAgentStats,
   DB,
+  SITE_DB,
 };

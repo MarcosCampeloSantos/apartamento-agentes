@@ -1440,6 +1440,706 @@ async function modelConfigPut(body) {
 // parâmetros de request, sem corpo e sem shell com input externo — respostas
 // são shapes estáticos do contrato.
 
+// ---------- chat com agentes opencode (demanda chat-agentes) ----------
+// Runtime dedicado: `opencode serve` na porta OPENCODE_SITE_PORT (default 4096),
+// instância isolada por XDG (<repo>\.opencode-site\) gerenciada por
+// scripts\start-serve.ps1. Este bloco cobre o contrato congelado
+// (docs\contrato-api.md — seção "Demanda chat-agentes"):
+//   (a) health-check ~15 s + restart com backoff reacionando o start script (§1);
+//   (b) proxy /api/chat/* (sessões, histórico, mensagem, cancel, permissão,
+//       pergunta, status — §2);
+//   (c) UM único assinante do GET /event do serve, retransmitido como evento
+//       'chat' no /stream do site, filtrado pelos agentes do site (§3).
+// Segurança (AC-23): segredos do runtime (auth.json / apiKey inline no jsonc)
+// nunca são logados nem ecoados em resposta — em erro de upstream registra-se
+// apenas status/_tag estrutural.
+const SERVE_PORT = Number(process.env.OPENCODE_SITE_PORT) || 4096;
+const SERVE_HOST = '127.0.0.1';
+const SERVE_HEALTH_MS = 15000; // ciclo de health-check (§1: ~15 s)
+const SERVE_DOWN_AFTER = 3; // falhas consecutivas => estado serveDown (§1)
+const SERVE_PROBE_TIMEOUT_MS = 3000;
+// Backoff de restart (§1: 5 s -> 30 s, máx. 5 tentativas). Esgotadas, o ciclo
+// de health continua reportando serveDown até intervenção manual (log warns).
+const SERVE_RESTART_DELAYS = [5000, 10000, 20000, 30000, 30000];
+const SERVE_SPAWN_TIMEOUT_MS = 90000; // teto do spawn do script (readiness 15 s + npm eventual do 1º boot)
+const SERVE_CALL_TIMEOUT_MS = 10000; // chamadas de controle (abort/legacy reply/listagem/status)
+// POST de mensagem: SEM timeout — turno de modelo pode levar minutos (§2).
+const CHAT_CACHE_MS = 30000; // TTL do cache sid -> agentId e da varredura de defs
+
+let serveUp = false; // último estado conhecido do probe de health
+let serveFails = 0; // falhas consecutivas do probe
+let serveRestarts = 0; // tentativas de restart já gastas na janela atual
+let restartRunning = false; // single-flight do laço de restart
+let chatSseReq = null; // assinante SSE do serve (http.ClientRequest ou null)
+let chatSseBackoff = 1000; // backoff de reconexão do assinante (cap 10 s)
+let chatSseTimer = null;
+const sessionAgentCache = new Map(); // sid -> { agentId, ts }
+const knownSiteSessions = new Set(); // sids já atribuídos a um agente do site
+let chatDefsCache = { ts: 0, ids: new Set() };
+
+// ---- helper HTTP contra o serve (node:http; timeout por chamada) ----
+// resolve {status, body(json|texto|null)}; REJECT em erro de rede/timeout — o
+// chamador decide o mapeamento (POST de mensagem não usa timeout).
+function serveHttp(method, pathname, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const data = opts.body !== undefined ? JSON.stringify(opts.body) : null;
+    const headers = {};
+    if (data !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(data);
+    }
+    const req = http.request(
+      { host: SERVE_HOST, port: SERVE_PORT, method, path: pathname, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          if (raw) {
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = raw; // corpo não-JSON
+            }
+          }
+          resolve({ status: res.statusCode || 0, body: raw === '' ? null : parsed });
+        });
+      }
+    );
+    if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => req.destroy(new Error('timeout do serve')));
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
+async function serveProbe() {
+  try {
+    const r = await serveHttp('GET', '/global/health', { timeoutMs: SERVE_PROBE_TIMEOUT_MS });
+    return r.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+// ---- defs do site (validação de agentId + filtro do assinante SSE) ----
+function siteAgentIds() {
+  const now = Date.now();
+  if (now - chatDefsCache.ts > CHAT_CACHE_MS) {
+    try {
+      chatDefsCache = { ts: now, ids: new Set(scanDefs().map((d) => d.id)) };
+    } catch {
+      /* scan falhou: mantém cache anterior (vazio na 1ª) */
+    }
+  }
+  return chatDefsCache.ids;
+}
+
+// Resolução de identidade do card <-> runtime (QA bug #1, ciclo 1 de retrabalho):
+// o FE abre o chat com o `id` do card (app.js openDrawer -> chat agentIn.id; nos
+// auto-agentes é uuid gerado), mas o runtime isolado trabalha com o `defId` da
+// def (session.agent). Os endpoints /api/chat/* que recebem identidade de agente
+// (GET sessions ?agent= e POST message agentId) aceitam as DUAS formas: defId
+// passa direto (retrocompat); uuid do card é resolvido pelo registro (agents
+// Map — auto-cards têm auto=true + defId). Card manual (sem defId) não tem def
+// a executar => resolve para null => segue 400 'agente desconhecido'. Retorno:
+// defId resolvido ou null (nunca o uuid — chamadas abaixo só usam defId).
+function resolveSiteAgentId(raw) {
+  if (typeof raw !== 'string') return null;
+  const id = raw.trim();
+  if (!id) return null;
+  const ids = siteAgentIds();
+  if (ids.has(id)) return id; // já é defId
+  const card = agents.get(id); // uuid do card
+  if (card && typeof card.defId === 'string' && ids.has(card.defId)) return card.defId;
+  return null;
+}
+
+function rememberSessionAgent(sid, agentId) {
+  if (!sid || !agentId) return;
+  sessionAgentCache.set(sid, { agentId, ts: Date.now() });
+  knownSiteSessions.add(sid);
+}
+
+function lookupSessionAgent(sid) {
+  const e = sessionAgentCache.get(sid);
+  if (!e) return null;
+  if (Date.now() - e.ts > CHAT_CACHE_MS) {
+    sessionAgentCache.delete(sid);
+    return null;
+  }
+  return e.agentId;
+}
+
+// ---- restart do serve (§1): 3 falhas => laço com backoff reacionando o script ----
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// Spawn do start-serve.ps1 (Action=Start é idempotente: shutdown escopado +
+// sync + readiness <= 15 s embutidos). Stdio capturado só para log operacional
+// (últimas linhas) — o script nunca imprime segredos. Envs do processo atual
+// (incl. SERVE_SITE_DIR em QA) são herdadas; OPENCODE_SITE_PORT é fixado na
+// porta deste servidor para o script subir o serve "do lado certo".
+function spawnServeScript() {
+  return new Promise((resolve) => {
+    const script = path.join(ROOT, 'scripts', 'start-serve.ps1');
+    let cp;
+    try {
+      cp = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
+        cwd: ROOT,
+        env: { ...process.env, OPENCODE_SITE_PORT: String(SERVE_PORT) },
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({ code: -1, tail: err.message });
+      return;
+    }
+    let out = '';
+    const cap = (chunk) => {
+      out = (out + String(chunk)).slice(-4000);
+    };
+    cp.stdout.setEncoding('utf8');
+    cp.stdout.on('data', cap);
+    cp.stderr.setEncoding('utf8');
+    cp.stderr.on('data', cap);
+    const killer = setTimeout(() => {
+      try {
+        cp.kill('SIGKILL');
+      } catch {
+        /* já morreu */
+      }
+    }, SERVE_SPAWN_TIMEOUT_MS);
+    cp.on('close', (code) => {
+      clearTimeout(killer);
+      resolve({ code, tail: out.split(/\r?\n/).filter(Boolean).slice(-6).join(' | ') });
+    });
+    cp.on('error', (err) => {
+      clearTimeout(killer);
+      resolve({ code: -1, tail: err.message });
+    });
+  });
+}
+
+async function runServeRestartLoop() {
+  if (restartRunning) return; // single-flight: o ciclo de health pode disparar de novo
+  restartRunning = true;
+  try {
+    while (!serveUp) {
+      if (serveRestarts >= SERVE_RESTART_DELAYS.length) {
+        console.warn('[chat] restart do serve esgotado (' + SERVE_RESTART_DELAYS.length + ' tentativas) — aguardando intervenção manual');
+        break;
+      }
+      const delay = SERVE_RESTART_DELAYS[serveRestarts];
+      await sleep(delay);
+      if (serveUp) break; // health do ciclo pegou o serve de pé durante a espera
+      serveRestarts += 1;
+      console.log('[chat] restart do serve: tentativa ' + serveRestarts + '/' + SERVE_RESTART_DELAYS.length);
+      const r = await spawnServeScript();
+      if (r.code !== 0) console.warn('[chat] start-serve.ps1 saiu com code=' + r.code + ' :: ' + r.tail);
+      const up = await serveProbe();
+      if (up) {
+        serveUp = true;
+        serveFails = 0;
+        serveRestarts = 0;
+        console.log('[chat] serve religado (porta ' + SERVE_PORT + ')');
+        ensureChatSse();
+        break;
+      }
+    }
+  } finally {
+    restartRunning = false;
+  }
+}
+
+async function chatHealthCycle() {
+  const up = await serveProbe(); // serveProbe já engole erro de rede
+  if (up) {
+    // serveUp ANTES de ensureChatSse: o guard de startChatSse exige serveUp=true
+    // (chamá-lo ainda false fazia a transição ser no-op silencioso — bug visto na
+    // validação isolada: assinante nunca conectava, 0 eventos 'chat' no /stream).
+    const wasUp = serveUp;
+    serveUp = true;
+    serveFails = 0;
+    serveRestarts = 0;
+    if (!wasUp) {
+      console.log('[chat] serve up na porta ' + SERVE_PORT);
+      ensureChatSse();
+    }
+    return;
+  }
+  serveFails += 1;
+  if (serveUp) {
+    serveUp = false;
+    dropChatSse();
+    console.warn('[chat] serve DOWN na porta ' + SERVE_PORT);
+  }
+  if (serveFails >= SERVE_DOWN_AFTER && !restartRunning) {
+    // fire-and-forget: o laço tem o próprio backoff e o guard single-flight
+    runServeRestartLoop().catch(() => {});
+  }
+}
+
+// ---- assinante SSE único do serve -> broadcast 'chat' no /stream (§3) ----
+function dropChatSse() {
+  if (chatSseTimer) {
+    clearTimeout(chatSseTimer);
+    chatSseTimer = null;
+  }
+  if (chatSseReq) {
+    try {
+      chatSseReq.destroy();
+    } catch {
+      /* já fechado */
+    }
+    chatSseReq = null;
+  }
+}
+
+// sessionID defensivo: o shape varia por tipo de evento (session.created usa
+// info.id + sessionID; deltas/legados usam sessionID direto — medido nos
+// probes da demanda; fallbacks cobrem permission/request e question).
+function eventSessionID(props) {
+  if (!props || typeof props !== 'object') return null;
+  const cands = [
+    props.sessionID,
+    props.info && props.info.id,
+    props.message && props.message.sessionID,
+    props.request && props.request.sessionID,
+    props.question && props.question.sessionID,
+    props.session_id,
+  ];
+  for (const c of cands) if (typeof c === 'string' && c) return c;
+  return null;
+}
+
+function handleServeEvent(ev) {
+  // ev = {id, type, properties} cru do fio de eventos do serve. O type SSE não
+  // leva sufixo de versão (o DB versiona; o fio não — medido nos probes).
+  if (!ev || typeof ev !== 'object' || typeof ev.type !== 'string') return;
+  let props = ev.properties;
+  if (typeof props === 'string') {
+    try {
+      props = JSON.parse(props);
+    } catch {
+      props = null;
+    }
+  }
+  // priming de cache: session.created traz a sessão com o agente.
+  if (ev.type === 'session.created' && props && props.info && typeof props.info.id === 'string') {
+    if (siteAgentIds().has(props.info.agent)) rememberSessionAgent(props.info.id, props.info.agent);
+  }
+  const sid = eventSessionID(props);
+  if (!sid) return; // eventos globais (server.connected etc.) não são de chat
+  // Filtro (§3): só repassa evento de sessão de agente do site (cache TTL ou
+  // já conhecida de listagens/criação). Sessões internas do runtime
+  // (title/summary/compaction) e de fora não vazam para o FE.
+  const agentId = lookupSessionAgent(sid);
+  const isSite = (agentId && siteAgentIds().has(agentId)) || knownSiteSessions.has(sid);
+  if (!isSite) return;
+  // data = evento COMPLETO ({id, type, properties}) — FE dedupeia por (messageID,
+  // partID) e por id do evento (D4); envelope fechado pelo contrato §3.
+  broadcast('chat', { type: 'chat', sessionID: sid, agentId: agentId || null, data: ev });
+}
+
+function startChatSse() {
+  if (chatSseReq || !serveUp) return;
+  const req = http.get(
+    { host: SERVE_HOST, port: SERVE_PORT, path: '/event', headers: { Accept: 'text/event-stream' } },
+    (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        scheduleChatSseReconnect();
+        return;
+      }
+      chatSseReq = req;
+      chatSseBackoff = 1000; // conexão estabelecida: reset do backoff
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        // Frames SSE: separados por linha em branco; data multiline join com \n.
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLines = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+          }
+          if (!dataLines.length) continue; // comment/keepalive
+          try {
+            handleServeEvent(JSON.parse(dataLines.join('\n')));
+          } catch {
+            /* frame não-JSON: ignora */
+          }
+        }
+      });
+      const onClose = () => {
+        if (chatSseReq === req) {
+          chatSseReq = null;
+          scheduleChatSseReconnect();
+        }
+      };
+      res.on('end', onClose);
+      res.on('error', onClose);
+    }
+  );
+  req.on('error', () => {
+    if (chatSseReq === req) chatSseReq = null;
+    scheduleChatSseReconnect();
+  });
+}
+
+function scheduleChatSseReconnect() {
+  // serve down: não agenda — o ciclo de health religa via ensureChatSse().
+  if (chatSseTimer || !serveUp) return;
+  const wait = chatSseBackoff;
+  chatSseBackoff = Math.min(10000, chatSseBackoff * 2);
+  chatSseTimer = setTimeout(() => {
+    chatSseTimer = null;
+    startChatSse();
+  }, wait);
+}
+
+function ensureChatSse() {
+  startChatSse();
+}
+
+// ---- endpoints /api/chat/* (§2) ----
+function chatErr(res, status, error) {
+  return sendJson(res, status, { error });
+}
+
+async function chatBody(req, res) {
+  try {
+    return await readBody(req);
+  } catch (err) {
+    chatErr(res, 400, err.message); // 'JSON inválido' / 'payload muito grande'
+    return null;
+  }
+}
+
+// Mapeamento de erro de upstream para o catálogo do contrato (§2):
+// 404 -> 404 pt-BR; 409 (ou _tag SessionBusyError) -> 409 busy;
+// demais inesperados -> 502 (loga só status/_tag — nunca corpo com conteúdo).
+function chatUpstreamErr(res, r, notFoundMsg) {
+  if (r.status === 404) return chatErr(res, 404, notFoundMsg || 'sessão desconhecida');
+  if (r.status === 409 || (r.body && typeof r.body === 'object' && r.body._tag === 'SessionBusyError')) {
+    return chatErr(res, 409, 'busy');
+  }
+  const tag = r.body && typeof r.body === 'object' && r.body._tag ? ' (' + r.body._tag + ')' : '';
+  console.error('[chat] upstream HTTP ' + r.status + tag);
+  return chatErr(res, 502, 'falha no runtime do serve');
+}
+
+async function chatSessions(req, res, url) {
+  const agentQ = url.searchParams.get('agent');
+  // uuid do card OU defId — ambos resolvem para o defId do runtime (QA bug #1).
+  // Desconhecido (string qualquer, uuid de card manual sem defId) => 400 como antes.
+  let agentFilter = null;
+  if (agentQ !== null && agentQ !== '') {
+    agentFilter = resolveSiteAgentId(agentQ);
+    if (!agentFilter) return chatErr(res, 400, 'agente desconhecido: ' + agentQ);
+  }
+  let r;
+  try {
+    r = await serveHttp('GET', '/session', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+  } catch (err) {
+    console.error('[chat] GET /session falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status !== 200 || !Array.isArray(r.body)) return chatUpstreamErr(res, r);
+  const ids = siteAgentIds();
+  // Top-level (parentID vazio), mais recentes primeiro (o /session já vem por
+  // time.updated desc). Defensivo: aceita parentID (spec) e parent_id (DB).
+  // Obs.: o Session.agent devolvido permanece o defId nativo do runtime (shape
+  // do contrato inalterado — o FE casa por s.id, não por s.agent).
+  const isTop = (s) => !s.parentID && !s.parent_id;
+  let sessions = r.body.filter(isTop);
+  if (agentFilter) sessions = sessions.filter((s) => s.agent === agentFilter);
+  else sessions = sessions.filter((s) => ids.has(s.agent));
+  for (const s of sessions) rememberSessionAgent(s.id, s.agent);
+  return sendJson(res, 200, { sessions });
+}
+
+async function chatHistory(req, res, url) {
+  const sid = url.searchParams.get('sessionId');
+  if (!sid) return chatErr(res, 400, 'sessionId obrigatório');
+  let limit = 50;
+  const limitQ = url.searchParams.get('limit');
+  if (limitQ !== null) {
+    const n = Number(limitQ);
+    if (!Number.isInteger(n) || n < 1) return chatErr(res, 400, 'limit deve ser inteiro >= 1');
+    limit = Math.min(n, 500); // teto defensivo (o serve aceita até MAX; 500 cobre a UI)
+  }
+  const before = url.searchParams.get('before'); // pass-through (cursor não documentado no spec)
+  let qs = '?limit=' + limit;
+  if (before) qs += '&before=' + encodeURIComponent(before);
+  let r;
+  try {
+    r = await serveHttp('GET', '/session/' + encodeURIComponent(sid) + '/message' + qs, { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+  } catch (err) {
+    console.error('[chat] GET history falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status === 404) return chatErr(res, 404, 'sessão desconhecida');
+  if (r.status === 400) return chatErr(res, 400, 'parâmetro de histórico inválido');
+  if (r.status !== 200 || !Array.isArray(r.body)) return chatUpstreamErr(res, r);
+  const messages = r.body; // [{info, parts}] em ordem ascendente (medido nos probes)
+  // priming de cache: info.agent da 1ª mensagem ancora o sid como sessão de chat.
+  const firstAgent = messages.length && messages[0] && messages[0].info ? messages[0].info.agent : null;
+  if (firstAgent && siteAgentIds().has(firstAgent)) rememberSessionAgent(sid, firstAgent);
+  // pending (D2): estado ATUAL do serve via legados (NÃO replay de eventos).
+  const [perm, quest] = await Promise.all([
+    serveHttp('GET', '/api/session/' + encodeURIComponent(sid) + '/permission', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
+    serveHttp('GET', '/api/session/' + encodeURIComponent(sid) + '/question', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
+  ]);
+  const permissions = perm && perm.status === 200 && perm.body && Array.isArray(perm.body.data) ? perm.body.data : [];
+  const questions = quest && quest.status === 200 && quest.body && Array.isArray(quest.body.data) ? quest.body.data : [];
+  // hasMore heurístico: voltou a página cheia => pode haver mais antigas.
+  // (Cursor `before` do serve não tem formato documentado no spec — todos os
+  // formatos testados nos probes retornaram 400; FE v1 não pagina retroativo.)
+  return sendJson(res, 200, { messages, pending: { permissions, questions }, hasMore: messages.length >= limit });
+}
+
+async function chatMessage(req, res) {
+  const body = await chatBody(req, res);
+  if (!body) return;
+  // agentId: uuid do card (o que o FE envia) ou defId — resolvido para o defId
+  // do runtime (QA bug #1; tudo abaixo — busca/criação de sessão, cache sid->agente
+  // e o campo `agent` do corpo do POST ao serve — exige o defId). Desconhecido =>
+  // 400 PT-BR com o valor cru recebido (mesma mensagem de antes).
+  const agentIdRaw = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+  const agentId = resolveSiteAgentId(agentIdRaw);
+  if (!agentId) {
+    return chatErr(res, 400, 'agente desconhecido: ' + (agentIdRaw || '(vazio)'));
+  }
+  const text = typeof body.text === 'string' ? body.text : '';
+  if (!text.trim()) return chatErr(res, 400, 'texto obrigatório');
+  // D4: messageID do cliente (dedupe no FE); gerado quando ausente.
+  const messageID =
+    typeof body.messageID === 'string' && body.messageID.trim() ? body.messageID.trim() : 'msg_' + crypto.randomUUID();
+  let sid = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
+
+  if (!sid) {
+    // R3.1: resolve a última sessão top-level do agente; cria se não houver
+    // (directory = repo — decisão Q3 do contrato §5).
+    let list;
+    try {
+      list = await serveHttp('GET', '/session', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+    } catch (err) {
+      console.error('[chat] resolve de sessão falhou:', err.message);
+      return chatErr(res, 502, 'falha no runtime do serve');
+    }
+    if (list.status !== 200 || !Array.isArray(list.body)) return chatUpstreamErr(res, list);
+    const prev = list.body.find((s) => !s.parentID && !s.parent_id && s.agent === agentId);
+    if (prev && prev.id) {
+      sid = prev.id;
+    } else {
+      let created;
+      try {
+        created = await serveHttp('POST', '/session?directory=' + encodeURIComponent(ROOT), {
+          body: { agent: agentId, title: 'Chat ' + agentId },
+          timeoutMs: SERVE_CALL_TIMEOUT_MS,
+        });
+      } catch (err) {
+        console.error('[chat] criação de sessão falhou:', err.message);
+        return chatErr(res, 502, 'falha no runtime do serve');
+      }
+      if ((created.status !== 200 && created.status !== 201) || !created.body || !created.body.id) {
+        return chatUpstreamErr(res, created);
+      }
+      sid = created.body.id;
+    }
+  }
+  rememberSessionAgent(sid, agentId);
+
+  // CRÍTICO (medido nos probes repro3/4/5): o campo `agent` no corpo do POST de
+  // mensagem é OBRIGATÓRIO — sem ele o runtime processa o turno com 'build' e
+  // SOBRESCREVE session.agent (sessão migraria de agente sozinha). O contrato
+  // §2 só lista messageID+parts; o agent é detalhe interno de implementação
+  // (registrado no handoff, sem alterar o contrato do FE).
+  let r;
+  try {
+    // SEM timeout: turno de modelo pode levar minutos.
+    r = await serveHttp('POST', '/session/' + encodeURIComponent(sid) + '/message', {
+      body: { messageID, agent: agentId, parts: [{ type: 'text', text }] },
+    });
+  } catch (err) {
+    console.error('[chat] POST message falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status === 404) return chatErr(res, 404, 'sessão desconhecida');
+  if (r.status === 409 || (r.body && typeof r.body === 'object' && r.body._tag === 'SessionBusyError')) {
+    return chatErr(res, 409, 'busy'); // ocupada sem fila nativa (medido: runtime enfileira; 409 é o caso SessionBusyError)
+  }
+  if (r.status !== 200 && r.status !== 201) return chatUpstreamErr(res, r);
+  return sendJson(res, 200, { sessionId: sid, messageId: messageID });
+}
+
+async function chatCancel(req, res) {
+  const body = await chatBody(req, res);
+  if (!body) return;
+  const sid = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+  if (!sid) return chatErr(res, 400, 'sessionId obrigatório');
+  // Contrato §2: POST /session/{sid}/abort (+ interrupt legado "se necessário").
+  // Medido nos probes: abort responde 200 true mesmo ocioso — interrupt NÃO é
+  // necessário (registrado no handoff).
+  let r;
+  try {
+    r = await serveHttp('POST', '/session/' + encodeURIComponent(sid) + '/abort', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+  } catch (err) {
+    console.error('[chat] POST abort falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status === 404) return chatErr(res, 404, 'sessão desconhecida');
+  if (r.status !== 200) return chatUpstreamErr(res, r);
+  return sendJson(res, 200, { ok: true });
+}
+
+// Enums validados CONTRA O SERVE VIVO (contrato §5.1): reply de permissão
+// aceita once|always|reject (400 fora disso — medido no probe legacy);
+// answers de pergunta é matriz de strings (schema string[][], additionalProperties
+// false — medido no probe question).
+const PERM_REPLIES = new Set(['once', 'always', 'reject']);
+
+async function chatPermission(req, res) {
+  const body = await chatBody(req, res);
+  if (!body) return;
+  const sid = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+  const rid = typeof body.requestID === 'string' ? body.requestID.trim() : '';
+  if (!sid) return chatErr(res, 400, 'sessionId obrigatório');
+  if (!rid) return chatErr(res, 400, 'requestID obrigatório');
+  if (!PERM_REPLIES.has(body.reply)) return chatErr(res, 400, 'reply deve ser once, always ou reject');
+  const upstream = { reply: body.reply };
+  if (typeof body.message === 'string' && body.message) upstream.message = body.message;
+  let r;
+  try {
+    r = await serveHttp('POST', '/api/session/' + encodeURIComponent(sid) + '/permission/' + encodeURIComponent(rid) + '/reply', {
+      body: upstream,
+      timeoutMs: SERVE_CALL_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('[chat] POST permission reply falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status === 404) return chatErr(res, 404, 'permissão não encontrada');
+  if (r.status === 400) return chatErr(res, 400, 'resposta de permissão rejeitada pelo runtime');
+  if (r.status !== 200 && r.status !== 204) return chatUpstreamErr(res, r, 'permissão não encontrada');
+  return sendJson(res, 200, { ok: true });
+}
+
+async function chatQuestion(req, res) {
+  const body = await chatBody(req, res);
+  if (!body) return;
+  const rid = typeof body.requestID === 'string' ? body.requestID.trim() : '';
+  if (!rid) return chatErr(res, 400, 'requestID obrigatório');
+  let r;
+  try {
+    if (body.reject === true) {
+      r = await serveHttp('POST', '/question/' + encodeURIComponent(rid) + '/reject', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+    } else {
+      const answers = body.answers;
+      const valid =
+        Array.isArray(answers) &&
+        answers.length > 0 &&
+        answers.every((a) => Array.isArray(a) && a.every((s) => typeof s === 'string'));
+      if (!valid) return chatErr(res, 400, 'answers deve ser uma matriz não-vazia de strings (ou reject=true)');
+      r = await serveHttp('POST', '/question/' + encodeURIComponent(rid) + '/reply', {
+        body: { answers },
+        timeoutMs: SERVE_CALL_TIMEOUT_MS,
+      });
+    }
+  } catch (err) {
+    console.error('[chat] POST question falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status === 404) return chatErr(res, 404, 'pergunta não encontrada');
+  if (r.status === 400) return chatErr(res, 400, 'resposta de pergunta rejeitada pelo runtime');
+  if (r.status !== 200 && r.status !== 204) return chatUpstreamErr(res, r, 'pergunta não encontrada');
+  return sendJson(res, 200, { ok: true });
+}
+
+async function chatStatus(req, res, url) {
+  const sid = url.searchParams.get('sessionId');
+  if (!sid) return chatErr(res, 400, 'sessionId obrigatório');
+  // Fonte do contrato §2: GET /session/status — mapa GLOBAL {sid: entry} (medido
+  // nos probes: ocioso => {} sem a chave; busy => {type:'busy'}; retry =>
+  // {type:'retry', attempt, message, action, next}). Sid ausente no mapa = idle.
+  let r;
+  try {
+    r = await serveHttp('GET', '/session/status', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+  } catch (err) {
+    console.error('[chat] GET /session/status falhou:', err.message);
+    return chatErr(res, 502, 'falha no runtime do serve');
+  }
+  if (r.status !== 200 || !r.body || typeof r.body !== 'object') return chatUpstreamErr(res, r);
+  const entry = r.body[sid];
+  if (!entry || typeof entry !== 'object') return sendJson(res, 200, { status: 'idle' });
+  if (entry.type === 'busy') return sendJson(res, 200, { status: 'busy' });
+  if (entry.type === 'retry') {
+    const out = { status: 'retry' };
+    if (entry.attempt !== undefined) out.attempt = entry.attempt;
+    if (typeof entry.message === 'string') out.message = entry.message;
+    return sendJson(res, 200, out);
+  }
+  return sendJson(res, 200, { status: 'idle' });
+}
+
+// Dispatcher do prefixo /api/chat (chamado por handleApi antes das rotas
+// genéricas). Mapa de métodos explícito; health NUNCA cai no guard 503 (é o
+// endpoint que o FE usa para detectar serve down — contrato §1/§2).
+const CHAT_ROUTES = {
+  health: 'GET',
+  sessions: 'GET',
+  history: 'GET',
+  status: 'GET',
+  message: 'POST',
+  cancel: 'POST',
+  permission: 'POST',
+  question: 'POST',
+};
+
+async function handleChatApi(req, res, url, parts) {
+  const sub = parts.slice(2); // ex.: ['sessions'], ['message'], []
+  const route = sub.join('/');
+  if (route === 'health') {
+    if (req.method !== 'GET') return chatErr(res, 405, 'método não permitido');
+    return sendJson(res, 200, { serveUp, port: SERVE_PORT });
+  }
+  if (!serveUp) return sendJson(res, 503, { error: 'serve_down' });
+  if (sub.length !== 1 || !Object.prototype.hasOwnProperty.call(CHAT_ROUTES, route)) {
+    return chatErr(res, 404, 'rota não encontrada');
+  }
+  if (req.method !== CHAT_ROUTES[route]) return chatErr(res, 405, 'método não permitido');
+  try {
+    switch (route) {
+      case 'sessions':
+        return await chatSessions(req, res, url);
+      case 'history':
+        return await chatHistory(req, res, url);
+      case 'status':
+        return await chatStatus(req, res, url);
+      case 'message':
+        return await chatMessage(req, res);
+      case 'cancel':
+        return await chatCancel(req, res);
+      case 'permission':
+        return await chatPermission(req, res);
+      case 'question':
+        return await chatQuestion(req, res);
+      default:
+        return chatErr(res, 404, 'rota não encontrada');
+    }
+  } catch (err) {
+    console.error('[chat] erro interno em /api/chat/' + route + ':', err.message);
+    return chatErr(res, 500, 'erro interno');
+  }
+}
+
 // ---------- API ----------
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', 'agents', id?]
@@ -1453,6 +2153,12 @@ async function handleApi(req, res, url) {
     });
     return res.end();
   }
+
+  // ---------- rotas /api/chat (demanda chat-agentes) ----------
+  // Dispatcher próprio: parts[1] === 'chat' não colide com /api/agents (que usa
+  // parts[2] como id) nem com /api/model|/api/model-config. Contrato congelado
+  // — seção "Demanda chat-agentes" de docs/contrato-api.md.
+  if (parts[0] === 'api' && parts[1] === 'chat') return handleChatApi(req, res, url, parts);
 
   // ---------- rotas /api/model* (demanda model_toggle) ----------
   // Dispatch antes das rotas genéricas de /api/agents (parts.length coincide).
@@ -1708,6 +2414,12 @@ const AGENT_SYNC_MS = Number(process.env.AGENT_SYNC_MS) || 30000;
 const agentSyncTimer = setInterval(syncAutoAgents, AGENT_SYNC_MS);
 agentSyncTimer.unref();
 startSystemMetrics();
+// chat-agentes (§1): health do serve isolado + assinante SSE quando up.
+// Probe inicial não bloqueia o listen; ciclo a cada 15 s (timer unref — mesmo
+// padrão do agentSyncTimer; o server handle mantém o processo vivo).
+const chatHealthTimer = setInterval(chatHealthCycle, SERVE_HEALTH_MS);
+chatHealthTimer.unref();
+chatHealthCycle().catch(() => {});
 if (!process.argv.includes('--no-sim') && agents.size === 0) {
   startSimulator();
 }
@@ -1719,5 +2431,7 @@ server.listen(PORT, () => {
   console.log(`[model] probe=${MODEL_API_BASE} porta=${MODEL_PORT || '(sem porta)'} start=${MODEL_START_CMD ? 'override (MODEL_START_CMD)' : 'default (python em ' + MODEL_DIR + ')'}`);
   // Log do modo de configuração (demanda agent-model-config) — informativo.
   console.log(`[model-config] arquivo=${opencodeConfigFile()} listagem="${String(process.env.OPENCODE_MODELS_CMD || '').trim() || 'cmd /c opencode models'}"`);
+  // Log do runtime de chat (demanda chat-agentes) — informativo, sem segredos (AC-23).
+  console.log(`[chat] serve isolado: http://${SERVE_HOST}:${SERVE_PORT} (OPENCODE_SITE_PORT) script=scripts\\start-serve.ps1`);
   if (process.argv.includes('--no-sim')) console.log('Simulador desativado (--no-sim)');
 });

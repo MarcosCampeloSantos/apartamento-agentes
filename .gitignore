@@ -2,5 +2,9 @@
 data/
 *.log
 
+# runtime do opencode serve isolado (demanda chat-agentes): opencode.jsonc
+# com apiKey inline + auth.json — segredos locais, NUNCA commitar (AC-23).
+.opencode-site/
+
 # dependencias (projeto zero-dep, mas previne)
 node_modules/
