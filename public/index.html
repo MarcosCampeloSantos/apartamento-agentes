@@ -97,6 +97,11 @@
       }
     }
   </script>
+  <!-- Markdown vendorizado (demanda `chat-agentes`): script CLÁSSICO carregado
+       antes do módulo app.js — chat.js consome window.marked (marked.umd.js
+       18.4.4; precedente de vendorização local: Three.js via importmap; zero
+       CDN/rede). O renderer do chat é sanitizado por construção (sem innerHTML). -->
+  <script src="vendor/marked/marked.umd.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

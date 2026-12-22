@@ -1,4 +1,5 @@
 import { createScene } from './scene3d.js';
+import * as chat from './chat.js';
 
 const STATUS_PT = {
   working: 'trabalhando',
@@ -357,9 +358,7 @@ const numFmt = new Intl.NumberFormat('pt-BR');
 const costFmt = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
 let drawerAgentId = null;
-let drawerSig = '';
 let drawerLastFocus = null;
-const drawerOpenSteps = new Set();
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -374,10 +373,6 @@ function horaLocal(ts) {
   return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-function insightsSig(agent) {
-  try { return JSON.stringify(agent.insights || null); } catch { return ''; }
-}
-
 function currentAgent(id) {
   return list.find((a) => a.id === id) || null;
 }
@@ -385,337 +380,44 @@ function currentAgent(id) {
 function closeDrawer() {
   if (drawerAgentId === null) return;
   drawerAgentId = null;
-  drawerSig = '';
-  drawerOpenSteps.clear();
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
+  chat.close(); // timers/estado do chat param antes de limpar o DOM (spec §5.7)
   drawer.textContent = '';
   const restore = drawerLastFocus;
   drawerLastFocus = null;
   if (restore && document.contains(restore)) restore.focus();
 }
 
-// Prefixo de toda entrada do feed (contrato drawer-desc §1): "#N · <autor> ·
-// <hh:mm:ss>". Sem nome de autor (ex.: step sem originAgent em payload antigo)
-// degrada para "#N · <hh:mm:ss>" sem erro de console.
-function feedPrefix(num, author, ts) {
-  const hora = horaLocal(ts) || '—';
-  return '#' + num + (author ? ' · ' + author : '') + ' · ' + hora;
-}
-
-// Bloco de texto colapsável do feed (mesmo mecanismo do raciocínio — contrato
-// drawer-desc §1.4 estendido pela demanda drawer_chat): clamp visual de ~6
-// linhas quando o conteúdo excede + botão "expandir/recolher". O estado fica em
-// drawerOpenSteps com chave bloco+parte (...#thinking / ...#text) e é preservado
-// entre re-renders do syncDrawer; resetado em openDrawer/closeDrawer.
-// Texto vazio/ausente ⇒ nenhum bloco e nenhum botão órfão (retorna null).
-function collapsibleEl(parent, text, blockClass, key) {
-  const t = typeof text === 'string' ? text.trim() : '';
-  if (!t) return null;
-  const block = el('div', blockClass, t);
-  const btn = el('button', 'drawer-toggle', 'expandir');
-  btn.type = 'button';
-  if (drawerOpenSteps.has(key)) {
-    block.classList.add('open');
-    btn.textContent = 'recolher';
-  }
-  btn.addEventListener('click', () => {
-    const open = block.classList.toggle('open');
-    btn.textContent = open ? 'recolher' : 'expandir';
-    if (open) drawerOpenSteps.add(key);
-    else drawerOpenSteps.delete(key);
-  });
-  parent.appendChild(block);
-  parent.appendChild(btn);
-  return btn;
-}
-
-// Base ASC do feed unificado (contrato drawer_chat §1 D2 / spec §4.4): steps
-// (mensagens assistant) + events (task/user) ordenados por ts — mesma regra de
-// string da implementação atual (localeCompare); empate de ts é determinístico:
-// evento ANTES do step; mesma categoria preserva a ordem de chegada (sort estável).
-// #N = posição 1-based na base ASC retida. A janela (14 entradas) e a preservação
-// da tarefa são decidido pelo bridge — o FE só renderiza o que recebe. Entradas
-// malformadas (null/não-objeto, kind fora de {task,user}) são descartadas sem erro.
-function buildFeedBase(insights) {
-  if (!insights || typeof insights !== 'object') return [];
-  const merged = [];
-  if (Array.isArray(insights.steps)) {
-    for (const s of insights.steps) {
-      if (s && typeof s === 'object') merged.push({ kind: 'step', ref: s });
-    }
-  }
-  if (Array.isArray(insights.events)) {
-    for (const ev of insights.events) {
-      if (!ev || typeof ev !== 'object') continue;
-      if (ev.kind === 'task' || ev.kind === 'user') merged.push({ kind: ev.kind, ref: ev });
-    }
-  }
-  merged.sort((a, b) => {
-    const ta = String(a.ref.ts || '');
-    const tb = String(b.ref.ts || '');
-    if (ta !== tb) return ta.localeCompare(tb);
-    if (a.kind !== 'step' && b.kind === 'step') return -1; // empate: evento antes
-    if (a.kind === 'step' && b.kind !== 'step') return 1;
-    return 0; // mesma categoria: ordem de chegada preservada (sort estável)
-  });
-  return merged;
-}
-
-// Entrada do feed: step (mensagem assistant) — estrutura do bloco INALTERADA
-// (prefixo, raciocínio colapsável ≤600, chips de ferramentas, linha de tokens);
-// NOVO bloco .drawer-msg com a resposta do agente (steps[].text), omitido quando
-// vazio/ausente. Chave de âncora/estado: agentId#(id||ts) — fórmula drawer-desc.
-function renderStepEntry(step, agentId, num, originAgent) {
-  const wrap = el('div', 'drawer-step');
-  const stepKey = agentId + '#' + (step.id != null ? step.id : step.ts);
-  wrap.dataset.anchor = stepKey;
-  wrap.appendChild(el('div', 'drawer-step-time', feedPrefix(num, originAgent, step.ts)));
-
-  if (typeof step.thinking === 'string' && step.thinking.trim()) {
-    collapsibleEl(wrap, step.thinking, 'drawer-think drawer-collapsible', stepKey + '#thinking');
-  }
-  if (typeof step.text === 'string' && step.text.trim()) {
-    collapsibleEl(wrap, step.text, 'drawer-msg drawer-collapsible', stepKey + '#text');
-  }
-
-  const tools = Array.isArray(step.tools) ? step.tools : [];
-  if (tools.length) {
-    const toolsWrap = el('div', 'drawer-tools');
-    for (const tool of tools) {
-      const status = tool.status || 'ok';
-      const chip = el('span', 'drawer-tool tool-' + status, tool.name || '?');
-      chip.title = (tool.name || '?') + ': ' + status;
-      toolsWrap.appendChild(chip);
-    }
-    wrap.appendChild(toolsWrap);
-  }
-
-  const t = step.tokens || {};
-  wrap.appendChild(el('div', 'drawer-step-tokens',
-    'in ' + numFmt.format(t.input || 0) +
-    ' · out ' + numFmt.format(t.output || 0) +
-    ' · reason ' + numFmt.format(t.reasoning || 0)));
-  return wrap;
-}
-
-// Entrada do feed: tarefa recebida (events kind:'task', spec §6) — destaque
-// informativo --done (borda esquerda 2px + fundo sutil via CSS). Rótulo negrito
-// "Tarefa recebida de <from>"; from vazio degrada para "origem desconhecida"
-// (defensivo — o bridge já garante fallback). Texto da delegação com clamp +
-// expandir; quando vazio (origin sem descrição resolvível) só o rótulo.
-function renderTaskEntry(ev, agentId, num, originAgent) {
-  const wrap = el('div', 'drawer-step drawer-task');
-  const taskKey = agentId + '#' + (ev.id != null && ev.id !== '' ? ev.id : ev.ts);
-  wrap.dataset.anchor = taskKey;
-  wrap.appendChild(el('div', 'drawer-step-time', feedPrefix(num, originAgent, ev.ts)));
-  const from = typeof ev.from === 'string' && ev.from.trim() ? ev.from.trim() : 'origem desconhecida';
-  wrap.appendChild(el('div', 'drawer-task-label', 'Tarefa recebida de ' + from));
-  collapsibleEl(wrap, ev.text, 'drawer-task-text drawer-collapsible', taskKey + '#text');
-  return wrap;
-}
-
-// Entrada do feed: mensagem do usuário (events kind:'user', só card global —
-// spec §4.5). Prefixo com o rótulo fixo "Você" (no lugar do nome do agente);
-// texto neutro, sem acento cromático (o prefixo já identifica o autor).
-function renderUserEntry(ev, agentId, num) {
-  const wrap = el('div', 'drawer-step drawer-user');
-  const userKey = agentId + '#' + (ev.id != null && ev.id !== '' ? ev.id : ev.ts);
-  wrap.dataset.anchor = userKey;
-  wrap.appendChild(el('div', 'drawer-step-time', feedPrefix(num, 'Você', ev.ts)));
-  collapsibleEl(wrap, ev.text, 'drawer-user-text drawer-collapsible', userKey + '#text');
-  return wrap;
-}
-
-// Linha-resumo fixa (contrato drawer_chat §1 D3): FORA do .drawer-body (não
-// rola com o feed), exibida SOMENTE quando há evento task no payload. Texto
-// exato "Atribuído por <from> · <hh:mm:ss>"; degrada para "origem desconhecida".
-function buildAssignedLine(feed) {
-  const taskEv = feed.find((e) => e.kind === 'task');
-  if (!taskEv) return null;
-  const from = typeof taskEv.ref.from === 'string' && taskEv.ref.from.trim()
-    ? taskEv.ref.from.trim()
-    : 'origem desconhecida';
-  const line = el('div', 'drawer-assigned',
-    'Atribuído por ' + from + ' · ' + (horaLocal(taskEv.ref.ts) || '—'));
-  line.title = line.textContent; // tooltip nativo quando ellipsis truncar (from ≤120 chars)
-  return line;
-}
-
-// Seção "Conversa" (antes "Raciocínio" — arbitragem D1): feed unificado DESC
-// (topo = maior #). Numeração cronológica #1..#N pela posição na base ASC
-// (empates preservam a ordem da API + regra evento-antes-do-step); NÃO
-// renumerar por posição visual — os números saem do índice ASC e a ordem de
-// render é percorrida de trás para frente (contrato drawer-desc §1 intacto).
-function buildFeedSection(feed, agentId, originAgent) {
-  const section = el('section', 'drawer-section');
-  section.appendChild(el('h2', 'drawer-section-title', 'Conversa'));
-  if (!feed.length) {
-    section.appendChild(el('div', 'drawer-empty', 'Sem atividade nesta sessão'));
-  } else {
-    for (let i = feed.length - 1; i >= 0; i--) {
-      const entry = feed[i];
-      if (entry.kind === 'task') section.appendChild(renderTaskEntry(entry.ref, agentId, i + 1, originAgent));
-      else if (entry.kind === 'user') section.appendChild(renderUserEntry(entry.ref, agentId, i + 1));
-      else section.appendChild(renderStepEntry(entry.ref, agentId, i + 1, originAgent));
-    }
-  }
-  return section;
-}
-
-function buildTotalsSection(tokens) {
-  const totSection = el('section', 'drawer-section');
-  totSection.appendChild(el('h2', 'drawer-section-title', 'Totais da sessão'));
-  const grid = el('div', 'drawer-totals');
-  const detail = [
-    ['input', numFmt.format(tokens.input || 0)],
-    ['output', numFmt.format(tokens.output || 0)],
-    ['reasoning', numFmt.format(tokens.reasoning || 0)],
-    ['cache read', numFmt.format(tokens.cacheRead || 0)],
-    ['cache write', numFmt.format(tokens.cacheWrite || 0)],
-  ];
-  for (const [label, value] of detail) {
-    const line = el('div', 'drawer-total-line');
-    line.appendChild(el('span', 'drawer-total-label', label));
-    line.appendChild(el('span', 'drawer-total-value', value));
-    grid.appendChild(line);
-  }
-  const summary = [
-    ['total', numFmt.format(tokens.total || 0)],
-    ['custo', costFmt.format(tokens.cost || 0)],
-  ];
-  for (const [label, value] of summary) {
-    const line = el('div', 'drawer-total-line drawer-total-strong');
-    line.appendChild(el('span', 'drawer-total-label', label));
-    line.appendChild(el('span', 'drawer-total-value', value));
-    grid.appendChild(line);
-  }
-  totSection.appendChild(grid);
-  return totSection;
-}
-
-function renderDrawer(agent) {
-  const insights = agent.insights && typeof agent.insights === 'object' ? agent.insights : null;
-  const tokens = (insights && insights.tokens) || {};
-  // Base do feed unificado: ASC por ts (steps + events; empate ⇒ evento antes do
-  // step — buildFeedBase) — daí sai a numeração #1..#N; a exibição é invertida em
-  // buildFeedSection (topo = mais recente = #N, contrato drawer-desc §1).
-  const feed = buildFeedBase(insights);
-  // Agente de origem da sessão exibida (campo opcional novo; string já vem de
-  // nameFor no bridge). Ausente/vazio => prefixo do bloco degrada sem erro.
-  const originAgent = insights && typeof insights.originAgent === 'string'
-    ? insights.originAgent.trim()
-    : '';
-
-  drawer.textContent = '';
-
-  const head = el('div', 'drawer-head');
-  head.appendChild(el('div', 'drawer-emoji', agent.emoji || '🤖'));
-  const names = el('div', 'drawer-names');
-  names.appendChild(el('div', 'drawer-name', agent.name || 'Agente'));
-  if (agent.role) names.appendChild(el('div', 'drawer-role', agent.role));
-  head.appendChild(names);
-  const stCls = STATUS_PT[agent.status] ? agent.status : 'idle';
-  const chip = el('div', 'drawer-chip chip-' + stCls);
-  chip.appendChild(el('span', 'dot'));
-  chip.appendChild(el('span', null, STATUS_PT[agent.status] || stCls));
-  head.appendChild(chip);
-  const closeBtn = el('button', 'drawer-close', '✕');
-  closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', 'Fechar painel de conversa');
-  closeBtn.title = 'fechar (Esc)';
-  closeBtn.addEventListener('click', closeDrawer);
-  head.appendChild(closeBtn);
-  drawer.appendChild(head);
-
-  drawer.appendChild(el('div', 'drawer-title', (insights && insights.title) || 'Sem sessão ativa'));
-
-  // Linha-resumo fixa (D3): entre o título da sessão e o corpo — NÃO rola com o
-  // feed; some quando o payload deixa de ter evento task (re-render inteiro).
-  const assigned = buildAssignedLine(feed);
-  if (assigned) drawer.appendChild(assigned);
-
-  const body = el('div', 'drawer-body');
-  body.appendChild(buildTotalsSection(tokens));
-  body.appendChild(buildFeedSection(feed, agent.id, originAgent));
-  drawer.appendChild(body);
-
-  // Botão expandir/recolher oculto quando o bloco NÃO excede o clamp (só quando
-  // colapsado — bloco já aberto mantém o botão "recolher" sempre visível).
-  // Generalizado: vale para raciocínio, resposta do agente, texto da tarefa e
-  // mensagem do usuário (todos os pares bloco+botão .drawer-toggle).
-  for (const btn of drawer.querySelectorAll('.drawer-toggle')) {
-    const block = btn.previousElementSibling;
-    if (!block || !block.classList.contains('drawer-collapsible')) continue;
-    const isOpen = block.classList.contains('open');
-    btn.hidden = !isOpen && block.scrollHeight <= block.clientHeight + 2;
-  }
-}
-
+// ==================== Drawer chat (demanda `chat-agentes`) ====================
+// O feed "Conversa" antigo (insights.steps/events do bridge) foi substituído
+// INTEGRALMENTE por public/chat.js: o chat consome o evento proxyado `chat` no
+// /stream (contrato §3 — um único EventSource, registrado em connect()) e os
+// endpoints /api/chat/*. openDrawer injeta os formatters já existentes em app.js
+// (numFmt/costFmt/horaLocal — contrato §4, reuso sem duplicação); closeDrawer e
+// syncDrawer delegam ao módulo (estado/timers vivem lá — spec §5.7).
 function openDrawer(agent) {
   const cur = currentAgent(agent.id) || agent;
   drawerLastFocus = document.activeElement;
   drawerAgentId = cur.id;
-  drawerSig = insightsSig(cur);
-  drawerOpenSteps.clear();
-  renderDrawer(cur);
-  // Abrir/troca de card: render novo ⇒ topo (contrato drawer-desc §1.3d) —
-  // o bloco mais recente (#N) fica visível com scrollTop = 0.
-  const nb = drawer.querySelector('.drawer-body');
-  if (nb) nb.scrollTop = 0;
+  chat.open(drawer, cur, {
+    numFmt: (v) => numFmt.format(v),
+    costFmt: (v) => costFmt.format(v),
+    horaLocal,
+    onClose: closeDrawer,
+  });
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   const closeBtn = drawer.querySelector('.drawer-close');
   if (closeBtn) closeBtn.focus();
 }
 
-// Primeiro .drawer-step visível no viewport do container rolável: chave estável
-// (data-anchor = agentId#(id||ts)) + offsetTop — base da âncora de scroll.
-function drawerVisibleAnchor(body) {
-  const bodyTop = body.getBoundingClientRect().top;
-  for (const step of body.querySelectorAll('.drawer-step')) {
-    if (step.getBoundingClientRect().bottom > bodyTop) {
-      return { key: step.dataset.anchor, top: step.offsetTop };
-    }
-  }
-  return null;
-}
-
+// agent:update com o drawer aberto: atualização LEVE do header (avatar/nome/
+// papel). chat.syncAgent guarda contra troca de agente (o app nunca reusa o
+// mesmo drawer para dois agentes — card fecha/reabre; defesa fica no módulo).
 function syncDrawer(agent) {
   if (drawerAgentId === null || agent.id !== drawerAgentId) return;
-  const sig = insightsSig(agent);
-  if (sig === drawerSig) return;
-  drawerSig = sig;
-  const body = drawer.querySelector('.drawer-body');
-  const prevTop = body ? body.scrollTop : 0;
-  // (a) Usuário no topo: mantém 0 sem compensação — bloco novo nasce visível
-  // entrando em cima (feed natural), repaint instantâneo, sem animação.
-  const nearTop = !body || prevTop < 24;
-  // (b) Usuário no meio/fundo: registra o primeiro .drawer-step visível antes
-  // do render (chave + offsetTop) para compensar o delta depois.
-  const anchor = body && !nearTop ? drawerVisibleAnchor(body) : null;
-  renderDrawer(agent);
-  const nb = drawer.querySelector('.drawer-body');
-  if (!nb) return;
-  if (nearTop) {
-    nb.scrollTop = 0;
-    return;
-  }
-  if (anchor && anchor.key != null) {
-    let again = null;
-    for (const step of nb.querySelectorAll('.drawer-step')) {
-      if (step.dataset.anchor === anchor.key) { again = step; break; }
-    }
-    if (again) {
-      // Reencontrou o bloco: desloca o scrollTop para mantê-lo na mesma
-      // posição do viewport (deslocamento ≈ 0 px).
-      nb.scrollTop = prevTop + (again.offsetTop - anchor.top);
-      return;
-    }
-  }
-  // (c) Âncora descartada (bloco fora da janela de 12): mantém o scrollTop
-  // anterior com clamp ao novo scrollHeight (D2 do contrato drawer-desc).
-  nb.scrollTop = Math.max(0, Math.min(prevTop, nb.scrollHeight - nb.clientHeight));
+  chat.syncAgent(agent);
 }
 
 // ==================== Controle do Qwen4 (demanda model_toggle) ====================
@@ -2190,6 +1892,9 @@ function connect() {
   const es = new EventSource('/stream');
   es.onopen = () => {
     setConn(true, 'conectado');
+    // reconexão do fio => chat re-hidrata a conversa aberta (spec §6.9; guard
+    // interno: no-op com o drawer fechado)
+    chat.onReconnect();
     fetch('/api/agents')
       .then((r) => r.json())
       .then(rebuild)
@@ -2212,6 +1917,12 @@ function connect() {
     removeAgent(id);
   });
   es.addEventListener('system', onSystemEvent);
+  // Evento proxyado `chat` (contrato §3 da demanda chat-agentes): envelope
+  // {type:'chat', sessionID, agentId, data=evento cru do fio}. Único listener —
+  // o chat.js NÃO abre segundo EventSource (decisão D do contrato).
+  es.addEventListener('chat', (e) => {
+    try { chat.onEvent(JSON.parse(e.data)); } catch { /* envelope malformado */ }
+  });
 }
 
 function resize() {

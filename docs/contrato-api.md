@@ -511,3 +511,135 @@ e instância de site isolada (`PORT` ≥ 3123, `AGENTS_DATA_FILE` temp,
 `OPENCODE_AGENTS_DIR` temp). Guardas: config real (`opencode.jsonc`,
 `agents/*.md`) com hash verificado antes/depois; produção (3000) e engine
 (8080) intocados; portas de teste livres ao fim.
+
+## Demanda chat-agentes (2026-12-22)
+
+Chat com os agentes do site via runtime dedicado (`opencode serve` 1.18.18 em
+`http://127.0.0.1:4096`, instância isolada por XDG em `<repo>\.opencode-site\`).
+Contrato de implementação congelado pelo TL em 2026-12-22 (cópia:
+`Temp\opencode\chat-agentes\contrato-chat-agentes.md`). Prefixo `/api/chat/`,
+JSON; erros: `503 {error:'serve_down'}` (todas as rotas menos `health`) ·
+`404` sessão/permissão/pergunta desconhecida · `409 {error:'busy'}` · `400`
+validação (PT-BR) · `502 {error:'falha no runtime do serve'}` para falha
+inesperada do upstream (loga só status/`_tag`, nunca corpo com conteúdo).
+
+### 1. Runtime e script (`scripts/start-serve.ps1`)
+
+- **DESVIO de nomenclatura registrado**: o contrato de implementação citava
+  `scripts/start-site.ps1` "(novOS)", mas esse arquivo já existe desde a demanda
+  model_toggle (starter do site). O script do runtime de chat foi criado como
+  **`scripts/start-serve.ps1`** (mesmos padrões da casa: PS 5.1, ASCII, spawn
+  WMI `Win32_Process.Create` + `wscript.exe //B`, logs + PID).
+- `param -Action Start|Stop|Status` + env **`OPENCODE_SITE_PORT`** (default
+  4096). Start é idempotente: shutdown escopado à porta (PID salvo + listeners
+  vivos) → sync de defs/config → spawn → readiness `/global/health` ≤ 15 s.
+- Sync (fonte → destino): `~\.config\opencode\agents\*.md` +
+  `opencode.jsonc` + `package*.json` → `.opencode-site\config\opencode\`;
+  `~\.local\share\opencode\auth.json` → `.opencode-site\data\opencode\`.
+  Layout validado empiricamente nos probes da demanda (impl-probe3/4/5).
+- PID: `.opencode-site\serve.pid` (porta default) ou `serve-<porta>.pid`.
+  Segredos (`auth.json`, apiKey inline no jsonc) só在那 pasta, que está no
+  `.gitignore` (AC-23) — nada de segredo em log/resposta.
+- **server.js**: probe `/global/health` a cada 15 s (+ probe no boot, sem
+  bloquear o listen); 3 falhas consecutivas ⇒ `serveDown` e laço de restart
+  single-flight com backoff `[5s, 10s, 20s, 30s, 30s]` (máx. 5 tentativas)
+  reacionando o script; esgotado ⇒ logs warn e estado `serveDown` até
+  intervenção manual. `POST /api/chat/message` via `node:http` **sem timeout**
+  (turno de modelo pode levar minutos); demais chamadas de controle com 10 s.
+
+### 2. Endpoints (§2 do contrato de implementação — shapes congelados)
+
+- `GET /api/chat/health` → `200 {serveUp:boolean, port:number}` — **nunca 503**
+  (é o endpoint que o FE usa para detectar serve down).
+- `GET /api/chat/sessions?agent=<id>` → `200 {sessions:[Session]}` — top-level
+  (`parentID` vazio), mais recentes primeiro (o `/session` já vem por
+  `time.updated desc`). `agent` opcional (default: todos os agentes do site);
+  aceita defId **ou uuid do card** (resolvido pelo BE — ver AJUSTE ao fim da
+  §2); com `agent` desconhecido (nem defId nem uuid de card com def) ⇒ `400`.
+- `GET /api/chat/history?sessionId=&limit=50&before=` → `200
+  {messages:[{info,parts}], pending:{permissions:[],questions:[]}, hasMore}`.
+  `messages` em ordem ASC (shape nativo do serve). `pending` = estado ATUAL via
+  legados `GET /api/session/{sid}/permission|question` (`body.data`), nunca
+  replay de eventos (D2). `hasMore` heurístico (`messages.length >= limit`).
+  `before` é **pass-through**: formato do cursor não documentado no spec 1.18.18
+  (id de mensagem, epoch ms e ISO todos → 400 medido); FE v1 não pagina
+  retroativo — sem impacto.
+- `POST /api/chat/message` `{agentId, sessionId?, text, messageID?}` → `200
+  {sessionId, messageId}`. Valida `agentId` ∈ defs do site **ou uuid do card**
+  (resolvido pelo BE — ver AJUSTE ao fim da §2) e `text` não vazio
+  (400 PT-BR). Sem `sessionId`: resolve a última sessão top-level do agente e a
+  cria (`POST /session?directory=<repo>` `{agent, title:'Chat <agentId>'}` —
+  R3.1/Q3). `messageID` do cliente (D4) ou gerado `msg_<uuid>`. **Detalhe
+  interno (registrado)**: o BE envia `agent:<agentId>` no corpo do
+  `POST /session/{sid}/message` do serve — sem isso o runtime processa o turno
+  com `'build'` e SOBRESCREVE `session.agent` (medido nos probes repro3/4/5).
+  Shape do FE inalterado. Ocupada ⇒ fila nativa do runtime (medido); o `409
+  busy` só aparece com `SessionBusyError`.
+- `POST /api/chat/cancel` `{sessionId}` → `200 {ok:true}` — via
+  `POST /session/{sid}/abort` (200 `true` mesmo ocioso, medido). Ointerrupt
+  legado do contrato **não foi necessário** e não é chamado.
+- `POST /api/chat/permission` `{sessionId, requestID, reply, message?}` →
+  `200 {ok:true}` — proxy `POST /api/session/{sid}/permission/{rid}/reply`.
+  Enum validado contra serve vivo (§5.1): **`once|always|reject`** (fora ⇒ 400;
+  rid inexistente ⇒ 404 `permissão não encontrada`).
+- `POST /api/chat/question` `{requestID, answers?, reject?}` → `200 {ok:true}`
+  — `reject:true` ⇒ `POST /question/{rid}/reject`; senão `answers` obrigatório,
+  validado como matriz não-vazia de strings (`string[][]`, schema do serve;
+  fora ⇒ 400). 404 ⇒ `pergunta não encontrada`.
+- `GET /api/chat/status?sessionId=` → `200 {status:'idle'|'busy'|'retry',
+  attempt?, message?}` — derivado do mapa GLOBAL `GET /session/status`
+  (`{sid:{type:...}}`; sid ausente no mapa ⇒ `idle`; retry traz `attempt` e
+  `message` quando o serve os preenche).
+
+> **AJUSTE DE CONTRATO (demanda chat-agentes — retrabalho ciclo 1, QA bug #1,
+> 2026-12-22; decisão roteada pelo Tech Lead: shim no BE):** o FE abre o drawer
+> com o `id` do card (`app.js openDrawer` → `chat.js agentIn.id`) — uuid nos
+> auto-agentes — e o envia em `?agent=` (sessions) e `agentId` (message), mas o
+> runtime isolado trabalha com o `defId` da def (`session.agent`). O BE passa a
+> aceitar as DUAS formas nesses dois endpoints: `resolveSiteAgentId` (server.js)
+> resolve uuid→defId pelo registro de agentes (auto-cards têm `defId` +
+> `auto=true`); defId direto permanece válido (retrocompat). Card manual (sem
+> `defId`) não tem def a executar ⇒ continua `400 {error:'agente desconhecido:
+> <recebido>'}` (mesma mensagem/status de antes). Shapes de RESPOSTA inalterados
+> (`Session.agent` devolvido continua sendo o defId nativo do runtime — o FE
+> casa sessões por `id`). Demais endpoints (history/cancel/permission/question/
+> status/health) não recebem identidade de agente — inalterados.
+
+### 3. Evento `chat` no `/stream` (§3 — envelope congelado)
+
+`{type:'chat', sessionID, agentId, data}` — `data` é o evento COMPLETO do serve
+(`{id, type, properties}`); o `type` SSE **não leva sufixo de versão** (o DB
+versiona, o fio de eventos não — medido nos probes). BE mantém UM único
+assinante do `GET /event` do serve (reconexão com backoff 1 s→10 s; pausa com
+serve down, religa no health cycle) e **filtra pelos agentes do site** (cache
+`sid→agentId` TTL 30 s + Set de sessões conhecidas): sessões internas do
+runtime (title/summary/compaction) e de fora não vazam. `agentId` pode ser
+`null` para sessão do site ainda não atribuída no cache. Priming do cache:
+listagens, criação via `message`, `session.created` e 1ª mensagem do
+`history`. Dedupe/ordenação no FE por `(messageID, partID)` e `data.id` (D4);
+hidratação via `history` + `pending` (F5) — sem fila de eventos no BE.
+
+### 4. bridge.js — dual-read (§1)
+
+Além do DB principal (`~\.local\share\opencode\opencode.db`), abre
+`DatabaseSync` readOnly de `.opencode-site\data\opencode\opencode.db` **quando
+o arquivo existir**. União por agente (`byAgent`): vence o card da fonte com a
+atividade mais recente (MAX de `time_updated` entre sessões e parts do agente;
+empate/ambas-vazias ⇒ principal). fonte `global` (tech-lead) permanece SÓ no
+DB principal (R1). Stats: `sessionCount` soma os dois DBs; `peakTokens` máximo.
+Sem o DB do site, comportamento idêntico ao anterior. Abre/fecha por tick
+(custo medido — loop ~3 s preservado). Exportados p/ teste isolado:
+`SITE_DB`, `latestActivity`, `pickByAgent`, `mergeAgentStats`.
+
+### 5. Envs e QA
+
+| Env | Default | Uso |
+|---|---|---|
+| `OPENCODE_SITE_PORT` | `4096` | porta do serve isolado (server.js + start-serve.ps1) |
+| `SERVE_SITE_DIR` | `<repo>\.opencode-site` | override do dir XDG do runtime (QA ⇒ temp isolado) |
+
+Mantidas: `PORT`, `AGENTS_DATA_FILE`, `SITE_DIR`, `MODEL_*`, `OPENCODE_*`.
+QA: instância de site com `PORT` ≥ 3123 + `AGENTS_DATA_FILE` temp +
+`SERVE_SITE_DIR` temp + `OPENCODE_SITE_PORT` ≥ 3124 — produção (3000/4096),
+engine (8080) e dir default do runtime intocados; limpeza obrigatória
+(`start-serve.ps1 -Action Stop` +taskkill + portas livres) ao final.
