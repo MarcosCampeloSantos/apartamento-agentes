@@ -601,9 +601,22 @@ function applyWaiting(db, info, sessionId, current) {
   return next;
 }
 
-// ---------- insights (raciocínio + tokens) ----------
-const INSIGHT_MAX_STEPS = 12;
-const INSIGHT_MAX_THINKING = 600;
+// ---------- insights (raciocínio + tokens + feed de conversa) ----------
+const INSIGHT_MAX_THINKING = 600; // INALTERADO (contrato drawer-desc)
+// Demanda drawer_chat — janela unificada (contrato TL D2): feed steps+events
+// retém INSIGHT_WINDOW entradas; a entrada task é SEMPRE preservada (ocupa 1
+// slot; as demais preenchem as INSIGHT_WINDOW-1 mais recentes). O SELECT de
+// mensagens cobre ambos os papéis com margem (INSIGHT_MSG_FETCH) porque msg
+// user sem parts text é omitida (spec §4.5) e poderia ocupar slot da janela.
+const INSIGHT_WINDOW = 14;
+const INSIGHT_MSG_FETCH = 16;
+const INSIGHT_MAX_TEXT = 800; // steps[].text E events[kind='user'].text (spec §2)
+const INSIGHT_MAX_TASK_TEXT = 1200; // events[kind='task'].text (spec §2/§4.3)
+const INSIGHT_MAX_FROM = 120; // events[kind='task'].from — nome de quem atribuiu
+// Fallback §4.2: pai presente mas irresolvível (sessão sumida/agent vazio/erro
+// de leitura) — a entrada da tarefa CONTINUA exibida ("quem" degrada, "o quê"
+// e "quando" não dependem disso).
+const ORIGIN_UNKNOWN = 'origem desconhecida';
 
 function num(v) {
   const n = Number(v);
@@ -629,24 +642,182 @@ function toolStatusOf(d, hasFinish) {
   return hasFinish ? 'ok' : 'running';
 }
 
-// Constrói o campo `insights` de uma sessão: totais da linha da sessão +
-// até INSIGHT_MAX_STEPS mensagens assistant mais recentes (ordem cronológica).
-function buildInsights(db, sessionId) {
+// ---------- feed de conversa (demanda drawer_chat, spec §4.2/§4.3) ----------
+// Memoização da resolução do evento `task` (rework ciclo 1 — desempenho, critério
+// 16): a resolução (§4.2/§4.3) é IMUTÁVEL após o commit da mensagem — callID,
+// prompt/description da part task do pai, origin, from (agent do pai) e ts de
+// spawn (time_created da filha) não mudam depois. Medido no DB real: a query da
+// part task do pai custa ~73 ms/execução varrendo as ~5176 parts da sessão pai
+// (a mais pesada) × cards de subagente POR TICK (+151% no tick vs baseline) — a
+// cláusula de cache incremental da spec §5 ("extrair sem degradar o tick") é
+// exatamente este caso. Map chaveado pelo id da sessão de exibição → evento
+// resolvido completo OU null (sem task) — null também cacheado (medido: parts
+// task em running/pending JÁ trazem state.metadata.sessionId — 1/1 no DB real —
+// e 0/44 filhas ficam sem resolução; o cache não congela janela transitória).
+// Sem TTL/invalidação (imutável); cap FIFO simples para uso de memória trivial.
+// SOMENTE o evento task é memoizado — as queries mutáveis (steps/text, msgs
+// user do global, tokens, status, stats) continuam por tick. Shape/regras
+// visíveis inalterados (comportamento idêntico, só custo).
+const TASK_CACHE_MAX = 200;
+const taskEventCache = new Map(); // sessionId de exibição -> evento task | null
+
+function rememberTaskEvent(sessionId, ev) {
+  taskEventCache.set(sessionId, ev);
+  // Cap FIFO: Map preserva ordem de inserção — remove as mais antigas além do cap.
+  while (taskEventCache.size > TASK_CACHE_MAX) {
+    const oldest = taskEventCache.keys().next().value;
+    taskEventCache.delete(oldest);
+  }
+}
+
+// Concatena as parts `text` de uma mensagem (join '\n\n') e devolve o resultado
+// trimado — '' quando não há part text com conteúdo não-whitespace. Usado em
+// steps[].text (parts text da própria mensagem assistant) e no fallback da
+// descrição da tarefa (1ª msg user da filha). O clamp por campo é do chamador.
+function textPartsOf(raws) {
+  let out = '';
+  for (const raw of raws || []) {
+    let d;
+    try {
+      d = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (d && d.type === 'text' && typeof d.text === 'string') out += (out ? '\n\n' : '') + d.text;
+  }
+  return out.trim();
+}
+
+// §4.2 — quem atribuiu a tarefa: agente da sessão pai → nome de exibição.
+// parent.agent ∈ GLOBAL_ORIGIN_AGENTS (build/plan/tech-lead) ⇒ 'Tech Lead'
+// (no site essas sessões ficam atrás do card Tech Lead — é o nome que o
+// usuário vê; medido no DB real: 40/40 filhas têm pai build). Senão
+// nameFor(agenteDoPai) (ex.: front-end → 'Front-end'). Irrecuperável (linha
+// do pai ausente, agent vazio ou erro de leitura) ⇒ ORIGIN_UNKNOWN.
+// Consulta read-only extra — roda SOMENTE quando há parent_id (gate).
+function resolveTaskFrom(db, parentId) {
+  let from = ORIGIN_UNKNOWN;
+  try {
+    const row = db.prepare('SELECT agent FROM session WHERE id = ?').get(parentId);
+    const agent = row && typeof row.agent === 'string' ? row.agent.trim() : '';
+    if (agent) from = GLOBAL_ORIGIN_AGENTS.includes(agent) ? 'Tech Lead' : nameFor(agent);
+  } catch {
+    // erro de leitura no meio da resolução — cai no fallback
+  }
+  return String(from).slice(0, INSIGHT_MAX_FROM);
+}
+
+// §4.3 (1) — part `task` DO PAI que originou a sessão de exibição: a mais
+// recente cuja state.metadata.sessionId == id da sessão filha (mesma cadeia
+// canônica do §2b/§1.2 do bridge; medido 40/40 no DB real). Aceita o shape
+// alternativo tool.name='task' (mesma detecção canônica de findRunningTaskRow).
+// null quando nada resolve (o chamador cai no fallback §4.3 (2)).
+function findSpawningTaskPart(db, parentId, childId) {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT data FROM part
+         WHERE session_id = ?
+           AND json_extract(data, '$.type') = 'tool'
+           AND (json_extract(data, '$.tool') = 'task' OR json_extract(data, '$.tool.name') = 'task')
+         ORDER BY time_created DESC, id DESC`
+      )
+      .all(parentId);
+    for (const row of rows) {
+      let d;
+      try {
+        d = JSON.parse(row.data);
+      } catch {
+        continue;
+      }
+      const st = d && d.state;
+      const msid = st && st.metadata && typeof st.metadata.sessionId === 'string' ? st.metadata.sessionId.trim() : '';
+      if (msid && msid === childId) return d;
+    }
+  } catch {
+    // erro de leitura — sem part task neste tick (o próximo tenta de novo)
+  }
+  return null;
+}
+
+// §4.3 — descrição da tarefa a partir da part task do pai: state.input.prompt,
+// fallback state.input.description (ambos observados no DB real — prompt
+// completo + description curta). '' quando nenhum dos dois tem conteúdo.
+function taskInputText(taskData) {
+  const st = taskData && taskData.state;
+  const inp = st && st.input && typeof st.input === 'object' ? st.input : {};
+  const prompt = typeof inp.prompt === 'string' && inp.prompt.trim() ? inp.prompt : '';
+  if (prompt) return prompt;
+  return typeof inp.description === 'string' ? inp.description : '';
+}
+
+// §4.3 (2) — fallback da descrição: 1ª mensagem user DA PRÓPRIA sessão de
+// exibição (parts text concatenadas). Query extra condicionada: só roda
+// quando a part task do pai NÃO resolveu (não observado no DB real — medido
+// 40/40 resolvem; puramente defensivo, spec §5). '' sem mensagem/texto.
+function firstUserTextOf(db, sessionId) {
+  try {
+    const m = db
+      .prepare(
+        `SELECT id FROM message
+         WHERE session_id = ? AND json_extract(data, '$.role') = 'user'
+         ORDER BY time_created ASC, id ASC LIMIT 1`
+      )
+      .get(sessionId);
+    if (!m) return '';
+    const parts = db.prepare('SELECT data FROM part WHERE message_id = ? ORDER BY time_created ASC, id ASC').all(m.id);
+    return textPartsOf(parts.map((p) => p.data));
+  } catch {
+    return '';
+  }
+}
+
+// Ordem do feed unificado (contrato D2): ASC por ts (comparação de string —
+// ts ISO ordena cronologicamente); empate de ts ⇒ evento ANTES do step
+// (determinística); empates mesmo tipo preservam a ordem de chegada (sort estável).
+function feedOrderCmp(a, b) {
+  const c = String(a.entry.ts).localeCompare(String(b.entry.ts));
+  if (c !== 0) return c;
+  if (a.kind === b.kind) return 0;
+  return a.kind === 'event' ? -1 : 1;
+}
+
+// Constrói o campo `insights` de uma sessão: totais da linha da sessão + feed
+// de conversa (demanda drawer_chat). Steps = mensagens assistant mais recentes
+// (shape atual + campo opcional `text`); events (opcional, ASC por ts) =
+// entrada `task` (quando a sessão de exibição tem parent_id — gate pela coluna
+// já presente no SELECT da sessão, zero queries no gate) + mensagens user
+// (SOMENTE fonte global — opts.userEvents; spec §4.5: em cards de subagente a
+// única msg user é o próprio prompt de delegação, já representado pela task).
+// Janela unificada (contrato D2): merge steps+events ASC por ts, retém
+// INSIGHT_WINDOW entradas; task SEMPRE preservada (1 slot + as INSIGHT_WINDOW-1
+// mais recentes). Consequência aceita e documentada (D2): no card global a
+// janela de steps pode ter <12 blocos quando o usuário tem turns recentes.
+// opts.userEvents: true apenas para src.kind === 'global' (chamado em tick()).
+// Erros de leitura seguem o padrão do bridge: catch ⇒ campo ausente neste
+// tick, o próximo tenta de novo.
+function buildInsights(db, sessionId, opts) {
+  const userEvents = !!(opts && opts.userEvents);
+  // parent_id + time_created entram no SELECT já existente (colunas da própria
+  // linha da sessão — zero queries extras; spec §5 / §2b).
   const s = db
     .prepare(
-      `SELECT title, agent, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost
+      `SELECT title, agent, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost, parent_id, time_created
        FROM session WHERE id = ?`
     )
     .get(sessionId);
   if (!s) return null;
 
+  // Janela unificada (contrato D2): ambos os papéis, LIMIT INSIGHT_MSG_FETCH
+  // DESC (margem — msg user sem parts text é omitida da saída e poderia
+  // ocupar um slot da janela de 14).
   const msgs = db
     .prepare(
       `SELECT id, time_created, data FROM message
-       WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant'
-       ORDER BY time_created DESC LIMIT ?`
+       WHERE session_id = ? AND json_extract(data, '$.role') IN ('assistant', 'user')
+       ORDER BY time_created DESC, id DESC LIMIT ?`
     )
-    .all(sessionId, INSIGHT_MAX_STEPS);
+    .all(sessionId, INSIGHT_MSG_FETCH);
   msgs.reverse(); // mais antiga primeiro
 
   const byMsg = new Map();
@@ -670,10 +841,30 @@ function buildInsights(db, sessionId) {
   }
 
   const steps = [];
+  const events = [];
   for (const m of msgs) {
+    let md = null;
+    try {
+      md = JSON.parse(m.data);
+    } catch {
+      md = null; // data ilegível — role desconhecido; só tokens zerados abaixo se assistant
+    }
+    const role = md && typeof md.role === 'string' ? md.role : '';
+    if (role === 'user') {
+      // kind:'user' — SOMENTE fonte global (userEvents). Msg user sem parts
+      // text não-vazias (ex.: só compaction) ⇒ entrada omitida (spec §4.5).
+      if (!userEvents) continue;
+      const utext = textPartsOf(byMsg.get(m.id)).slice(0, INSIGHT_MAX_TEXT);
+      if (!utext) continue;
+      events.push({ kind: 'user', id: m.id, ts: isoFromMs(m.time_created), text: utext });
+      continue;
+    }
+    // role === 'assistant' (ou role ausente/ilegível — mantém o comportamento
+    // antigo: a mensagem entra como step com tokens zerados).
     let thinking = '';
     let hasFinish = false;
     const toolRaw = [];
+    const textRaw = [];
     for (const raw of byMsg.get(m.id) || []) {
       let d;
       try {
@@ -682,29 +873,99 @@ function buildInsights(db, sessionId) {
         continue;
       }
       if (d.type === 'reasoning' && typeof d.text === 'string') thinking += d.text;
+      else if (d.type === 'text' && typeof d.text === 'string') textRaw.push(d.text);
       else if (d.type === 'tool') toolRaw.push(d);
       else if (d.type === 'step-finish') hasFinish = true;
     }
     let mt = { input: 0, output: 0, reasoning: 0 };
-    try {
-      const t = JSON.parse(m.data).tokens || {};
+    if (md) {
+      const t = md.tokens || {};
       mt = { input: num(t.input), output: num(t.output), reasoning: num(t.reasoning) };
-    } catch {
-      // message.data ilegível — tokens zerados
     }
-    steps.push({
+    // text da resposta (spec §4/§3): concat das parts text com '\n\n', clamp
+    // INSIGHT_MAX_TEXT; '' / ausente quando a mensagem não tem part text com
+    // conteúdo não-whitespace (contrato: retrocompat — FE omite o bloco).
+    const stext = textRaw.join('\n\n').trim();
+    const step = {
       id: m.id,
       ts: isoFromMs(m.time_created),
       thinking: thinking.slice(0, INSIGHT_MAX_THINKING),
       tools: toolRaw.map((d) => ({ name: toolNameOf(d), status: toolStatusOf(d, hasFinish) })),
       tokens: mt,
-    });
+    };
+    if (stext) step.text = stext.slice(0, INSIGHT_MAX_TEXT);
+    steps.push(step);
   }
+
+  // kind:'task' — gate por session.parent_id (coluna do SELECT da sessão;
+  // zero queries no gate). ts = time_created da sessão de exibição (spawn);
+  // id = task:<callID> da part task do pai (fallback task:<sessionId>);
+  // from/text/origin pela cadeia §4.2/§4.3 (helpers acima).
+  // Memoizado por sessão de exibição (taskEventCache — bloco acima): dados
+  // imutáveis ⇒ resolve uma única vez; acerto ⇒ zero queries da cadeia
+  // (§4.2/§4.3). "Sem task" = gate do parent_id (zero queries, nada a
+  // memoizar); o get tolera null defensivo. Queries mutáveis (msgs/steps/
+  // tokens/user-event) NÃO passam pelo cache — continuam por tick.
+  const parentId = typeof s.parent_id === 'string' ? s.parent_id.trim() : '';
+  if (parentId) {
+    let ev;
+    if (taskEventCache.has(sessionId)) {
+      ev = taskEventCache.get(sessionId);
+    } else {
+      const taskPart = findSpawningTaskPart(db, parentId, sessionId);
+      let text = '';
+      let origin = '';
+      if (taskPart) {
+        text = taskInputText(taskPart); // input.prompt, fallback input.description
+        if (text.trim()) origin = 'delegacao';
+      }
+      if (!origin) {
+        // Fallback §4.3 (2) — query condicionada: só quando a part task do pai
+        // não resolveu (não observado no DB real; 40/40 resolvem).
+        text = firstUserTextOf(db, sessionId);
+        if (text.trim()) origin = 'inicio';
+      }
+      const callID = taskPart && typeof taskPart.callID === 'string' ? taskPart.callID.trim() : '';
+      ev = {
+        kind: 'task',
+        id: callID ? 'task:' + callID : 'task:' + sessionId,
+        ts: isoFromMs(s.time_created),
+        from: resolveTaskFrom(db, parentId),
+      };
+      // origin só quando há descrição de procedência (delegacao/inicio); sem
+      // descrição resolvível text='' e origin omitido (a entrada permanece —
+      // rótulo "Tarefa recebida de <from>" sem bloco de texto, spec §4.3/§6).
+      if (origin) ev.origin = origin;
+      ev.text = text.trim().slice(0, INSIGHT_MAX_TASK_TEXT);
+      rememberTaskEvent(sessionId, ev);
+    }
+    if (ev) events.push(ev);
+  }
+
+  // Janela unificada: merge ASC por ts (feedOrderCmp); task sempre preservada
+  // — ocupa 1 slot, as demais preenchem as INSIGHT_WINDOW-1 mais recentes
+  // (spec §4.4: sem a regra a tarefa sumiria do feed nas sessões ocupadas —
+  // medido p90 59 msgs assistant/sessão).
+  const merged = [];
+  for (const st of steps) merged.push({ kind: 'step', entry: st });
+  for (const ev of events) merged.push({ kind: 'event', entry: ev });
+  merged.sort(feedOrderCmp);
+  let kept = merged;
+  if (merged.length > INSIGHT_WINDOW) {
+    const taskEntry = merged.find((x) => x.kind === 'event' && x.entry.kind === 'task');
+    const rest = taskEntry ? merged.filter((x) => x !== taskEntry) : merged;
+    const recent = rest.slice(Math.max(0, rest.length - (taskEntry ? INSIGHT_WINDOW - 1 : INSIGHT_WINDOW)));
+    kept = taskEntry ? recent.concat([taskEntry]) : recent;
+    kept.sort(feedOrderCmp); // task volta à posição cronológica (#1 estrutural)
+  }
+  const keptSteps = [];
+  const keptEvents = [];
+  for (const x of kept) (x.kind === 'step' ? keptSteps : keptEvents).push(x.entry);
 
   const input = num(s.tokens_input);
   const output = num(s.tokens_output);
   const reasoning = num(s.tokens_reasoning);
-  return {
+  const insights = {
     sessionId,
     title: s.title || '',
     // Nome de exibição do agente da sessão de origem (contrato §2): no card
@@ -720,8 +981,12 @@ function buildInsights(db, sessionId) {
       total: input + output + reasoning,
       cost: Number.isFinite(Number(s.cost)) ? Number(s.cost) : 0,
     },
-    steps,
+    steps: keptSteps,
   };
+  // events: campo opcional — presente somente quando há entradas (ASC por
+  // ts). Payload antigo (sem events/text) renderiza exatamente como hoje.
+  if (keptEvents.length) insights.events = keptEvents;
+  return insights;
 }
 
 // ---------- stats por agente (contrato §3 da demanda ux-status-agentes) ----------
@@ -841,12 +1106,18 @@ function agentState(db, agentId) {
 
 const cache = new Map();
 
-// Assinatura dos insights: muda quando há atividade real (novo step ou tokens novos),
-// evitando PATCH supérfluo sem bloquear updates legítimos.
+// Assinatura dos insights: muda quando há atividade real (novo step, tokens
+// novos ou evento novo — spec §4.6 / contrato drawer_chat): último step id |
+// total de tokens | ids dos events (join ','). Cobre: novo step (id novo),
+// novos tokens, entrada de tarefa surgindo (id estável task:<callID>) e nova
+// msg do usuário (id = messageId). Conteúdo estável (ids + tokens invariants)
+// ⇒ chave igual ⇒ zero PATCH supérfluo. statsSig / waitingFor na chave geral
+// do push() ficam INTACTOS (fora desta função).
 function insightsSig(insights) {
   if (!insights) return '';
   const last = insights.steps.length ? insights.steps[insights.steps.length - 1].id : '';
-  return last + '|' + insights.tokens.total;
+  const evIds = Array.isArray(insights.events) ? insights.events.map((e) => e.id).join(',') : '';
+  return last + '|' + insights.tokens.total + '|' + evIds;
 }
 
 // Assinatura dos stats (contrato §3): os 3 campos DEVEM participar da chave de
@@ -908,7 +1179,10 @@ async function tick() {
     for (const src of sources) {
       const res = src.kind === 'byAgent' ? agentState(db, src.agent) : globalState(db);
       if (!res) continue;
-      const insights = res.state && res.sessionId ? buildInsights(db, res.sessionId) : null;
+      // userEvents somente para fonte global (spec §4.5 — cards de subagente
+      // nunca trazem entradas "Você"; a única msg user da filha é o prompt de
+      // delegação, já representado pela entrada task).
+      const insights = res.state && res.sessionId ? buildInsights(db, res.sessionId, { userEvents: src.kind === 'global' }) : null;
       const stats = buildAgentStats(db, originAgentsOf(src));
       await push(src.site, res.state, insights, stats);
     }
@@ -945,5 +1219,17 @@ module.exports = {
   findLivingChildSession,
   childLastActivity,
   hasLivingChild,
+  // Demanda drawer_chat (testáveis isoladamente — feed de conversa):
+  insightsSig,
+  feedOrderCmp,
+  textPartsOf,
+  resolveTaskFrom,
+  findSpawningTaskPart,
+  taskInputText,
+  firstUserTextOf,
+  // rework ciclo 1 (memoização do evento task — ver bloco do cache):
+  taskEventCache,
+  rememberTaskEvent,
+  TASK_CACHE_MAX,
   DB,
 };

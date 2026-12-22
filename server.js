@@ -62,12 +62,25 @@ function saveAgents() {
 
 // ---------- helpers ----------
 // Sanitização do campo opcional `insights` (contrato BE/FE acordado na tarefa).
-// Valida shape, trunca steps > 12 e thinking > 600 chars, descarta se inválido
-// ou se exceder ~64 KB. Retorna undefined quando o campo deve ser omitido.
+// Valida shape, trunca steps > INSIGHTS_MAX_STEPS e thinking > 600 chars,
+// descarta se inválido ou se exceder ~64 KB. Retorna undefined quando o campo
+// deve ser omitido. Demanda drawer_chat: passos da janela unificada (14 —
+// contrato D2) + campos novos opcionais `steps[].text` (≤800) e `events[]`
+// (task ≤1200 / user ≤800) com whitelist/clamps; evento malformado ⇒ descarta
+// o evento; array malformado ⇒ omite `events` (feed segue com steps).
 const INSIGHTS_MAX_BYTES = 64 * 1024;
-const INSIGHTS_MAX_STEPS = 12;
+// Janela unificada de 14 entradas (contrato drawer_chat D2): steps podem
+// chegar a 14 quando não há eventos na janela; slices defensivos mantêm o
+// teto. Payload antigo (12 steps) atravessa inalterado (retrocompat).
+const INSIGHTS_MAX_STEPS = 14;
 const INSIGHTS_MAX_THINKING = 600;
 const INSIGHTS_TOOL_STATUS = new Set(['ok', 'error', 'running']);
+// Clamp/whitelist dos campos novos do feed de conversa (demanda drawer_chat).
+const INSIGHTS_MAX_TEXT = 800; // steps[].text e events[kind='user'].text
+const INSIGHTS_MAX_TASK_TEXT = 1200; // events[kind='task'].text
+const INSIGHTS_MAX_FROM = 120; // events[kind='task'].from (nunca vazio — bridge)
+const INSIGHTS_EVENT_KINDS = new Set(['task', 'user']);
+const INSIGHTS_TASK_ORIGINS = new Set(['delegacao', 'inicio']);
 
 function intField(v) {
   const n = Number(v);
@@ -121,16 +134,61 @@ function sanitizeInsights(raw) {
       }
     }
     const st = s.tokens && typeof s.tokens === 'object' && !Array.isArray(s.tokens) ? s.tokens : {};
-    steps.push({
+    const step = {
       id: typeof s.id === 'string' ? s.id : '',
       ts: typeof s.ts === 'string' ? s.ts : '',
       thinking,
       tools,
       tokens: { input: intField(st.input), output: intField(st.output), reasoning: intField(st.reasoning) },
-    });
+    };
+    // steps[].text (drawer_chat): string ≤800 — clamp; ausente/malformado/vazio
+    // ⇒ campo omitido (retrocompat: payload antigo não ganha o campo).
+    if (typeof s.text === 'string') {
+      const text = s.text.slice(0, INSIGHTS_MAX_TEXT);
+      if (text.trim()) step.text = text;
+    }
+    steps.push(step);
   }
 
-  return {
+  // events[] (drawer_chat): array opcional ASC por ts. All-or-nothing POR
+  // EVENTO: entrada malformada ⇒ descarta só ela; array ausente/malformado
+  // (não-array) ou vazio após filtragem ⇒ campo omitido — o feed segue com
+  // steps e a resposta permanece 2xx (nunca 500 por events malformado).
+  let events;
+  if (Array.isArray(raw.events)) {
+    events = [];
+    for (const e of raw.events) {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+      if (!INSIGHTS_EVENT_KINDS.has(e.kind)) continue;
+      const id = typeof e.id === 'string' ? e.id.trim() : '';
+      if (!id) continue;
+      if (typeof e.ts !== 'string') continue;
+      if (e.kind === 'task') {
+        // from: string (bridge nunca emite vazio — fallback "origem
+        // desconhecida"); clamp ≤120. text: string ≤1200 ('' permitido —
+        // entrada só com rótulo). origin: opcional, whitelist se presente.
+        if (typeof e.from !== 'string') continue;
+        const from = e.from.slice(0, INSIGHTS_MAX_FROM);
+        if (e.origin !== undefined && !INSIGHTS_TASK_ORIGINS.has(e.origin)) continue;
+        if (typeof e.text !== 'string') continue;
+        const text = e.text.slice(0, INSIGHTS_MAX_TASK_TEXT);
+        const ev = { kind: 'task', id, ts: e.ts, from };
+        if (e.origin !== undefined) ev.origin = e.origin;
+        ev.text = text;
+        events.push(ev);
+      } else {
+        // user: SOMENTE fonte global (decisão do bridge — aqui só shape);
+        // text string ≤800 (bridge omite msg user sem parts text).
+        if (typeof e.text !== 'string') continue;
+        const text = e.text.slice(0, INSIGHTS_MAX_TEXT);
+        if (!text.trim()) continue;
+        events.push({ kind: 'user', id, ts: e.ts, text });
+      }
+    }
+    if (!events.length) events = undefined;
+  }
+
+  const out = {
     sessionId,
     title: typeof raw.title === 'string' ? raw.title : '',
     // Nome de exibição do agente de origem dos steps (contrato §2 da demanda
@@ -140,6 +198,10 @@ function sanitizeInsights(raw) {
     tokens,
     steps,
   };
+  // events: presente somente quando há ao menos uma entrada válida (ASC por
+  // ts — ordem de chegada preservada; FE/bridge já entregam ordenado).
+  if (events) out.events = events;
+  return out;
 }
 
 // Sanitização do campo opcional `stats` (contrato §3 da demanda

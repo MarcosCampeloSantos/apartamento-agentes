@@ -349,7 +349,7 @@ const drawer = document.createElement('aside');
 drawer.className = 'drawer';
 drawer.setAttribute('role', 'dialog');
 drawer.setAttribute('aria-modal', 'false');
-drawer.setAttribute('aria-label', 'Painel de raciocínio do agente');
+drawer.setAttribute('aria-label', 'Painel de conversa do agente');
 drawer.setAttribute('aria-hidden', 'true');
 document.body.appendChild(drawer);
 
@@ -395,36 +395,88 @@ function closeDrawer() {
   if (restore && document.contains(restore)) restore.focus();
 }
 
-function drawerStepEl(step, agentId, num, originAgent) {
+// Prefixo de toda entrada do feed (contrato drawer-desc §1): "#N · <autor> ·
+// <hh:mm:ss>". Sem nome de autor (ex.: step sem originAgent em payload antigo)
+// degrada para "#N · <hh:mm:ss>" sem erro de console.
+function feedPrefix(num, author, ts) {
+  const hora = horaLocal(ts) || '—';
+  return '#' + num + (author ? ' · ' + author : '') + ' · ' + hora;
+}
+
+// Bloco de texto colapsável do feed (mesmo mecanismo do raciocínio — contrato
+// drawer-desc §1.4 estendido pela demanda drawer_chat): clamp visual de ~6
+// linhas quando o conteúdo excede + botão "expandir/recolher". O estado fica em
+// drawerOpenSteps com chave bloco+parte (...#thinking / ...#text) e é preservado
+// entre re-renders do syncDrawer; resetado em openDrawer/closeDrawer.
+// Texto vazio/ausente ⇒ nenhum bloco e nenhum botão órfão (retorna null).
+function collapsibleEl(parent, text, blockClass, key) {
+  const t = typeof text === 'string' ? text.trim() : '';
+  if (!t) return null;
+  const block = el('div', blockClass, t);
+  const btn = el('button', 'drawer-toggle', 'expandir');
+  btn.type = 'button';
+  if (drawerOpenSteps.has(key)) {
+    block.classList.add('open');
+    btn.textContent = 'recolher';
+  }
+  btn.addEventListener('click', () => {
+    const open = block.classList.toggle('open');
+    btn.textContent = open ? 'recolher' : 'expandir';
+    if (open) drawerOpenSteps.add(key);
+    else drawerOpenSteps.delete(key);
+  });
+  parent.appendChild(block);
+  parent.appendChild(btn);
+  return btn;
+}
+
+// Base ASC do feed unificado (contrato drawer_chat §1 D2 / spec §4.4): steps
+// (mensagens assistant) + events (task/user) ordenados por ts — mesma regra de
+// string da implementação atual (localeCompare); empate de ts é determinístico:
+// evento ANTES do step; mesma categoria preserva a ordem de chegada (sort estável).
+// #N = posição 1-based na base ASC retida. A janela (14 entradas) e a preservação
+// da tarefa são decidido pelo bridge — o FE só renderiza o que recebe. Entradas
+// malformadas (null/não-objeto, kind fora de {task,user}) são descartadas sem erro.
+function buildFeedBase(insights) {
+  if (!insights || typeof insights !== 'object') return [];
+  const merged = [];
+  if (Array.isArray(insights.steps)) {
+    for (const s of insights.steps) {
+      if (s && typeof s === 'object') merged.push({ kind: 'step', ref: s });
+    }
+  }
+  if (Array.isArray(insights.events)) {
+    for (const ev of insights.events) {
+      if (!ev || typeof ev !== 'object') continue;
+      if (ev.kind === 'task' || ev.kind === 'user') merged.push({ kind: ev.kind, ref: ev });
+    }
+  }
+  merged.sort((a, b) => {
+    const ta = String(a.ref.ts || '');
+    const tb = String(b.ref.ts || '');
+    if (ta !== tb) return ta.localeCompare(tb);
+    if (a.kind !== 'step' && b.kind === 'step') return -1; // empate: evento antes
+    if (a.kind === 'step' && b.kind !== 'step') return 1;
+    return 0; // mesma categoria: ordem de chegada preservada (sort estável)
+  });
+  return merged;
+}
+
+// Entrada do feed: step (mensagem assistant) — estrutura do bloco INALTERADA
+// (prefixo, raciocínio colapsável ≤600, chips de ferramentas, linha de tokens);
+// NOVO bloco .drawer-msg com a resposta do agente (steps[].text), omitido quando
+// vazio/ausente. Chave de âncora/estado: agentId#(id||ts) — fórmula drawer-desc.
+function renderStepEntry(step, agentId, num, originAgent) {
   const wrap = el('div', 'drawer-step');
-  // Prefixo cronológico do bloco (contrato drawer-desc §1): "#N · <Agente> · <hh:mm:ss>".
-  // Sem originAgent (payload antigo) degrada para "#N · <hh:mm:ss>" sem erro.
-  const hora = horaLocal(step.ts) || '—';
-  // Chave estável do passo (mesma fórmula de drawerOpenSteps): serve de estado
-  // expandir/recolher e de âncora de scroll em syncDrawer (data-anchor).
   const stepKey = agentId + '#' + (step.id != null ? step.id : step.ts);
   wrap.dataset.anchor = stepKey;
-  wrap.appendChild(el('div', 'drawer-step-time',
-    '#' + num + (originAgent ? ' · ' + originAgent : '') + ' · ' + hora));
+  wrap.appendChild(el('div', 'drawer-step-time', feedPrefix(num, originAgent, step.ts)));
 
-  const thinking = typeof step.thinking === 'string' ? step.thinking.trim() : '';
-  if (thinking) {
-    const key = stepKey;
-    const block = el('div', 'drawer-think', thinking);
-    const btn = el('button', 'drawer-think-toggle', 'expandir');
-    btn.type = 'button';
-    if (drawerOpenSteps.has(key)) {
-      block.classList.add('open');
-      btn.textContent = 'recolher';
-    }
-    btn.addEventListener('click', () => {
-      const open = block.classList.toggle('open');
-      btn.textContent = open ? 'recolher' : 'expandir';
-      if (open) drawerOpenSteps.add(key);
-      else drawerOpenSteps.delete(key);
-    });
-    wrap.appendChild(block);
-    wrap.appendChild(btn);
+  if (typeof step.thinking === 'string' && step.thinking.trim()) {
+    collapsibleEl(wrap, step.thinking, 'drawer-think drawer-collapsible', stepKey + '#thinking');
+  }
+  if (typeof step.text === 'string' && step.text.trim()) {
+    collapsibleEl(wrap, step.text, 'drawer-msg drawer-collapsible', stepKey + '#text');
   }
 
   const tools = Array.isArray(step.tools) ? step.tools : [];
@@ -445,6 +497,70 @@ function drawerStepEl(step, agentId, num, originAgent) {
     ' · out ' + numFmt.format(t.output || 0) +
     ' · reason ' + numFmt.format(t.reasoning || 0)));
   return wrap;
+}
+
+// Entrada do feed: tarefa recebida (events kind:'task', spec §6) — destaque
+// informativo --done (borda esquerda 2px + fundo sutil via CSS). Rótulo negrito
+// "Tarefa recebida de <from>"; from vazio degrada para "origem desconhecida"
+// (defensivo — o bridge já garante fallback). Texto da delegação com clamp +
+// expandir; quando vazio (origin sem descrição resolvível) só o rótulo.
+function renderTaskEntry(ev, agentId, num, originAgent) {
+  const wrap = el('div', 'drawer-step drawer-task');
+  const taskKey = agentId + '#' + (ev.id != null && ev.id !== '' ? ev.id : ev.ts);
+  wrap.dataset.anchor = taskKey;
+  wrap.appendChild(el('div', 'drawer-step-time', feedPrefix(num, originAgent, ev.ts)));
+  const from = typeof ev.from === 'string' && ev.from.trim() ? ev.from.trim() : 'origem desconhecida';
+  wrap.appendChild(el('div', 'drawer-task-label', 'Tarefa recebida de ' + from));
+  collapsibleEl(wrap, ev.text, 'drawer-task-text drawer-collapsible', taskKey + '#text');
+  return wrap;
+}
+
+// Entrada do feed: mensagem do usuário (events kind:'user', só card global —
+// spec §4.5). Prefixo com o rótulo fixo "Você" (no lugar do nome do agente);
+// texto neutro, sem acento cromático (o prefixo já identifica o autor).
+function renderUserEntry(ev, agentId, num) {
+  const wrap = el('div', 'drawer-step drawer-user');
+  const userKey = agentId + '#' + (ev.id != null && ev.id !== '' ? ev.id : ev.ts);
+  wrap.dataset.anchor = userKey;
+  wrap.appendChild(el('div', 'drawer-step-time', feedPrefix(num, 'Você', ev.ts)));
+  collapsibleEl(wrap, ev.text, 'drawer-user-text drawer-collapsible', userKey + '#text');
+  return wrap;
+}
+
+// Linha-resumo fixa (contrato drawer_chat §1 D3): FORA do .drawer-body (não
+// rola com o feed), exibida SOMENTE quando há evento task no payload. Texto
+// exato "Atribuído por <from> · <hh:mm:ss>"; degrada para "origem desconhecida".
+function buildAssignedLine(feed) {
+  const taskEv = feed.find((e) => e.kind === 'task');
+  if (!taskEv) return null;
+  const from = typeof taskEv.ref.from === 'string' && taskEv.ref.from.trim()
+    ? taskEv.ref.from.trim()
+    : 'origem desconhecida';
+  const line = el('div', 'drawer-assigned',
+    'Atribuído por ' + from + ' · ' + (horaLocal(taskEv.ref.ts) || '—'));
+  line.title = line.textContent; // tooltip nativo quando ellipsis truncar (from ≤120 chars)
+  return line;
+}
+
+// Seção "Conversa" (antes "Raciocínio" — arbitragem D1): feed unificado DESC
+// (topo = maior #). Numeração cronológica #1..#N pela posição na base ASC
+// (empates preservam a ordem da API + regra evento-antes-do-step); NÃO
+// renumerar por posição visual — os números saem do índice ASC e a ordem de
+// render é percorrida de trás para frente (contrato drawer-desc §1 intacto).
+function buildFeedSection(feed, agentId, originAgent) {
+  const section = el('section', 'drawer-section');
+  section.appendChild(el('h2', 'drawer-section-title', 'Conversa'));
+  if (!feed.length) {
+    section.appendChild(el('div', 'drawer-empty', 'Sem atividade nesta sessão'));
+  } else {
+    for (let i = feed.length - 1; i >= 0; i--) {
+      const entry = feed[i];
+      if (entry.kind === 'task') section.appendChild(renderTaskEntry(entry.ref, agentId, i + 1, originAgent));
+      else if (entry.kind === 'user') section.appendChild(renderUserEntry(entry.ref, agentId, i + 1));
+      else section.appendChild(renderStepEntry(entry.ref, agentId, i + 1, originAgent));
+    }
+  }
+  return section;
 }
 
 function buildTotalsSection(tokens) {
@@ -478,32 +594,13 @@ function buildTotalsSection(tokens) {
   return totSection;
 }
 
-function buildReasonSection(steps, agentId, originAgent) {
-  const rcSection = el('section', 'drawer-section');
-  rcSection.appendChild(el('h2', 'drawer-section-title', 'Raciocínio'));
-  if (!steps.length) {
-    rcSection.appendChild(el('div', 'drawer-empty', 'Sem dados de raciocínio para esta sessão'));
-  } else {
-    // Numeração cronológica #1..#N pela posição na lista ASC (empates preservam a
-    // ordem da API), exibição invertida: topo = mais recente = #N, base = #1
-    // (contrato drawer-desc §1). NÃO renumerar por posição visual — os números
-    // saem do índice ASC e a ordem de render é percorrida de trás para frente.
-    for (let i = steps.length - 1; i >= 0; i--) {
-      rcSection.appendChild(drawerStepEl(steps[i], agentId, i + 1, originAgent));
-    }
-  }
-  return rcSection;
-}
-
 function renderDrawer(agent) {
   const insights = agent.insights && typeof agent.insights === 'object' ? agent.insights : null;
   const tokens = (insights && insights.tokens) || {};
-  // Base de cálculo: ordem cronológica ASC estável por ts (empates preservam a
-  // ordem da API) — daí sai a numeração #1..#N; a exibição é invertida em
-  // buildReasonSection (topo = mais recente = #N, contrato drawer-desc §1).
-  const steps = insights && Array.isArray(insights.steps)
-    ? [...insights.steps].sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')))
-    : [];
+  // Base do feed unificado: ASC por ts (steps + events; empate ⇒ evento antes do
+  // step — buildFeedBase) — daí sai a numeração #1..#N; a exibição é invertida em
+  // buildFeedSection (topo = mais recente = #N, contrato drawer-desc §1).
+  const feed = buildFeedBase(insights);
   // Agente de origem da sessão exibida (campo opcional novo; string já vem de
   // nameFor no bridge). Ausente/vazio => prefixo do bloco degrada sem erro.
   const originAgent = insights && typeof insights.originAgent === 'string'
@@ -525,7 +622,7 @@ function renderDrawer(agent) {
   head.appendChild(chip);
   const closeBtn = el('button', 'drawer-close', '✕');
   closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', 'Fechar painel de raciocínio');
+  closeBtn.setAttribute('aria-label', 'Fechar painel de conversa');
   closeBtn.title = 'fechar (Esc)';
   closeBtn.addEventListener('click', closeDrawer);
   head.appendChild(closeBtn);
@@ -533,14 +630,23 @@ function renderDrawer(agent) {
 
   drawer.appendChild(el('div', 'drawer-title', (insights && insights.title) || 'Sem sessão ativa'));
 
+  // Linha-resumo fixa (D3): entre o título da sessão e o corpo — NÃO rola com o
+  // feed; some quando o payload deixa de ter evento task (re-render inteiro).
+  const assigned = buildAssignedLine(feed);
+  if (assigned) drawer.appendChild(assigned);
+
   const body = el('div', 'drawer-body');
   body.appendChild(buildTotalsSection(tokens));
-  body.appendChild(buildReasonSection(steps, agent.id, originAgent));
+  body.appendChild(buildFeedSection(feed, agent.id, originAgent));
   drawer.appendChild(body);
 
-  for (const block of drawer.querySelectorAll('.drawer-think')) {
-    const btn = block.nextElementSibling;
-    if (!btn || !btn.classList.contains('drawer-think-toggle')) continue;
+  // Botão expandir/recolher oculto quando o bloco NÃO excede o clamp (só quando
+  // colapsado — bloco já aberto mantém o botão "recolher" sempre visível).
+  // Generalizado: vale para raciocínio, resposta do agente, texto da tarefa e
+  // mensagem do usuário (todos os pares bloco+botão .drawer-toggle).
+  for (const btn of drawer.querySelectorAll('.drawer-toggle')) {
+    const block = btn.previousElementSibling;
+    if (!block || !block.classList.contains('drawer-collapsible')) continue;
     const isOpen = block.classList.contains('open');
     btn.hidden = !isOpen && block.scrollHeight <= block.clientHeight + 2;
   }
