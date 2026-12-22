@@ -59,7 +59,36 @@ let closed = false;          // guard contra callbacks tardios após close()
 let creatingSession = false;
 let gen = 0;
 
+// ---------- demanda chat-sqlite-historico: ponteiro ativo / rotação / histórico ----------
+let roView = null;           // vista somente-leitura: item arquivado {sessionId,summary,createdAt,lastStatus}; null = vista da sessão ativa
+let roActiveSid = null;      // snapshot do sid ativo na entrada do read-only (null => ação de saída "Iniciar nova sessão" — R16/R20)
+let archiveItems = [];       // lista de arquivadas do último GET /api/chat/archive (seletor — R18)
+let rotateInFlight = false;  // POST /api/chat/rotate em voo
+let rotateBusy409 = false;   // última rotação caiu em 409 {error:'busy'} => aviso A.4 até idle/sucesso (R8/E8)
+let rotateError = '';        // última falha de rotação (503/rede) => aviso A.9 até nova tentativa/sucesso
+let hydrateSeq = 0;          // token de sobreposição: hidratação mais nova invalida a anterior (entrada/saída do read-only)
+
 const RENDERABLE_PARTS = new Set(['text', 'reasoning', 'tool', 'file']);
+
+// Literais exatos do Apêndice A (handoff-produto; correção F1 do contrato) —
+// QA asserta literalmente. Nomenclatura A.x conforme a TABELA do apêndice.
+const TXT_NEW_SESSION = 'Nova sessão';                     // A.1 — botão de rotação
+const TXT_NEW_SESSION_ARIA = 'Iniciar nova sessão';       // A.1 — aria-label do botão
+const TXT_HIST_PLACEHOLDER = 'Histórico';                 // A.2 — placeholder do seletor
+const TXT_HIST_ARIA = 'Histórico de sessões encerradas';  // A.2 — aria-label do seletor
+const TXT_BUSY_WARN = 'Agente em execução — aguarde terminar para iniciar nova sessão.'; // A.4 — aviso de bloqueio (texto no DOM + title do botão)
+const TXT_RO_BAND = 'Histórico (somente leitura)';        // A.5 — faixa read-only (pattern .chat-banner)
+const TXT_RO_BACK = 'Voltar para sessão ativa';           // ação de retorno com sessão ativa (contrato §3.4/§3.5)
+const TXT_RO_NEW = 'Iniciar nova sessão';                 // ação sem sessão ativa (contrato §3.4/§3.5)
+const TXT_EMPTY_RESET = 'Contexto zerado — envie uma mensagem para iniciar a nova sessão.'; // A.7 — estado vazio pós-rotação e na saída "Iniciar nova sessão" (R16/R20)
+const TXT_EMPTY_COLD = 'Sem mensagens ainda — envie a primeira mensagem para iniciar a conversa.'; // A.8 — mesmo literal do buildShell (NÃO alterar)
+const TXT_ROTATE_FAIL = 'Não foi possível iniciar nova sessão. Tente novamente.'; // A.9 — falha genérica de rotação (503/rede)
+const TXT_OFFLINE_TITLE = 'Serviço de chat offline — tentará reconectar em instantes.'; // A.10 — title do botão desabilitado por serveDown
+const TXT_NO_MSGS = 'Sessão sem mensagens';               // A.11 — fallback de resumo (defensivo no FE; BE garante via F2)
+// Status de sessão arquivada — valores IDÊNTICOS ao STATUS_PT (public/app.js:4-12;
+// contrato F3: API retorna código interno 'done'|'truncated'|'error'|null; sem
+// import entre módulos — chat.js usa texto local em minúsculas, cf. updateChip).
+const ARCHIVE_STATUS_PT = { done: 'concluído', truncated: 'truncado', error: 'erro' };
 
 // ---------- utilidades ----------
 function el(tag, className, text) {
@@ -99,6 +128,29 @@ function hora(ts) {
 function trunc(s, n) {
   const t = typeof s === 'string' ? s : (s == null ? '' : String(s));
   return t.length > n ? t.slice(0, n) + '…' : t;
+}
+
+// Data curta do seletor de histórico (R13/A.3): `dd/mm hh:mm` 24h local. Helper
+// local consistente com hora() — opts.horaLocal injetado pelo app.js exibe
+// hh:mm:ss (formato diferente; não reaproveitável aqui).
+function dataHoraCurta(ts) {
+  const d = new Date(Number(ts));
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => (n < 10 ? '0' + n : String(n));
+  return p(d.getDate()) + '/' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// Opção do seletor (A.3): `<resumo> · dd/mm hh:mm[ · <status>]` — sufixo de
+// status só quando lastStatus não-null (F3: a API retorna o código interno;
+// ARCHIVE_STATUS_PT espelha STATUS_PT). Resumo vazio => fallback A.11
+// (defensivo — o BE já garante não-vazio via backfill F2).
+function archiveOptionLabel(it) {
+  let sum = typeof it.summary === 'string' ? it.summary.replace(/\s+/g, ' ').trim() : '';
+  if (!sum) sum = TXT_NO_MSGS;
+  let label = sum + ' · ' + dataHoraCurta(it.createdAt);
+  const st = it.lastStatus && ARCHIVE_STATUS_PT[it.lastStatus];
+  if (st) label += ' · ' + st;
+  return label;
 }
 
 function announce(text) {
@@ -469,9 +521,43 @@ function buildShell(agentIn, optsIn) {
   titleRow.appendChild(titleSep);
   titleRow.appendChild(titleSession);
 
+  // Linha de controles (demanda chat-sqlite-historico — contrato §3.2/§3.3):
+  // botão "Nova sessão" (A.1 — visível só com sessão ativa, R11; disabled +
+  // title A.10 em serveDown, A.4 em busy) + seletor "Histórico" (A.2 — visível
+  // só com ≥1 arquivada, R18) + aviso estático de bloqueio/falha (A.4/A.9 —
+  // E3/C6: "não só tooltip", precisa ser assertável no DOM). Linha oculta
+  // quando não há nada para mostrar. Fixa no topo da área do chat (R18 — não
+  // rola junto com a lista).
+  const controls = el('div', 'chat-controls');
+  controls.hidden = true;
+  const newBtn = el('button', 'chat-new-btn', TXT_NEW_SESSION);
+  newBtn.type = 'button';
+  newBtn.setAttribute('aria-label', TXT_NEW_SESSION_ARIA);
+  newBtn.addEventListener('click', rotateSession);
+  const histSel = el('select', 'chat-hist-select');
+  histSel.setAttribute('aria-label', TXT_HIST_ARIA);
+  histSel.hidden = true;
+  const histPh = el('option', null, TXT_HIST_PLACEHOLDER);
+  histPh.value = '';
+  histPh.disabled = true; // placeholder não re-selecionável pelo usuário (value '' reposto via JS)
+  histSel.appendChild(histPh);
+  histSel.addEventListener('change', onHistChange);
+  const rotateWarn = el('div', 'chat-rotate-warn');
+  rotateWarn.hidden = true;
+  controls.appendChild(newBtn);
+  controls.appendChild(histSel);
+  controls.appendChild(rotateWarn);
+
   // slot de banners: delegação tem prioridade sobre serviço offline (spec §3.4/§6.9)
   const bannerSlot = el('div', 'chat-banner-slot');
   bannerSlot.hidden = true;
+
+  // Faixa read-only (contrato §3.4 — pattern .chat-banner, independente dos
+  // outros banners: pode coexistir com offline): indicação fixa A.5 + ação de
+  // saída (Voltar para sessão ativa / Iniciar nova sessão — aria-label idêntico
+  // ao texto). Oculta fora do modo somente-leitura.
+  const roBar = el('div', 'chat-robar');
+  roBar.hidden = true;
 
   // lista rolável (.drawer-body existe no CSS: flex:1 + overflow-y:auto)
   const body = el('div', 'drawer-body chat-list-wrap');
@@ -481,7 +567,13 @@ function buildShell(agentIn, optsIn) {
   hydrateErr.appendChild(el('span', null, 'Não foi possível carregar a conversa.'));
   const hydrateRetryBtn = el('button', 'chat-retry-btn', 'Tentar novamente');
   hydrateRetryBtn.type = 'button';
-  hydrateRetryBtn.addEventListener('click', () => { if (!closed) loadSessions(); });
+  hydrateRetryBtn.addEventListener('click', () => {
+    if (closed) return;
+    // read-only: o retry re-entra no MESMO item arquivado (R19 — o item
+    // permanece no seletor); caso contrário, mesma fonte do loadActive.
+    if (roView) hydrate(roView.sessionId);
+    else loadActive();
+  });
   hydrateErr.appendChild(hydrateRetryBtn);
   body.appendChild(hydrateErr);
   const list = el('div', 'chat-list');
@@ -535,13 +627,16 @@ function buildShell(agentIn, optsIn) {
     head, emoji, nameEl, roleEl, chip, chipText, closeBtn,
     titleRow, titleModel, titleSep, titleSession,
     badge,
-    bannerSlot, body, hydrateErr, list, emptyEl, newBelow, inputArea, sendError, sendErrorText,
+    controls, newBtn, histSel, rotateWarn,
+    bannerSlot, roBar, body, hydrateErr, list, emptyEl, newBelow, inputArea, sendError, sendErrorText,
     resendBtn, ta, sendBtn, cancelBtn, live,
   };
 
   drawerEl.appendChild(head);
   drawerEl.appendChild(titleRow);
+  drawerEl.appendChild(controls);
   drawerEl.appendChild(bannerSlot);
+  drawerEl.appendChild(roBar);
   drawerEl.appendChild(body);
   drawerEl.appendChild(inputArea);
   drawerEl.appendChild(live);
@@ -560,6 +655,8 @@ function buildShell(agentIn, optsIn) {
 
   syncHeader();
   renderBanner();
+  syncControls(); // linha de controles: oculta até loadActive/loadArchive decidirem (R11/R18)
+  syncRoBar();    // faixa read-only: oculta fora do modo (roView null após resetState)
 }
 
 // ---------- header / badge / chip ----------
@@ -625,6 +722,7 @@ function loadModelConfig() {
 function updateBadge() {
   // Σ total + ctx% (spec §2.3). Sem dados (nova sessão) => badge oculto.
   if (!els.badge) return;
+  if (roView) { els.badge.hidden = true; return; } // R17/E5: badge oculto no read-only
   const t = lastTokens;
   if (!t || !(t.total > 0)) {
     els.badge.hidden = true;
@@ -641,6 +739,8 @@ function updateBadge() {
 
 function updateChip() {
   if (!els.chip) return;
+  if (roView) { els.chip.hidden = true; return; } // R17/E5: chip oculto no read-only (guard .drawer-chip[hidden] no CSS)
+  els.chip.hidden = false;
   els.chip.classList.remove('chip-working', 'chip-thinking', 'chip-esperando', 'chip-idle', 'chip-error');
   let cls = 'chip-idle';
   let txt = 'ocioso';
@@ -680,6 +780,15 @@ let bannerTimer = null;
 
 function renderBanner() {
   if (!els.bannerSlot) return;
+  // read-only (R15/E5): banners pertencem ao fluxo ATIVO (delegação/serviço) —
+  // ocultos em vista arquivada (a robar é o feedback do modo; o histórico lê o
+  // SQLite do site, logo o serve offline não impede a leitura).
+  if (roView) {
+    bannerKind = null;
+    els.bannerSlot.textContent = '';
+    els.bannerSlot.hidden = true;
+    return;
+  }
   bannerPaintAt = Date.now();
   const slot = els.bannerSlot;
   const active = delegOrder.map((k) => delegs.get(k)).find((d) => d && d.state === 'active');
@@ -1506,39 +1615,147 @@ function hideHydrateError() {
   hydrateFailed = false;
   if (!els.hydrateErr) return;
   els.hydrateErr.hidden = true;
-  if (els.emptyEl) els.emptyEl.hidden = msgs.size > 0;
+  // read-only: o vazio é decidido pelo fim da hidratação (syncEmptyState 'ro')
+  if (els.emptyEl) els.emptyEl.hidden = roView ? true : msgs.size > 0;
 }
 
-async function loadSessions() {
+// Estado vazio (.drawer-empty) por modo (contrato §3.6/R20):
+// - 'cold':  A.8 — literal EXISTENTE do buildShell (abertura fria/F5/ponteiro
+//            NULL; o indicador de rotação é feedback de ação, não estado durável);
+// - 'reset': A.7 — pós-rotação bem-sucedida e saída "Iniciar nova sessão" sem
+//            ativa (feedback da ação);
+// - 'ro':    read-only sem mensagens => A.11 ('Sessão sem mensagens'); com
+//            mensagens => oculto.
+function syncEmptyState(mode) {
+  if (!els.emptyEl) return;
+  if (mode === 'reset') {
+    els.emptyEl.textContent = TXT_EMPTY_RESET;
+    els.emptyEl.hidden = false;
+    return;
+  }
+  if (mode === 'ro') {
+    if (msgs.size === 0) {
+      els.emptyEl.textContent = TXT_NO_MSGS;
+      els.emptyEl.hidden = false;
+    } else {
+      els.emptyEl.hidden = true;
+    }
+    return;
+  }
+  els.emptyEl.textContent = TXT_EMPTY_COLD;
+  els.emptyEl.hidden = msgs.size > 0;
+}
+
+// Seleção inicial (contrato §3.1/R6): o ponteiro ativo decide o que hidratar —
+// GET /api/chat/active NUNCA responde 503 (site-DB-first) e nunca se usa o
+// list[0] do serve. Falha (502/rede) => marca offline (health corrige depois;
+// banner offline cobre o contexto — padrão do antigo loadSessions). O modo
+// read-only NÃO é tocado (R15 — vista efêmera; F5/reabertura voltam ao ponteiro).
+async function loadActive() {
+  if (!agentId || closed || roView) return;
+  const g = gen;
+  let activeSid = null;
+  try {
+    const r = await fetch('/api/chat/active?agent=' + encodeURIComponent(agentId));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    if (closed || gen !== g || roView) return;
+    activeSid = (j && typeof j.sessionId === 'string' && j.sessionId) ? j.sessionId : null;
+  } catch {
+    if (closed || gen !== g || roView) return;
+    markServeDown(); // 502/erro => serviço fora; health corrige depois
+    return;
+  }
+  sid = activeSid;
+  if (sid) {
+    // Enriquecimento DISPLAY-ONLY do título (C8 — preserva o ".drawer-title"
+    // atual): /api/chat/sessions permanece no contrato (§2.4) mas não é mais o
+    // seletor inicial (R6) — aqui é só busca do título pelo sid já decidido.
+    // Título vazio/falha NÃO apaga o título corrente (semântica antiga do
+    // loadSessions: `if (list[0].title) sessTitle = ...`).
+    const t = await loadSessionTitle(sid);
+    if (closed || gen !== g || roView) return;
+    if (t) sessTitle = t;
+    updateTitle();
+    hydrate(sid);
+  } else {
+    // sem sessão ainda: estado vazio, input habilitado (AC-20; R20: frio => A.8)
+    sid = null;
+    sessTitle = ''; // re-hidratação: sessão sumiu => título volta ao default
+    hydrated = true;
+    hideHydrateError();
+    clearMessages();
+    syncEmptyState('cold'); // A.8 (literal existente no buildShell) + visível
+    refreshControls();
+    updateTitle();
+    updateChip();
+    syncControls();
+  }
+}
+
+// Título da sessão ativa via /api/chat/sessions (busca por id — NÃO seleção,
+// R6/§2.4). Falha => '' silencioso (título fica "sem sessão"/SSE atualiza depois).
+async function loadSessionTitle(sessionId) {
+  try {
+    const r = await fetch('/api/chat/sessions?agent=' + encodeURIComponent(agentId));
+    if (!r.ok) return '';
+    const j = await r.json();
+    const list = (j && Array.isArray(j.sessions)) ? j.sessions : [];
+    const hit = list.find((s) => s && s.id === sessionId);
+    return (hit && typeof hit.title === 'string') ? hit.title : '';
+  } catch { return ''; }
+}
+
+// Lista de arquivadas do seletor (contrato §3.3/R18): GET /api/chat/archive —
+// SQLite do site puro (não toca o serve; a lista aparece mesmo com serve down).
+// Chamada no open e após rotação. Falha na listagem => oculto silenciosamente
+// (degradação graciosa; banner offline já cobre o contexto).
+async function loadArchive() {
   if (!agentId || closed) return;
   const g = gen;
   try {
-    const r = await fetch('/api/chat/sessions?agent=' + encodeURIComponent(agentId));
+    const r = await fetch('/api/chat/archive?agent=' + encodeURIComponent(agentId));
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
-    if (closed || gen !== g || !agentId) return;
-    const list = Array.isArray(j.sessions) ? j.sessions : [];
-    if (list.length && list[0] && typeof list[0].id === 'string') {
-      sid = list[0].id;
-      if (list[0].title) sessTitle = list[0].title;
-      updateTitle();
-      hydrate(sid);
-    } else {
-      // sem sessão ainda: estado vazio, input habilitado (AC-20)
-      sid = null;
-      sessTitle = ''; // re-hidratação: sessão sumiu => título volta ao default
-      hydrated = true;
-      hideHydrateError();
-      clearMessages();
-      if (els.emptyEl) els.emptyEl.hidden = false;
-      refreshControls();
-      updateTitle();
-      updateChip();
-    }
+    if (closed || gen !== g) return;
+    const list = (j && Array.isArray(j.sessions)) ? j.sessions : [];
+    archiveItems = list.filter((s) => s && typeof s.sessionId === 'string' && s.sessionId);
   } catch {
     if (closed || gen !== g) return;
-    markServeDown(); // 502/erro => serviço fora; health corrige depois
+    archiveItems = []; // R18: falha => seletor oculto, sem erro visível extra
   }
+  renderArchiveSelect();
+  syncControls();
+}
+
+// (Re)monta as opções do seletor (A.3 — ordenação created_at DESC já vem do BE)
+// e preserva a seleção atual (read-only; R19 — item permanece no seletor).
+function renderArchiveSelect() {
+  const sel = els.histSel;
+  if (!sel) return;
+  sel.textContent = '';
+  const ph = el('option', null, TXT_HIST_PLACEHOLDER);
+  ph.value = '';
+  ph.disabled = true;
+  sel.appendChild(ph);
+  for (const it of archiveItems) {
+    const opt = el('option', null, archiveOptionLabel(it));
+    opt.value = it.sessionId;
+    sel.appendChild(opt);
+  }
+  sel.value = (roView && roView.sessionId) ? roView.sessionId : '';
+}
+
+// Mudança no seletor (R16): entra no read-only do item escolhido. O placeholder
+// (value '') é disabled — não re-selecionável pelo usuário; defesa: valor
+// reverte para a seleção atual (read-only) ou placeholder.
+function onHistChange() {
+  if (closed || !els.histSel) return;
+  const v = els.histSel.value;
+  const item = archiveItems.find((s) => s.sessionId === v);
+  const revert = () => { els.histSel.value = (roView && roView.sessionId) ? roView.sessionId : ''; };
+  if (!item) { revert(); return; }
+  if (!enterReadOnly(item)) revert();
 }
 
 function clearMessages() {
@@ -1551,7 +1768,8 @@ function clearMessages() {
   delegs.clear();
   delegOrder = [];
   if (els.list) els.list.textContent = '';
-  if (els.emptyEl) els.emptyEl.hidden = msgs.size > 0;
+  // read-only: vazio permanece oculto (decidido no fim da hidratação — 'ro')
+  if (els.emptyEl) els.emptyEl.hidden = roView ? true : msgs.size > 0;
   queuedMids.clear();
   lastTokens = null;
   ctxPct = null;
@@ -1563,7 +1781,13 @@ function clearMessages() {
 }
 
 async function hydrate(sessionId) {
-  if (hydrating || closed || !sessionId) return;
+  if (closed || !sessionId) return;
+  // Sobreposição (demanda chat-sqlite-historico): hidratação mais nova (entrada/
+  // saída do read-only, re-hidratação rápida) prevalece sobre a em voo — a
+  // anterior vira zumbi e sai calada na checagem de seq abaixo (sem pisar na
+  // flag hydrating da nova). Fluxo único comportamento idêntico ao anterior.
+  if (hydrating) hydrateSeq += 1;
+  const seq = ++hydrateSeq;
   const g = gen;
   hydrating = true;
   hydrateBuf = [];
@@ -1572,7 +1796,7 @@ async function hydrate(sessionId) {
     const r = await fetch('/api/chat/history?sessionId=' + encodeURIComponent(sessionId) + '&limit=200');
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
-    if (closed || gen !== g) return;
+    if (closed || gen !== g || seq !== hydrateSeq) return; // staleness/sobreposição
     if (sid !== sessionId) { hydrating = false; return; }
     clearMessages();
     let lastAssistant = null;
@@ -1594,29 +1818,33 @@ async function hydrate(sessionId) {
       const first = j.messages.find((x) => x.info && x.info.model);
       if (first) modelFromSession(first.info);
     }
-    // asks pendentes (permissões + perguntas) vindos do pending
-    const pending = j.pending || {};
-    for (const p of pending.permissions || []) buildPermAsk(p);
-    for (const q of pending.questions || []) buildQuestionAsk(q);
-    // status atual (busy/retry) — eventos SSE continuam a partir daqui
-    fetchStatus(sessionId).catch(() => {});
-    // mensagem otimista ainda ausente do histórico (corrida de corrida) => repõe
-    if (lastSend && !msgs.has(lastSend.messageID)) {
-      const m = ensureMsg(lastSend.messageID, 'user', { role: 'user', time: { created: Date.now() } });
-      if (m) {
-        upsertPart(m.mid, { id: m.mid + '|opt', type: 'text', text: lastSend.text, messageID: m.mid });
-        renderUserText(m);
+    // Sessão ATIVA apenas: asks pendentes + status + repõe otimista. No
+    // read-only (R17): pending de arquivada NUNCA renderiza (defesa em
+    // profundidade), sem fetchStatus e sem lastSend (input ausente no modo).
+    if (!roView) {
+      const pending = j.pending || {};
+      for (const p of pending.permissions || []) buildPermAsk(p);
+      for (const q of pending.questions || []) buildQuestionAsk(q);
+      // status atual (busy/retry) — eventos SSE continuam a partir daqui
+      fetchStatus(sessionId).catch(() => {});
+      // mensagem otimista ainda ausente do histórico (corrida de corrida) => repõe
+      if (lastSend && !msgs.has(lastSend.messageID)) {
+        const m = ensureMsg(lastSend.messageID, 'user', { role: 'user', time: { created: Date.now() } });
+        if (m) {
+          upsertPart(m.mid, { id: m.mid + '|opt', type: 'text', text: lastSend.text, messageID: m.mid });
+          renderUserText(m);
+        }
       }
     }
     hydrated = true;
     hydrating = false;
     refreshControls();
     updateChip();
-    if (els.emptyEl) els.emptyEl.hidden = msgs.size > 0;
+    syncEmptyState(roView ? 'ro' : 'cold');
     scrollToEnd();
     replayBuf();
   } catch (e) {
-    if (closed || gen !== g) return;
+    if (closed || gen !== g || seq !== hydrateSeq) return;
     hydrating = false;
     hydrated = false;
     showHydrateError(e && e.message);
@@ -1651,6 +1879,24 @@ function replayBuf() {
 // ---------- controles de input (spec §6.6/§6.9) ----------
 function refreshControls() {
   if (!els.ta) return;
+  if (roView) {
+    // Read-only (R17/E5): área de input, erro de envio e reenvio ocultos/des
+    //abilitados — conversa estática; SSE não alcança o fluxo de envio
+    // (guard em handleEnvelope). Mensagens seguem roláveis.
+    if (els.inputArea) els.inputArea.hidden = true;
+    els.ta.hidden = true;
+    els.ta.disabled = true;
+    els.sendBtn.hidden = true;
+    els.sendBtn.disabled = true;
+    els.cancelBtn.hidden = true;
+    if (els.sendError) els.sendError.hidden = true;
+    if (els.resendBtn) els.resendBtn.hidden = true;
+    syncControls();
+    return;
+  }
+  if (els.inputArea) els.inputArea.hidden = false;
+  els.ta.hidden = false;
+  els.sendBtn.hidden = false;
   const offline = serveDown;
   const ready = hydrated && !offline;
   els.ta.disabled = !ready;
@@ -1659,13 +1905,194 @@ function refreshControls() {
   els.cancelBtn.disabled = offline || cancelInFlight;
   els.sendError.hidden = !(sendFailed || cancelFailed);
   if (ready && !sendInFlight) els.ta.focus({ preventScroll: true });
+  syncControls(); // busy/estado muda aqui -> linha de controles reavalia botão/histórico (R8/E3/E8)
+}
+
+// ---------- rotação + read-only (demanda chat-sqlite-historico, contrato §3) ----------
+
+// Linha de controles (R11/R18/R8/E3/E8):
+// - "Nova sessão" visível só com sessão ativa (R11; some no read-only e sem sid);
+//   disabled com title quando bloqueado: serveDown => A.10; agente em execução =>
+//   A.4 (o aviso A.10 também aparece como banner offline — o title é a forma
+//   específica do botão);
+// - aviso estático de bloqueio/falha A.4/A.9 no DOM (E3/C6 — não só tooltip);
+// - seletor "Histórico" visível só com ≥1 arquivada (R18) — também em read-only:
+//   a seleção reflete o item em vista e a troca entre arquivadas segue disponível
+//   (onHistChange => enterReadOnly do novo item).
+function syncControls() {
+  if (!els.controls) return;
+  const blocked = busy || !!retryInfo;
+  const showNew = !!sid && !roView;                 // R11: sem sessão ativa, some
+  const showHist = archiveItems.length > 0;         // R18: só se há arquivadas (visível também em read-only — troca de item via seletor segue disponível)
+  const warnText = roView ? '' : ((blocked || rotateBusy409) ? TXT_BUSY_WARN : rotateError); // E3/E8: A.4 em execução, A.9 em falha
+  els.controls.hidden = !(showNew || showHist || warnText);
+  if (els.newBtn) {
+    els.newBtn.hidden = !showNew;
+    els.newBtn.disabled = !!rotateInFlight || blocked || serveDown || rotateBusy409;
+    if (serveDown) els.newBtn.title = TXT_OFFLINE_TITLE;               // A.10 (E4)
+    else if (blocked || rotateBusy409) els.newBtn.title = TXT_BUSY_WARN; // A.4 (E3/E8)
+    else els.newBtn.title = '';
+    els.newBtn.setAttribute('aria-disabled', String(els.newBtn.disabled));
+  }
+  if (els.histSel) els.histSel.hidden = !showHist;
+  if (els.rotateWarn) {
+    els.rotateWarn.textContent = warnText;
+    els.rotateWarn.hidden = !warnText;
+    // A.4 (bloqueio) => tom --esperando; A.9 (falha) => tom --error (CSS)
+    els.rotateWarn.classList.toggle('warn-error', warnText !== '' && warnText !== TXT_BUSY_WARN);
+  }
+}
+
+// Botão de rotação (contrato §3.2/R7/R8/R20): POST /api/chat/rotate. Sem sid
+// não há ação (botão some — R11). 409 {error:'busy'} => aviso A.4 até o agente
+// liberar; outras falhas (503/rede) => A.9 até nova tentativa. Sucesso: entrada
+// nova zera o contexto da aba (A.7 — R20) e recarrega a lista de arquivadas.
+async function rotateSession() {
+  if (closed || !agentId || rotateInFlight || roView) return; // roView: botão some (R11) — guarda redundante
+  if (!sid) return; // R11: sem sessão ativa não há rotação (botão hidden; defesa)
+  if (busy || retryInfo || rotateBusy409 || serveDown) { syncControls(); return; } // já bloqueado — nada a fazer
+  const g = gen;
+  rotateInFlight = true;
+  rotateError = '';
+  syncControls();
+  try {
+    const j = await postJSON('/api/chat/rotate', { agentId });
+    if (closed || gen !== g) return;
+    rotateBusy409 = false;
+    rotateError = '';
+    if (j && j.archived === true) {
+      // R7: transação de rotação done — ponteiro cai p/ NULL, ctx zerado; o sid
+      // antigo sai da aba e vira item do seletor (recarregado abajo via F2)
+      sid = null;
+      hydrated = true;
+      retryInfo = null;
+      busy = false;
+      clearMessages();
+      hideSendError();
+      syncEmptyState('reset'); // A.7 — R20: estado vazio pós-rotação é a mensagem de rotação
+      if (els.histSel) els.histSel.value = '';
+      refreshControls();
+      updateTitle();
+      updateChip();
+      loadArchive(); // lista ganha o item recém-arquivado (F2: resumo já preenchido)
+      announce(TXT_EMPTY_RESET);
+    } else {
+      // {ok:true, archived:false} — R10 no-op: não havia sessão p/ arquivar; o
+      // estado da aba não muda. Silencioso (não é falha — sem A.9).
+      syncControls();
+    }
+  } catch (e) {
+    if (closed || gen !== g) return;
+    rotateInFlight = false;
+    if (e && e.message === 'busy') {
+      rotateBusy409 = true; // E8: aviso A.4 até liberar (após idle/sucesso)
+    } else {
+      rotateError = TXT_ROTATE_FAIL; // A.9: 503/rede/4xx genérico
+    }
+    syncControls();
+  } finally {
+    if (!closed && gen === g) rotateInFlight = false;
+    syncControls();
+  }
+}
+
+// Entrada no modo somente-leitura (R15/R16/R17) de um item arquivado:
+// snapshot da sessão ativa p/ ação de saída (R20 — sem ativa => "Iniciar nova
+// sessão"); sid vira o item; vista estática (sem SSE/asks); título = resumo
+// da sessão (A.11 fallback). Retorna false se o item já está em vista.
+function enterReadOnly(item) {
+  if (closed || !item || typeof item.sessionId !== 'string' || !item.sessionId) return false;
+  if (roView && roView.sessionId === item.sessionId && hydrated) return false; // já em vista (select reposto pelo chamador)
+  if (!roView) roActiveSid = sid; // 1ª entrada do ciclo: snapshot do sid ativo (null => saída "Iniciar nova sessão", R20)
+  roView = item;
+  // flags de fluxo ativo: limpeza p/ a entrada não herdar estado da sessão ativa
+  retryInfo = null;
+  busy = false;
+  sendFailed = false;
+  cancelInFlight = false;
+  cancelFailed = false;
+  lastSend = null;
+  for (const k of Array.from(pendingSends.keys())) pendingSends.delete(k);
+  sendInFlight = false;
+  hideSendError();
+  clearMessages(); // esvazia a lista anterior (ativa ou outro arquivado) antes da hidratação do item
+  asks.clear();    // cards de ask saem do DOM via clearMessages; o Map precisa de limpeza manual
+  // (asks da sessão ativa são re-buscados do pending na saída — loadActive/hydrate)
+  sid = item.sessionId; // vista reusa o mesmo fluxo de hidratação/estado do chat
+  sessTitle = (typeof item.summary === 'string' && item.summary.replace(/\s+/g, ' ').trim()) || TXT_NO_MSGS;
+  updateTitle();
+  renderBanner(); // guard roView: delegação/offline some (robar é o feedback do modo)
+  syncRoBar();
+  updateChip();
+  hydrate(sid);
+  announce(TXT_RO_BAND);
+  return true;
+}
+
+// Saída do modo somente-leitura (R16/R20):
+// - toActive=true  => volta p/ sessão ativa (carrega ponteiro; sem ptr/rede ok
+//   => estado frio A.8 — hidratação decide);
+// - toActive=false ("Iniciar nova sessão") => estado vazio A.7, ctx zerado.
+function exitReadOnly(toActive) {
+  if (closed || !roView) return;
+  roView = null;
+  const hadActive = !!roActiveSid;
+  roActiveSid = null;
+  sid = null; // vista read-only usa sid p/ o item; sai-sempre-reset (R20)
+  retryInfo = null;
+  busy = false;
+  sendFailed = false;
+  cancelInFlight = false;
+  cancelFailed = false;
+  lastSend = null;
+  sendInFlight = false;
+  hideSendError();
+  hideHydrateError();
+  clearMessages();
+  if (els.histSel) els.histSel.value = '';
+  syncRoBar();
+  updateChip();
+  if (toActive && hadActive) {
+    sessTitle = ''; // título re-vem do ponteiro (loadActive)
+    updateTitle();
+    loadActive(); // sem ptr ou rede ok: A.8 frio (hidratação/syncEmptyState 'cold')
+  } else {
+    // sem sessão ativa para voltar: novo contexto zerado (A.7 — R20)
+    hydrated = true;
+    sessTitle = '';
+    updateTitle();
+    syncEmptyState('reset');
+    refreshControls();
+    updateChip();
+    announce(TXT_EMPTY_RESET);
+  }
+  syncControls();
+}
+
+// Faixa read-only (contrato §3.4): A.5 + ação de saída única por estado.
+// Sem ativa (roActiveSid null) => "Iniciar nova sessão"; com ativa => "Voltar
+// para sessão ativa". aria-label idêntico ao texto. Sempre habilitada: o
+// ponteiro lê o SQLite do site, sem dependência do serve.
+function syncRoBar() {
+  if (!els.roBar) return;
+  if (!roView) { els.roBar.hidden = true; els.roBar.textContent = ''; return; }
+  els.roBar.hidden = false;
+  els.roBar.textContent = '';
+  const txt = el('span', 'chat-robar-text', TXT_RO_BAND);
+  const goActive = !!roActiveSid;
+  const btn = el('button', 'chat-robar-btn', goActive ? TXT_RO_BACK : TXT_RO_NEW);
+  btn.type = 'button';
+  btn.setAttribute('aria-label', goActive ? TXT_RO_BACK : TXT_RO_NEW);
+  btn.addEventListener('click', () => { if (!closed && roView) exitReadOnly(goActive); });
+  els.roBar.appendChild(txt);
+  els.roBar.appendChild(btn);
 }
 
 // ---------- envio (spec §6.6/AC-04/AC-24) ----------
 // messageID do cliente (D4): aceito = POST 200 OU prompt.admitted/prompted do
 // mesmo messageID (o primeiro que chegar). Textarea só limpa no ACEITE.
 function sendMessage() {
-  if (closed || !agentId || serveDown || !hydrated) return;
+  if (closed || !agentId || serveDown || !hydrated || roView) return; // roView: conversa arquivada é estática (R5)
   const text = (els.ta.value || '').trim();
   if (!text) return;
   const g = gen;
@@ -1758,7 +2185,7 @@ function resendLast() {
 // ---------- cancelar (spec §6.7) ----------
 let cancelFailed = false;
 function cancelSession() {
-  if (!sid || cancelInFlight || serveDown) return;
+  if (!sid || cancelInFlight || serveDown || roView) return; // roView: botão oculto (defesa em profundidade)
   const g = gen;
   cancelInFlight = true;
   cancelFailed = false;
@@ -1788,6 +2215,7 @@ function afterIdle() {
   els.resendBtn.hidden = true;
   busy = false;
   retryInfo = null;
+  rotateBusy409 = false; // E3/E8: agente liberou => aviso A.4 some e botão habilita
   // selos "Na fila" pertencem à mensagem admitida; idle => fila drenada
   for (const mid of Array.from(queuedMids)) unmarkQueued(mid);
   closeAllDelegations(false);
@@ -1838,8 +2266,9 @@ function markServeUp() {
   renderBanner();
   refreshControls();
   updateChip();
-  // reconexão do serviço => re-hidrata o que veio no intervalo
-  if (sid) loadSessions();
+  // reconexão do serviço => re-hidrata o que veio no intervalo (read-only:
+  // loadActive early-return mantém a vista arquivada — R15)
+  if (sid) loadActive();
 }
 
 // ---------- deltas de streaming (stub por partID; convergência via part.updated) ----------
@@ -1878,6 +2307,9 @@ function applyDelta(mid, partId, field, delta) {
 // ---------- dispatcher SSE (contrato §3: envelope {type,sessionID,agentId,data}) ----------
 function handleEnvelope(envelope) {
   if (closed || !envelope || typeof envelope !== 'object') return;
+  // read-only (R15/E5): a vista é ESTÁTICA — eventos SSE são ignorados. O
+  // estado do agente ativo é re-sincronizado na saída (loadActive/fetchStatus).
+  if (roView) return;
   const envSid = typeof envelope.sessionID === 'string' ? envelope.sessionID : null;
   const ev = envelope.data;
   if (!ev || typeof ev !== 'object' || typeof ev.type !== 'string') return;
@@ -1967,7 +2399,7 @@ function onSessionCreated(p) {
   // adoção: o agente começou a sessão diretamente (ex.: outra aba/disparo)
   sid = newSid;
   hydrated = false;
-  loadSessions();
+  loadActive();
 }
 
 function onSessionUpdated(p) {
@@ -2202,6 +2634,16 @@ function resetState() {
   pendingNew = false;
   serveDown = false;
   bannerKind = null;
+  // demanda chat-sqlite-historico: estado do ciclo rotação/read-only volta ao
+  // default (E6/R15: troca de agente/reabertura descartam read-only — nada lê
+  // do modo anterior)
+  roView = null;
+  roActiveSid = null;
+  archiveItems = [];
+  rotateInFlight = false;
+  rotateBusy409 = false;
+  rotateError = '';
+  hydrateSeq = 0;
   if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null; }
   dirtyRenders.clear();
   if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
@@ -2217,7 +2659,8 @@ function open(drawer, agentIn, optsIn) {
   agentId = agentIn.id;
   buildShell(agentIn, optsIn || {});
   refreshControls(); // input desabilitado até hidratar (ou serviço voltar)
-  loadSessions();
+  loadActive();      // ponteiro decide a sessão exibida (contrato §3.1 — nunca list[0])
+  loadArchive();     // seletor de arquivadas (R18: SQLite do site; independente do serve)
   startHealth();
 }
 
@@ -2258,7 +2701,7 @@ function onEvent(envelope) {
 function onReconnect() {
   if (closed) return;
   seenEvts.clear();
-  loadSessions();
+  loadActive(); // read-only: early-return mantém a vista arquivada (R15)
   startHealth();
 }
 

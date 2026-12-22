@@ -8,3 +8,8 @@ data/
 
 # dependencias (projeto zero-dep, mas previne)
 node_modules/
+
+# SQLite próprio do site (demanda chat-sqlite-historico) — estado runtime local
+*.db
+*.db-wal
+*.db-shm
