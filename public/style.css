@@ -357,6 +357,19 @@ canvas#scene:active { cursor: grabbing; }
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
 
+/* Linha-resumo fixa (contrato drawer_chat D3): "Atribuído por <from> · <hh:mm:ss>"
+ * — fora do .drawer-body (não rola com o feed), exibida só quando há evento task.
+ * Linha única com ellipsis (from pode ter até 120 chars; tooltip nativo cobre). */
+.drawer-assigned {
+  padding: 6px 16px;
+  font-size: 11px;
+  color: var(--text-dim);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .drawer-body {
   flex: 1;
   overflow-y: auto;
@@ -391,25 +404,22 @@ canvas#scene:active { cursor: grabbing; }
   font-weight: 600;
   margin-bottom: 4px;
 }
-.drawer-think {
-  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--text-dim);
-  white-space: pre-wrap;
-  word-break: break-word;
+/* Bloco de texto colapsável do feed (drawer_chat): clamp visual de ~6 linhas +
+ * botão "expandir/recolher". Mecânico compartilhado pelas 4 partes colapsáveis
+ * (raciocínio, resposta do agente, texto da tarefa, mensagem do usuário); a
+ * classe de tipo (.drawer-think, .drawer-msg, ...) cuida da tipografia. */
+.drawer-collapsible {
   display: -webkit-box;
   -webkit-line-clamp: 6;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  margin: 6px 0;
 }
-.drawer-think.open {
+.drawer-collapsible.open {
   display: block;
   -webkit-line-clamp: none;
   overflow: visible;
 }
-.drawer-think-toggle {
+.drawer-toggle {
   background: none;
   border: none;
   padding: 2px 0;
@@ -418,7 +428,64 @@ canvas#scene:active { cursor: grabbing; }
   text-decoration: underline;
   cursor: pointer;
 }
-.drawer-think-toggle:hover { color: var(--text); }
+.drawer-toggle:hover { color: var(--text); }
+.drawer-toggle[hidden] { display: none; }
+
+.drawer-think {
+  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 6px 0;
+}
+
+/* Resposta do agente (steps[].text — bloco .drawer-msg do feed): corpo de
+ * mensagem de chat, cor/tamanho primários contrastando com os metadados do
+ * bloco (prefixo/tokens em dim 10–11px). */
+.drawer-msg {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 6px 0;
+}
+
+/* Tarefa recebida (events kind:'task' — bloco .drawer-task do feed): destaque
+ * informativo --done (azul da paleta) — borda esquerda 2px + fundo sutil;
+ * distinta dos chips de status (semântica de status) e do amarelo --thinking. */
+.drawer-step.drawer-task {
+  border-left: 2px solid var(--done);
+  background: color-mix(in srgb, var(--done) 6%, rgba(255, 255, 255, 0.04));
+}
+.drawer-task-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--done);
+  margin: 2px 0 4px;
+  overflow-wrap: anywhere;
+}
+.drawer-task-text {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 4px 0;
+}
+
+/* Mensagem do usuário (events kind:'user' — bloco .drawer-user do feed): neutra,
+ * sem acento cromático (fala base do chat; o prefixo "Você" já identifica o autor). */
+.drawer-user-text {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 2px 0;
+}
 
 .drawer-tools {
   display: flex;

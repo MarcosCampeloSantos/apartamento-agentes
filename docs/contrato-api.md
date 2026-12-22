@@ -174,3 +174,66 @@ GET e SSE `agent:update`/`agent:create` preservam quando presentes):
 ## Demanda status_precisao (2026-12-21)
 
 Nota: o bridge passa a emitir `status: "error"` — último part não-terminal além do teto de atividade (R4 "Travado — …") ou tool com `state.status='error'` (R5 "Erro na ferramenta: <nome>"); shape do payload inalterado e `'error'` já consta em `VALID_STATUS` do server.
+
+## Demanda drawer_chat (2026-12-21)
+
+Feed de conversa no drawer: campos novos e **opcionais** dentro de `insights`
+(payload do PATCH `/api/agents/:id` feito pelo bridge; atravessa POST/PATCH/GET/SSE
+via `server.sanitizeInsights`). Retrocompat: payloads antigos (sem `text`/`events`)
+renderizam exatamente como hoje; nenhum campo existente muda de tipo.
+
+### 1. `insights.steps[].text` (opcional) — resposta da passo a passo
+
+- String ≤ **800** chars: concat das parts `type='text'` da mensagem assistant
+  (join `'\n\n'`, trim). Campo **ausente** quando a mensagem não tem part text
+  com conteúdo não-whitespace (FE omite o bloco — retrocompat).
+- `thinking/tools/tokens/id/ts` inalterados (shape do drawer-desc intacto).
+
+### 2. `insights.events[]` (opcional) — entradas de conversa, ASC por ts
+
+Presente somente quando há ao menos uma entrada. Cada entrada:
+
+```json
+{ "kind": "task",  "id": "task:<callID>", "ts": "<ISO>", "from": "Tech Lead",
+  "origin": "delegacao", "text": "<descrição ≤1200>" }
+{ "kind": "user",  "id": "<messageId>",   "ts": "<ISO>", "text": "<msg ≤800>" }
+```
+
+- **`kind:'task'`** (sessões com `parent_id` — gate pela coluna da própria
+  sessão, zero queries no gate): `id` estável `task:<callID>` da part task do
+  pai (fallback `task:<sessionId>`); `ts` = `time_created` da sessão filha
+  (spawn); `from` (§4.2) = agente da sessão pai → `build/plan/tech-lead` ⇒
+  `"Tech Lead"`, senão `nameFor(agenteDoPai)`, irresolvível ⇒
+  `"origem desconhecida"` (string ≤ **120**, nunca vazia); `origin` (§4.3) =
+  `"delegacao"` quando a descrição vem da part task do pai
+  (`state.input.prompt`, fallback `description`), `"inicio"` quando vem da
+  1ª msg user da filha; **omitido** quando não há descrição resolvível
+  (`text: ""` — entrada permanece com o rótulo "Tarefa recebida de <from>").
+  `text` ≤ **1200** (`""` permitido).
+- **`kind:'user'`** — **somente fonte global** (card Tech Lead); cards de
+  subagente nunca trazem (a única msg user da filha é o prompt de delegação,
+  já representado pela `task`). `id` = messageId; `text` = parts text da msg
+  (≤ **800**); msg user sem text não-vazio é **omitida** (não ocupa slot).
+- Sem `origin` em `kind:'user'`.
+
+### 3. Janela unificada de 14 (decisão D2 do Tech Lead)
+
+`steps + events` merges ASC por ts; retém no máx. **14** entradas. A entrada
+`task` é **sempre preservada** (ocupa 1 slot; as demais preenchem as 13 mais
+recentes). Consequência aceita: no card global os steps podem ser <12 quando o
+usuário tem turns recentes (margem do SELECT = 16 mensagens DESC por tick).
+
+### 4. Sanitização no server (`sanitizeInsights`)
+
+- `steps`: teto 14 (mantém as mais recentes); `text` clamp 800, ausente/vazio ⇒
+  campo omitido (payload antigo não ganha o campo).
+- `events[]`: validação **por evento** — `kind` ∈ {task,user}; `id` string
+  não-vazia; `ts` string; `from` string ≤120 (task); `origin` opcional ∈
+  {delegacao,inicio} (task); `text` string ≤1200 (task, `""` ok) / ≤800 (user,
+  vazio ⇒ descarta). Evento malformado ⇒ **descarta só ele**; array malformado
+  (não-array) ou vazio após filtragem ⇒ **omite `events`** — o feed segue com
+  steps e a resposta permanece **2xx** (nunca 500 por events malformado).
+- Guard ~64 KB sobre a entrada: excedeu ⇒ campo inteiro `undefined` (intacto).
+- `insightsSig` (bridge): dedupe do push agora inclui os ids dos events
+  (`<lastStepId>|<tokens.total>|<eventIds join ','>`) — evento novo (task
+  surgindo, nova msg do usuário) gera PATCH; conteúdo estável não gera.
