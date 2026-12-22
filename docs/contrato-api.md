@@ -170,3 +170,7 @@ GET e SSE `agent:update`/`agent:create` preservam quando presentes):
 - **Whitelist:** `'esperando'` entra em `VALID_STATUS` do server (antes,
   PATCH com o status novo responderia 400). Status fora da whitelist continua
   400.
+
+## Demanda status_precisao (2026-12-21)
+
+Nota: o bridge passa a emitir `status: "error"` — último part não-terminal além do teto de atividade (R4 "Travado — …") ou tool com `state.status='error'` (R5 "Erro na ferramenta: <nome>"); shape do payload inalterado e `'error'` já consta em `VALID_STATUS` do server.

@@ -5,14 +5,31 @@ const { scanDefs, nameFor } = require('./agent-defs');
 
 const API = 'http://localhost:3000';
 const DB = 'C:/Users/marco/.local/share/opencode/opencode.db';
-const ACTIVE_MS = 10000;
 const LOOP_MS = 3000;
 // BRIDGE_IDLE_SECONDS: segundos sem atividade para considerar o agente ocioso
 // (default 120s). Mesmo padrão de config do server.js (Number(process.env.X) || default).
-// Ferramenta em andamento mantém o agente 'working' dentro dessa janela — a row
-// do part não atualiza enquanto a tool roda, então tools longas não fariam o
-// card cair para idle; tool presa em 'running' (sessão morta) vira idle no limiar.
+// R2 (demanda status_precisao): o limiar só derruba o status quando o último
+// part é terminal-comum (ou limbo — tool completed); part NÃO-terminal (geração
+// /tool em curso) mantém o status corrente por qualquer idade até o teto R4
+// (STUCK_MIN_* abaixo) — a row do part não atualiza durante a execução.
 const IDLE_MS = Math.max(1, Number(process.env.BRIDGE_IDLE_SECONDS) || 120) * 1000;
+
+// Tetos de "stuck" (demanda status_precisao, R4 — decisão TL: constantes
+// INTERNAS em minutos, sem env nova). Último part NÃO-terminal com idade
+// (quiet) acima do teto do seu tipo vira status 'error' ("Travado — ..."):
+// o runtime opencode não escreve heartbeat durante geração/tool, então a
+// idade é medida só por time_updated. Valores generosos de propósito —
+// falso-error é pior que working longo; o teto só deve pegar processo morto.
+// QA verifica os valores por inspeção de código (critério 9) e o
+// comportamento numa cópia do bridge com os tetos reduzidos ÷100.
+const STUCK_MIN_TASK = 30; // ferramenta 'task' (delegação) — DB real: task máx 23 min concluída
+const STUCK_MIN_TOOL = 15; // demais ferramentas (bash etc.) — DB real: bash máx 7 min
+const STUCK_MIN_GEN = 20; // reasoning/text em geração — DB real: geração máx 207 s;
+// fallback para step-start/part desconhecido (não tipado na spec §4/R4 — ver
+// stuckOfLastPart): mesmo teto de geração, coerente com "teto só pega morto".
+const STUCK_MS_TASK = STUCK_MIN_TASK * 60 * 1000;
+const STUCK_MS_TOOL = STUCK_MIN_TOOL * 60 * 1000;
+const STUCK_MS_GEN = STUCK_MIN_GEN * 60 * 1000;
 
 // Conjunto de sessões que alimenta o card 'global' (mode primary): o mesmo
 // filtro que globalState já usa para escolher a sessão de exibição.
@@ -60,13 +77,17 @@ function detailFromPartData(raw) {
 // Detalhes do último part usados na decisão de status quando a sessão está
 // quieta: type, reason do step-finish e se há ferramenta em andamento
 // ('running'/'pending' — tudo que ainda não é 'completed'/'error').
+// toolError (demanda status_precisao, R5): state.status === 'error' — sinal
+// terminal que vira status 'error' ("Erro na ferramenta: <nome>").
 function partInfo(raw) {
   try {
     const d = JSON.parse(raw);
     const info = { type: d.type, reason: d.reason };
     if (d.type === 'tool') {
       const st = d.state && d.state.status;
+      info.toolStatus = typeof st === 'string' ? st : '';
       info.toolInProgress = st === 'running' || st === 'pending';
+      info.toolError = st === 'error';
       info.toolName = toolNameOf(d);
     }
     return info;
@@ -79,6 +100,223 @@ function partInfo(raw) {
 // (a mensagem atingiu o teto de output — limit.output).
 function isTruncatedPart(info) {
   return info.type === 'step-finish' && info.reason === 'length';
+}
+
+// ---------- tabela de decisão unificada (demanda status_precisao, R1–R5) ----------
+// Precedência obrigatória (spec §4): truncated (1) > error — R5 tool-error /
+// R4 stuck (2) > esperando §2b+R3 (3) > thinking/working — R2 (4) >
+// done/idle (5). Vale para OS DOIS caminhos de decisão: globalState (ramos
+// ativo E morto — R1: o global passa a espelhar a tabela do agentState,
+// incluindo lastMessageFinish no ramo ativo) e agentState (ramos 1/2/3).
+
+// Part terminal COMUM (R2 / precedência 5): step-finish com reason ≠ 'length'
+// OU text em mensagem realmente finalizada no DB (isLastPartInFinalizedMessage
+// — §2b ciclo 2, não regredir). step-finish reason='length' é truncamento
+// (isTruncatedPart — precede, nunca terminal-comum); text em mensagem em
+// andamento é NÃO-terminal (geração em curso — R2 mantém o status corrente
+// até o teto R4).
+function isTerminalPartInfo(db, info, sessionId) {
+  if (!info || !info.type) return false;
+  if (info.type === 'step-finish') return info.reason !== 'length';
+  if (info.type === 'text') return isLastPartInFinalizedMessage(db, sessionId);
+  return false;
+}
+
+// Mensagem de erro best-effort de uma tool com state.status='error' (R5).
+// Campos observados no DB real (probe 2026-12-21, read-only): state.error
+// (string — presente em TODOS os tools em erro do DB, ex. grep "Ripgrep JSON
+// record exceeded 65536 bytes"); fallbacks state.output / state.metadata.output
+// (saída parcial de tools interrompidas). Normalizada em UMA linha e
+// truncada em ~120 chars. NUNCA lança: a extração nunca pode impedir a
+// emissão do status 'error' (sem mensagem → só o nome no detail).
+function toolErrorMsgOf(raw) {
+  try {
+    const d = JSON.parse(raw);
+    const st = d && d.state;
+    if (!st || typeof st !== 'object') return '';
+    const candidates = [st.error, st.output, st.metadata && st.metadata.output];
+    for (const c of candidates) {
+      if (typeof c === 'string' && c.trim()) {
+        return c.replace(/\s+/g, ' ').trim().slice(0, 120);
+      }
+    }
+  } catch {
+    // part ilegível — sem mensagem extraível (detail fica só com o nome)
+  }
+  return '';
+}
+
+// Teto de stuck (ms) por tipo de último part NÃO-terminal (R4): tool 'task'
+// = STUCK_MIN_TASK; demais tools = STUCK_MIN_TOOL; reasoning/text em geração
+// = STUCK_MIN_GEN. Fallback (step-start / part não reconhecido — tipos
+// incluídos na definição de NÃO-terminal da spec §4 sem teto próprio na
+// tabela R4): STUCK_MIN_GEN, coerente com "teto generoso, só pega processo
+// morto" (decisão de implementação registrada no handoff BE).
+function stuckCeilingMs(info) {
+  if (!info || !info.type) return STUCK_MS_GEN;
+  if (info.type === 'tool') {
+    return info.toolName === 'task' ? STUCK_MS_TASK : STUCK_MS_TOOL;
+  }
+  return STUCK_MS_GEN; // reasoning, text em geração, step-start, desconhecido
+}
+
+// Detail R4 quando o último part NÃO-terminal estourou o teto (idade = quiet):
+// 'Travado — ferramenta sem atividade há N min' / 'Travado — geração sem
+// atividade há N min' (N = floor dos minutos — strings EXATAS da spec §4/R4;
+// QA regex critérios 7/8). null quando não há stuck (part terminal, tipo
+// terminal-comum, ou idade dentro do teto).
+function stuckDetailOf(info, quietMs) {
+  if (!info || !info.type) return null;
+  const ceiling = stuckCeilingMs(info);
+  if (!(quietMs > ceiling)) return null;
+  const minutes = Math.floor(quietMs / 60000);
+  if (info.type === 'tool') return 'Travado — ferramenta sem atividade há ' + minutes + ' min';
+  return 'Travado — geração sem atividade há ' + minutes + ' min';
+}
+
+// Órfã NÃO resolvível (decisão D1 corrigida do contrato status_precisao): a
+// task running não aponta para sessão filha alguma (sem metadata.sessionId
+// existente, sem filha via parent_id — só subagent_type). Órfã ⇒ SEM
+// 'esperando' em qualquer janela (critério 14 redigido: "nunca esperando");
+// o card segue a análise própria do pai (a tool task é último part
+// NÃO-terminal ⇒ R2 mantém 'working' com o nome até o teto de 30 min ⇒ R4
+// 'error' stuck). A proteção R3 (filho vivo — critérios a/b/c de
+// hasLivingChild) vale APENAS havendo sessão filha resolvível.
+function isOrphanRunningTask(db, taskData, parentSessionId) {
+  return findLivingChildSession(db, taskData, parentSessionId) === null;
+}
+
+// Último part NÃO-terminal para os fins do R4/R2 (spec §4 — definição formal):
+// step-start, reasoning, text em mensagem NÃO finalizada, tool com
+// state.status ∈ {running, pending} (ou SEM status terminal recuperável —
+// ausente/desconhecido), part não reconhecido/ilegível. EXCLUI: step-finish
+// (terminal-comum, ou truncamento se reason='length'), text em mensagem
+// finalizada (terminal-comum) e tool 'completed' (status terminal
+// recuperável — nem terminal-comum nem stuck-eligible: no limiar cai em
+// precedência 5 'idle … encerrada' como hoje; dentro do limiar mantém a
+// montagem corrente).
+function isStuckEligiblePart(db, info, sessionId) {
+  if (!info || !info.type) return true; // ilegível/vazio — conservador: R4 pega processo morto
+  if (info.type === 'step-finish') return false;
+  if (info.type === 'text') return !isLastPartInFinalizedMessage(db, sessionId);
+  if (info.type === 'tool') return info.toolStatus !== 'completed';
+  return true; // reasoning, step-start, desconhecido
+}
+
+// ---------- núcleo de decisão compartilhado (R1–R5, tabela unificada) ----------
+// Aplica a ordem de precedência OBRIGATÓRIA (spec §4) sobre o último part de
+// UMA sessão: 1 truncado > 2 error (R5 tool-error ∨ R4 stuck) > 3 esperando
+// (§2b + R3) > 4 thinking/working (R2) > 5 done/idle. Usado por globalState
+// (ramos ativo E morto — R1) e agentState (ramos 1/2/3) — os ramos do global
+// espelham a MESMA tabela (nota 1 da formalização da spec).
+// Parâmetros:
+// - db, sessionId: leitura read-only;
+// - raw/quiet/info: linha do último part (data bruta + idade + partInfo);
+// - fmt: { trunc, errR5(detail), errR4(detail), work(detail), done(detail),
+//   idle } — strings de task por classe de decisão, montadas pelo chamador no
+//   padrão do path (byAgent: 'Sessão "<título>" — <detail>'; global:
+//   '<detail> — sessão "<título>"'). `done` recebe o detail do último part
+//   (global monta com ele — R1; byAgent mantém a string fixa 'concluída').
+// Retorno: o state final ({ status, task[, waitingFor] }) — todos os overlays
+// (esperando do ramo morto, limiar) são resolvidos AQUI, não pelo chamador.
+function decideLastPart(db, opts) {
+  const { sessionId, raw, quiet, info, fmt } = opts;
+  // 1) truncated — sempre vence (interseção 'esperando + truncated').
+  //    Sinal 1: último part step-finish reason='length'. Sinal 2: última
+  //    mensagem finish='length' — APLICADO EM TODAS AS JANELAS E SEM GATE por
+  //    tipo de part (decisão registrada no handoff BE: precedência 1 'sempre
+  //    vence'; espelha o ramo morto do global de hoje, bridge.js:488-489 —
+  //    comportamento atual intacto citado pelo critério 22).
+  if (isTruncatedPart(info) || lastMessageFinish(db, sessionId) === 'length') {
+    return { status: 'truncated', task: fmt.trunc };
+  }
+  // 2a) R5 — tool com state.status='error': sinal terminal (vence espera e
+  //     atividade; vale dentro e além do limiar — critério 16). Mensagem
+  //     best-effort ~120 chars (toolErrorMsgOf); sem mensagem, só o nome — a
+  //     extração NUNCA impede a emissão do status. Precedência 1>2: com a
+  //     mensagem finish='length' o truncamento (acima) vence (critério 17).
+  if (info.type === 'tool' && info.toolError) {
+    const msg = toolErrorMsgOf(raw);
+    const detail = 'Erro na ferramenta: ' + (info.toolName || 'tool') + (msg ? ' — ' + msg : '');
+    return { status: 'error', task: fmt.errR5(detail) };
+  }
+  // 2b) R4 — último part NÃO-terminal com quiet > teto do tipo: 'error'
+  //     stuck (strings EXATAS da spec §4/R4; N = floor dos minutos). Tool
+  //     'completed' não é stuck-eligible (status terminal recuperável).
+  if (isStuckEligiblePart(db, info, sessionId)) {
+    const stuck = stuckDetailOf(info, quiet);
+    if (stuck) return { status: 'error', task: fmt.errR4(stuck) };
+  }
+  // Detail fino do último part (detailFromPartData) — base das montagens de
+  // 'esperando' (produto §3.3 — a decisão de espera não altera a montagem) e
+  // de 'thinking/working' (R2). Tool 'completed' (nem terminal-comum, nem
+  // stuck-eligible — limbo da spec): dentro do limiar mantém a montagem da
+  // janela 2 de hoje ('Atividade em curso'); além do limiar cai em precedência
+  // 5 'idle … encerrada' (comportamento atual do ramo 3 — decisão registrada
+  // no handoff BE).
+  const fine = detailFromPartData(raw);
+  const limbo = info.type === 'tool' && info.toolStatus === 'completed';
+  const detail = limbo ? 'Atividade em curso' : fine.detail;
+  const pastLimiar = quiet > IDLE_MS;
+  // 3) esperando — delegação viva (§2b + R3: task running do próprio card,
+  //    idade do part task ≤ teto 30 min, filha RESOLVÍVEL — órfã D1 nunca
+  //    espera, detectEsperando já exclui). Gate do ciclo 3 (§2b): ALÉM do
+  //    limiar de ociosidade a espera só sobrevive com filho vivo
+  //    (hasLivingChild — critérios a/b/c do R3: part não-terminal dentro do
+  //    teto ∨ link canônico de spawn ∨ atividade dentro do limiar); R3 diz
+  //    'fica esperando (ou working, conforme as regras §2b existentes para o
+  //    último part)' — o gate §2b vale no ramo morto. Com link canônico
+  //    (metadata.sessionId) o gate sempre passa ⇒ interseção #2 (filho done
+  //    há > limiar + task running ⇒ pai CONTINUA esperando) e interseção #4
+  //    (terminal finalizado + task running ⇒ espera) valem para o caso real
+  //    do DB (task running tem metadata.sessionId — probe 2026-12-21).
+  const waitingFor = detectEsperando(db, info, sessionId);
+  if (waitingFor !== null && (!pastLimiar || livingChildGate(db, sessionId))) {
+    const wf = { status: 'esperando', task: fmt.work(detail) };
+    if (waitingFor) wf.waitingFor = waitingFor;
+    return wf;
+  }
+  // (gate reprovado além do limiar: a espera morre — ciclo 3 — e o card
+  //  segue a análise própria do pai nos passos 4/5; 'jamais idle/done' de R3
+  //  permanece garantido estruturalmente: task running ≤ teto é
+  //  não-terminal ⇒ passo 4/2b, nunca done/idle.)
+  // 4) thinking/working — último part NÃO-terminal (R2): mantém o status
+  //    corrente (detailFromPartData fino: 'Raciocínio em curso', 'Executando
+  //    ferramenta: X', 'Processando mensagens') POR QUALQUER IDADE até o teto
+  //    R4 (2b acima) — o limiar de ociosidade NÃO derruba (critérios 4/5/6).
+  //    Limbo (tool completed)-além-do-limiar cai em idle (precedência 5:
+  //    'não há parte terminal aplicável' — comportamento atual do ramo 3).
+  if (!isTerminalPartInfo(db, info, sessionId)) {
+    if (limbo && pastLimiar) return { status: 'idle', task: fmt.idle };
+    return { status: fine.status, task: fmt.work(detail) };
+  }
+  // 5) done — último part terminal-comum sem espera viva: turno encerrado.
+  //    O idle de 'sessão registrada sem atividade' (!p) é decisão do
+  //    chamador (string própria por path).
+  //    Arbitragem TL (2026-12-21): card done não pode alegar processamento —
+  //    com último part `text` em mensagem finalizada (nesse caso o default de
+  //    detailFromPartData é 'Processando mensagens'), o detail passa a
+  //    'Passo concluído' (mesmo detail do step-finish reason≠length). byAgent
+  //    intocado: seu done ignora detail ('<título> concluída').
+  const doneDetail = info.type === 'text' ? 'Passo concluído' : detail;
+  return { status: 'done', task: fmt.done(doneDetail) };
+}
+
+// Gate do ciclo 3 (§2b) para além do limiar: a espera só sobrevive com filho
+// vivo (hasLivingChild — critérios a/b/c do R3). Detecta a task running da
+// sessão (mesma query de detectEsperando) e avalia o gate; qualquer falha de
+// leitura ⇒ false (sem espera — conservador, como o ciclo 3).
+function livingChildGate(db, sessionId) {
+  const row = findRunningTaskRow(db, sessionId);
+  if (!row) return false;
+  let taskData = null;
+  try {
+    taskData = JSON.parse(row.data);
+  } catch {
+    return false;
+  }
+  if (!taskData) return false;
+  return hasLivingChild(db, taskData, sessionId);
 }
 
 // finish da última mensagem da sessão ('length' = bateu no teto de output).
@@ -134,16 +372,18 @@ function isLastPartInFinalizedMessage(db, sessionId) {
 
 // ---------- status 'esperando' (demanda status_esperando, 2026-12-21) ----------
 // Parte tool 'task' mais recente com status 'running' na sessão de exibição
-// (D1: apenas a mais recente — 0 casos de simultâneas observados). Read-only;
+// (D1: apenas a mais recente — 0 casos de simultâneas observadas). Read-only;
 // qualquer erro (DB ilegível/query) -> null: sem espera neste tick, o próximo
 // tenta de novo. Trigger é SOMENTE 'running' ('pending' nunca foi observado no
 // DB — achado 1 do Produto; se um dia surgir, não dispara espera).
-function findRunningTask(db, sessionId) {
+// Versão com linha completa (data + time_updated) — a idade do part task
+// participa do limite R3 (proteção vale enquanto a idade ≤ teto 30 min).
+function findRunningTaskRow(db, sessionId) {
   if (!sessionId) return null;
   try {
     const row = db
       .prepare(
-        `SELECT data FROM part
+        `SELECT data, time_updated AS t FROM part
          WHERE session_id = ?
            AND json_extract(data, '$.type') = 'tool'
            AND (json_extract(data, '$.tool') = 'task' OR json_extract(data, '$.tool.name') = 'task')
@@ -152,7 +392,16 @@ function findRunningTask(db, sessionId) {
          LIMIT 1`
       )
       .get(sessionId);
-    if (!row) return null;
+    return row || null;
+  } catch {
+    return null;
+  }
+}
+
+function findRunningTask(db, sessionId) {
+  const row = findRunningTaskRow(db, sessionId);
+  if (!row) return null;
+  try {
     return JSON.parse(row.data);
   } catch {
     return null;
@@ -240,52 +489,96 @@ function childLastActivity(db, childId) {
   }
 }
 
+// Filho vivo (R3 alargado — demanda status_precisao, critério de
+// hasLivingChild usado no ramo morto do global e no ramo 3 do agentState):
+// a sessão filha (mesma cadeia canônica do §2b — metadata.sessionId,
+// fallback filha mais recente via parent_id) conta como VIVA se qualquer:
+// (a) último part do filho é NÃO-terminal e dentro do teto R4 do tipo dele
+//     (geração/tool em curso — lacuna de 158–207 s medida no DB, S2A: o part
+//     não atualiza durante a execução; depois do teto a filha vira error
+//     próprio — sai do critério (a)); OU
+// (b) link canônico de spawn: a task running do pai aponta para a sessão da
+//     filha (metadata.sessionId resolveu para o childId retornado) — o pai
+//     está BLOQUEADO na tool; a filha vive enquanto a task roda, mesmo
+//     quieta há > limiar (S2C/critério 11: filha terminal quieta 853 s +
+//     task running ⇒ pai continua esperando até o teto de 30 min); OU
+// (c) atividade (qualquer part/mensagem) do filho dentro do limiar IDLE_MS
+//     (regra atual do ciclo 3, intacta).
+// Órfã (nenhuma sessão filha resolvível — só subagent_type) permanece
+// "morta": false — a proteção R3 não se aplica (D1 corrigida do contrato
+// status_precisao: órfã ⇒ sem esperando; o card segue a análise própria).
+// Consultas read-only extras só quando há task running no tick.
 function hasLivingChild(db, taskData, parentSessionId) {
-  const childId = findLivingChildSession(db, taskData, parentSessionId);
-  if (!childId) return false;
-  const last = childLastActivity(db, childId);
-  if (last === null) return false;
-  return Date.now() - last <= IDLE_MS;
-}
-
-// Estado 'esperando' para os ramos que decidem por si (limiar — ciclo 3):
-// task string = montagem atual do último part (detail), como nos ramos 1/2
-// (Produto §3.3 — a decisão de espera não altera a montagem); waitingFor
-// incluído só quando resolvido (contrato §0).
-function waitingState(db, taskData, taskText, parentSessionId) {
-  const state = { status: 'esperando', task: taskText };
-  const wf = resolveWaitingFor(db, taskData, parentSessionId);
-  if (wf) state.waitingFor = wf;
-  return state;
+  try {
+    const childId = findLivingChildSession(db, taskData, parentSessionId);
+    if (!childId) return false; // órfã (D1)
+    // (b) link canônico: metadata.sessionId da task resolveu para esta filha.
+    const st = taskData && taskData.state;
+    const metaSid = st && st.metadata && typeof st.metadata.sessionId === 'string' ? st.metadata.sessionId.trim() : '';
+    if (metaSid && metaSid === childId) return true;
+    // (a) último part do filho não-terminal dentro do teto R4 dele.
+    const cp = db
+      .prepare('SELECT time_updated AS t, data AS d FROM part WHERE session_id = ? ORDER BY time_updated DESC LIMIT 1')
+      .get(childId);
+    if (cp) {
+      const cinfo = partInfo(cp.d);
+      if (!isTerminalPartInfo(db, cinfo, childId) && Date.now() - Number(cp.t) <= stuckCeilingMs(cinfo)) return true;
+    }
+    // (c) atividade recente (ciclo 3 — regra atual intacta).
+    const last = childLastActivity(db, childId);
+    if (last === null) return false;
+    return Date.now() - last <= IDLE_MS;
+  } catch {
+    return false;
+  }
 }
 
 // Detecção de 'esperando' na janela ativa. Devolve o nome de exibição do filho
 // (pode ser '' — não resolvido, waitingFor omitido) ou null quando a regra atual
-// prevalece. Precedência (tabela do contrato §1 — obrigatória, com a linha 3
-// refinada pelo TL no ciclo 2 / C6):
+// prevalece. Precedência (tabela do contrato §1 + interseções da spec §4 da
+// demanda status_precisao):
 // - truncamento ganha: último part com reason 'length' (isTruncatedPart) OU
 //   última mensagem com finish 'length' (sinal terminal pré-existente);
-// - último part terminal (text/step-finish): task running é suprimida (resíduo
-//   de sessão interrompida — done/idle atuais) SOMENTE quando o part terminal
-//   pertence a uma mensagem REALMENTE FINALIZADA no DB (finish registrado ou
-//   time.completed — isLastPartInFinalizedMessage); mensagem em andamento
-//   (text gravado durante o streaming, após a part task) + task running → a
-//   espera vence working/thinking (caso vivo do C6);
-// - caso normal (task running é o último part): espera sobrepõe
-//   working/thinking.
-// Chamada apenas nas janelas quiet <= IDLE_MS: o limiar de ociosidade mata a
-// espera (regras atuais intactas no ramo 3 de agentState / ramo morto do
-// globalState).
+// - tool 'task' running na sessão:
+//   * ÓRFÃ não resolvível (D1 corrigida — contrato status_precisao §2): SEM
+//     espera em NENHUMA janela ("nunca esperando", critério 14 redigido) — o
+//     card segue a análise própria do pai (a tool task é último part
+//     não-terminal ⇒ R2 mantém 'working' com o nome até o teto de 30 min ⇒
+//     R4 'error' stuck). Órfã = findLivingChildSession não resolve sessão
+//     (sem metadata.sessionId existente, sem filha via parent_id — só
+//     subagent_type não identifica sessão);
+//   * idade do part task > teto R3 (30 min): a proteção terminou — sem espera;
+//     segue a análise própria (se a task é o último part, o R4 stuck já valeu
+//     na precedência 2 > 3 — 'error' no pai);
+//   * caso contrário (task running ≤ teto, filha resolvível): ESPERA vence —
+//     inclusive sobre último part terminal em mensagem FINALIZADA (interseção
+//     #4: o R3 sobrescreve o done de resíduo da linha 3 do ciclo 2 enquanto a
+//     task roda ≤ teto; o done de resíduo só vale quando a task já não está
+//     running — nesse caso não há task a suprimir). Linha 3 refinada (mensagem
+//     EM ANDAMENTO + task → espera) e linha 4 (task é o último part / último
+//     part não-terminal → espera) seguem intactas.
+// Janelas: chamada por decideLastPart em TODA janela — dentro do limiar a
+// espera vale sem gate de filho; além do limiar (quiet > IDLE_MS) o gate do
+// ciclo 3 (livingChildGate → hasLivingChild com critérios a/b/c do R3) decide
+// se a espera sobrevive; órfãs (D1) nunca esperam em nenhuma janela.
 function detectEsperando(db, info, sessionId) {
   try {
     if (isTruncatedPart(info)) return null;
-    if (info && (info.type === 'text' || info.type === 'step-finish')) {
-      // Linha 3 refinada: resíduo só vale para mensagem finalizada no DB.
-      if (isLastPartInFinalizedMessage(db, sessionId)) return null;
-    }
-    const task = findRunningTask(db, sessionId);
-    if (!task) return null;
+    const taskRow = findRunningTaskRow(db, sessionId);
+    if (!taskRow) return null;
     if (lastMessageFinish(db, sessionId) === 'length') return null; // truncamento (finish:'length') ganha
+    let task = null;
+    try {
+      task = JSON.parse(taskRow.data);
+    } catch {
+      task = null;
+    }
+    if (!task) return null;
+    // D1: órfã não resolvível ⇒ nunca esperando (o card segue a análise própria).
+    if (isOrphanRunningTask(db, task, sessionId)) return null;
+    // R3: a proteção vale enquanto a idade do part task ≤ teto (30 min).
+    const taskAge = Date.now() - Number(taskRow.t);
+    if (!(taskAge <= STUCK_MS_TASK)) return null;
     return resolveWaitingFor(db, task, sessionId);
   } catch {
     return null;
@@ -296,6 +589,10 @@ function detectEsperando(db, info, sessionId) {
 // montagem atual (Produto §3.3 — a decisão de espera vem da detecção, não do
 // último part); só o status muda e waitingFor entra apenas quando resolvido
 // (contrato §0: campo presente somente quando há nome).
+// Mantida exportada sem alteração (testes isolados da demanda status_esperando,
+// bloco module.exports): a tabela unificada da demanda status_precisao
+// (decideLastPart) incorpora a mesma lógica — detectEsperando + overlay — com o
+// gate do ciclo 3 além do limiar (livingChildGate).
 function applyWaiting(db, info, sessionId, current) {
   const waitingFor = detectEsperando(db, info, sessionId);
   if (waitingFor === null) return current;
@@ -470,6 +767,13 @@ function buildAgentStats(db, agents) {
 
 // Retorna { state, sessionId } — state pode ser null (sem nada a publicar);
 // sessionId identifica a sessão de origem para extração de insights.
+// R1 (demanda status_precisao): os ramos do global (ativo E morto) espelham a
+// MESMA tabela unificada (decideLastPart) — incluindo o sinal
+// lastMessageFinish='length' (hoje checado só pelo agentState) e a checagem de
+// terminal no ramo ativo (post-turno ⇒ done, nunca 'working' falso nos 120 s).
+// Montagem global (spec §4/R4): '<detail> — sessão "<título>"'; a string de
+// idle do ramo morto ('Sessão ociosa — aguardando comandos') permanece para o
+// caso limbo (tool completed além do limiar — precedência 5).
 function globalState(db) {
   const ph = GLOBAL_ORIGIN_AGENTS.map(() => '?').join(', ');
   const live = db
@@ -482,35 +786,32 @@ function globalState(db) {
     )
     .get(live.id);
   if (!row) return { state: null, sessionId: live.id };
-  if (Date.now() - row.t > IDLE_MS) {
-    // Truncamento persiste como sinal terminal (o fluxo parou no teto de
-    // output); sem ele, a sessão está ociosa.
-    if (isTruncatedPart(partInfo(row.d)) || lastMessageFinish(db, live.id) === 'length') {
-      return { state: { status: 'truncated', task: 'Sessão truncada — teto de output atingido' }, sessionId: live.id };
-    }
-    // Ciclo 3 (decisão TL, §2b): o limiar NÃO suprime esperando quando a task
-    // running tem filho vivo (atividade da filha <= IDLE_MS) — delegações
-    // longas (> IDLE_MS de silêncio do pai). Task string = montagem do último
-    // part (detail + título), como no ramo ativo; truncated (linha 2) ganha.
-    const deadTask = findRunningTask(db, live.id);
-    if (deadTask && hasLivingChild(db, deadTask, live.id)) {
-      const { detail } = detailFromPartData(row.d);
-      const title = row.title ? ' — sessão "' + row.title + '"' : '';
-      return { state: waitingState(db, deadTask, detail + title, live.id), sessionId: live.id };
-    }
-    return { state: { status: 'idle', task: 'Sessão ociosa — aguardando comandos' }, sessionId: live.id };
-  }
-  const { status, detail } = detailFromPartData(row.d);
   const title = row.title ? ' — sessão "' + row.title + '"' : '';
-  // Task 'task' running na sessão de exibição -> 'esperando' (contrato §1);
-  // truncamento bloqueia; último part terminal bloqueia somente se a mensagem
-  // está FINALIZADA no DB (linha 3 refinada, ciclo 2 / C6); ramo morto
-  // (acima) intacto.
-  const info = partInfo(row.d);
-  const state = applyWaiting(db, info, live.id, { status, task: detail + title });
+  const state = decideLastPart(db, {
+    sessionId: live.id,
+    raw: row.d,
+    quiet: Date.now() - row.t,
+    info: partInfo(row.d),
+    fmt: {
+      trunc: 'Sessão truncada — teto de output atingido',
+      errR5: (detail) => detail + title,
+      errR4: (detail) => detail + title,
+      work: (detail) => detail + title,
+      done: (detail) => detail + title,
+      idle: 'Sessão ociosa — aguardando comandos',
+    },
+  });
   return { state, sessionId: live.id };
 }
 
+// Cards byAgent: mesma tabela unificada (decideLastPart) — as três janelas de
+// hoje colapsam numa decisão só (truncated > error R5/R4 > esperando com gate
+// do ciclo 3 além do limiar > thinking/working R2 > done/idle). Montagem
+// byAgent (spec §4/R4): 'Sessão "<título>" — <detail>'; done/idle mantêm as
+// strings atuais ('concluída'/'encerrada'). Divergências assumidas (registro
+// no handoff BE): ramo 1 (≤10 s) passa a publicar done para último part
+// terminal (espelho da tabela — R1) e o sinal lastMessageFinish='length'
+// passa a valer também nessa janela.
 function agentState(db, agentId) {
   const s = db
     .prepare('SELECT id, title, time_updated FROM session WHERE agent = ? ORDER BY time_updated DESC LIMIT 1')
@@ -521,75 +822,21 @@ function agentState(db, agentId) {
     .get(s.id);
   if (!p) return { state: { status: 'idle', task: 'Sessão "' + (s.title || agentId) + '" registrada, sem atividade' }, sessionId: s.id };
   const title = 'Sessão "' + (s.title || agentId) + '"';
-  const quiet = Date.now() - p.t;
-  const info = partInfo(p.d);
-
-  // 1) Atividade recente (<= ACTIVE_MS): status fino pelo último part
-  //    (step-finish com reason 'length' já mapeia para 'truncated'). Task
-  //    'running' na sessão sobrepõe working/thinking -> 'esperando' (contrato
-  //    §1); truncamento e último part terminal bloqueiam a espera.
-  if (quiet <= ACTIVE_MS) {
-    const { status, detail } = detailFromPartData(p.d);
-    const state = applyWaiting(db, info, s.id, { status, task: title + ' — ' + detail });
-    return { state, sessionId: s.id };
-  }
-
-  // 2) Janela de ociosidade (ACTIVE_MS..IDLE_MS): truncamento e fim de fluxo
-  //    são terminais; ferramenta em andamento mantém o agente ativo (o part
-  //    não atualiza enquanto a tool roda); o demais permanece ativo até o
-  //    limiar de ociosidade configurável. Task 'task' running vira
-  //    'esperando' nos ramos de atividade (working) e, na linha 3 refinada
-  //    (ciclo 2 / C6), também no ramo terminal quando a mensagem NÃO está
-  //    finalizada no DB — resíduo de mensagem finalizada mantém done.
-  if (quiet <= IDLE_MS) {
-    if (info.type === 'tool' && info.toolInProgress) {
-      const state = applyWaiting(db, info, s.id, {
-        status: 'working',
-        task: title + ' — Executando ferramenta: ' + info.toolName,
-      });
-      return { state, sessionId: s.id };
-    }
-    if (isTruncatedPart(info)) {
-      return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
-    }
-    const terminal = info.type === 'step-finish' || info.type === 'text';
-    if (terminal) {
-      // Linha 3 refinada: mensagem finalizada mantém done (resíduo); mensagem
-      // em andamento + task running → espera (a delegação viva não é "concluída").
-      const state = applyWaiting(db, info, s.id, { status: 'done', task: title + ' concluída' });
-      return { state, sessionId: s.id };
-    }
-    // Último part não-terminal (reasoning, tool finalizada, step-start…): a
-    // sessão pode ter parado no teto de output (mensagem finish='length') —
-    // truncamento tem precedência; senão permanece ativa até o limiar.
-    if (lastMessageFinish(db, s.id) === 'length') {
-      return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
-    }
-    const state = applyWaiting(db, info, s.id, { status: 'working', task: title + ' — Atividade em curso' });
-    return { state, sessionId: s.id };
-  }
-
-  // 3) Além do limiar de ociosidade: truncamento persiste como sinal terminal;
-  //    sem ele, concluída (done) ou encerrada (idle) conforme o último part.
-  //    Ciclo 3 (decisão TL, §2b): exceção — o limiar NÃO suprime esperando
-  //    quando a task running tem filho vivo (atividade da filha <= IDLE_MS);
-  //    sem isso (filha morta/ausente) as regras ATUAIS valem (órfãs no limiar).
-  const terminal = info.type === 'step-finish' || info.type === 'text';
-  if (isTruncatedPart(info) || (!terminal && lastMessageFinish(db, s.id) === 'length')) {
-    return { state: { status: 'truncated', task: title + ' truncada — teto de output atingido' }, sessionId: s.id };
-  }
-  const deadTask = findRunningTask(db, s.id);
-  if (deadTask && hasLivingChild(db, deadTask, s.id)) {
-    const { detail } = detailFromPartData(p.d);
-    return { state: waitingState(db, deadTask, title + ' — ' + detail, s.id), sessionId: s.id };
-  }
-  return {
-    state: {
-      status: terminal ? 'done' : 'idle',
-      task: title + ' ' + (terminal ? 'concluída' : 'encerrada'),
-    },
+  const state = decideLastPart(db, {
     sessionId: s.id,
-  };
+    raw: p.d,
+    quiet: Date.now() - p.t,
+    info: partInfo(p.d),
+    fmt: {
+      trunc: title + ' truncada — teto de output atingido',
+      errR5: (detail) => title + ' — ' + detail,
+      errR4: (detail) => title + ' — ' + detail,
+      work: (detail) => title + ' — ' + detail,
+      done: () => title + ' concluída',
+      idle: title + ' encerrada',
+    },
+  });
+  return { state, sessionId: s.id };
 }
 
 const cache = new Map();
@@ -624,7 +871,14 @@ async function push(name, state, insights, stats) {
     const res = await fetch(API + '/api/agents');
     const agents = await res.json();
     const agent = agents.find((a) => a.name === name);
-    if (!agent) return;
+    // R6 (demanda status_precisao, S4): agente inexistente no GET ⇒ rollback
+    // da chave — nunca segurar status sem cartão correspondente; o próximo
+    // tick com estado válido volta a publicar (critério 18). O catch abaixo
+    // já faz o mesmo em erro de fetch/PATCH — manter.
+    if (!agent) {
+      cache.delete(name);
+      return;
+    }
     const body = { status: state.status, task: state.task };
     // waitingFor só existe quando o estado é 'esperando' com nome resolvido
     // (applyWaiting omitiu nos demais casos) — retrocompat garantida.
