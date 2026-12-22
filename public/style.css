@@ -609,6 +609,107 @@ canvas#scene:active { cursor: grabbing; }
 }
 .hud-expand-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
 
+/* ---------- Controle do Qwen4 (demanda model_toggle) ---------- */
+/* Chip-botão na linha .hud-chips, DEPOIS do ▾: margin-left maior que o gap dos
+ * chips (6px) sinaliza grupo distinto ("métricas + gráfico" | "controle"). */
+.hud-model {
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+/* Botão nativo (os chips de métrica seguem spans não clicáveis): cursor pointer
+ * e o mesmo hover de elevação de fundo dos chips. */
+.hud-chip-btn {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.hud-chip-btn:hover { background: rgba(255, 255, 255, 0.14); }
+/* Dot neutro por padrão (verificando/offline); os estados abaixo sobrepõem. */
+.hud-model .dot { background: var(--idle); }
+/* Dot verde FIRME (sem blink — blink = atividade em curso no vocabulário do
+ * site; online é estado, não atividade). */
+.hud-model[data-state="online"] .dot { background: var(--working); box-shadow: 0 0 8px var(--working); }
+/* Transitórios: dot piscando (mesmas durações do blink dos cards) */
+.hud-model[data-state="iniciando"] .dot { background: var(--thinking); box-shadow: 0 0 8px var(--thinking); animation: blink 1.6s infinite; }
+.hud-model[data-state="parando"] .dot { background: var(--esperando); box-shadow: 0 0 8px var(--esperando); animation: blink 2s infinite; }
+/* Erro: dot vermelho com glow (reusa o padrão .hud-error) */
+.hud-model[data-state="erro"] .dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
+/* Valor com pulso nos estados de carga (— e "iniciando… <n> s") */
+.hud-model.hud-loading .hud-chip-value { animation: hud-pulse 1.6s ease-in-out infinite; }
+/* Disabled: inerte ao clique (cursor/hover); o pulso do valor nos estados de
+ * carga (verificando/iniciando) MANTÉM-se — §3.3 da spec exige. */
+.hud-chip-btn:disabled { cursor: default; opacity: 0.85; }
+.hud-chip-btn:disabled:hover { background: rgba(255, 255, 255, 0.08); }
+
+/* Linha inline de erro do Qwen4 (entre .hud-chips e .hud-chart — spec §3.5):
+ * uma linha, 11–12px, prefixo "⚠ " (o JS escreve o texto completo), tom de
+ * --error, linha única com ellipsis (title carrega o texto completo). */
+.hud-model-line {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--error);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hud-model-line[hidden] { display: none; }
+
+/* Popover de confirmação de desligar (spec §3.4): ancorado abaixo do chip; o
+ * JS reposiciona via inline styles (position/left/top) com clamp na viewport.
+ * z-index acima do drawer (1000) — confirmação bloqueante. */
+.hud-popover {
+  position: fixed;
+  z-index: 1200;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(30, 25, 45, 0.97);
+  border: 2px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+}
+.hud-popover-title { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+.hud-popover-text { font-size: 11px; line-height: 1.45; color: var(--text-dim); }
+.hud-popover-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+/* Cancelar: neutro, no padrão .drawer-toggle; "Desligar": destaque --error no
+ * padrão .drawer-tool.tool-error (cor + borda/fundo sutil). */
+.hud-popover-btn {
+  background: none;
+  border: none;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  border-radius: 6px;
+  color: var(--text-dim);
+  text-decoration: underline;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.hud-popover-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+.hud-popover-btn-danger {
+  color: var(--error);
+  text-decoration: none;
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+.hud-popover-btn-danger:hover { color: var(--error); background: color-mix(in srgb, var(--error) 20%, transparent); }
+
+/* Conteúdo apenas para leitores de tela (live region do chip Qwen4). */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
 .hud-chart {
   max-width: 100%;
   overflow: hidden;

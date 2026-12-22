@@ -718,6 +718,538 @@ function syncDrawer(agent) {
   nb.scrollTop = Math.max(0, Math.min(prevTop, nb.scrollHeight - nb.clientHeight));
 }
 
+// ==================== Controle do Qwen4 (demanda model_toggle) ====================
+// Fonte ÚNICA dos textos: spec Produto §5 (handoff-produto.md) — strings EXATAS.
+// Shape da API: contrato §1 (congelado) — GET /api/model {state,message?};
+// POST /api/model/start|stop ⇒ 200 {ok:true} | não-2xx {error: "<PT-BR>"}.
+// Polling puro (D4/§2.5): 5 s estável, 2 s em transitório (iniciando/parando)
+// ou overlay de erro, imediato após ação. O clique é definido pelo ÚLTIMO
+// ESTADO DE MOTOR confirmado pelo polling (§4.1), nunca pelo overlay client-side.
+const MODEL_LABEL = 'Qwen4';
+const MODEL_ENGINE_STATES = new Set(['offline', 'online', 'iniciando', 'parando', 'erro']);
+const MODEL_POLL_STABLE_MS = 5000;
+const MODEL_POLL_TRANSIENT_MS = 2000;
+const MODEL_START_TIMEOUT_MS = 120000; // §2.4.2
+const MODEL_STOP_TIMEOUT_MS = 10000;   // §2.4.3
+const MODEL_QUERY_FAIL_MAX = 3;        // §2.4.4
+
+// Valores visíveis do chip (§5.1). 'iniciando' é composto no render
+// ("iniciando…" ou "iniciando… <n> s" conforme o contador local).
+const MODEL_VALUES = { verificando: '—', offline: 'offline', online: 'online', parando: 'parando…', erro: 'erro' };
+// Tooltips exatos (§5.2 — formato "PREFIX — explicação"). O de 'erro' é
+// composto com a message no render (§5.2).
+const MODEL_TOOLTIPS = {
+  verificando: 'Qwen4 — verificando status…',
+  offline: 'Qwen4 — offline. Clique para ligar.',
+  online: 'Qwen4 — online. Clique para desligar.',
+  iniciando: 'Qwen4 — iniciando. Carregando o modelo (leva ~25 a 60 s). Aguarde…',
+  parando: 'Qwen4 — parando. Encerrando o processo local…',
+};
+// Linhas inline de erro (§5.4 — prefixo "⚠ " incluso). Mensagens do BE são
+// compostas nos pontos de uso, sem truncamento pelo FE.
+const MODEL_LINE_FAIL_START_GENERIC = '⚠ Falha ao ligar o Qwen4 — tente novamente.';
+const MODEL_LINE_FAIL_STOP_GENERIC = '⚠ Falha ao desligar o Qwen4 — tente novamente.';
+const MODEL_LINE_START_TIMEOUT = '⚠ Falha ao ligar o Qwen4 — o início não foi confirmado em 120 s.';
+const MODEL_LINE_STOP_TIMEOUT = '⚠ Falha ao desligar o Qwen4 — a parada não foi confirmada em 10 s.';
+const MODEL_LINE_QUERY_FAIL = '⚠ Não foi possível consultar o status do Qwen4.';
+const MODEL_LINE_BE_ERR_GENERIC = '⚠ Erro no Qwen4 — verifique o servidor local.';
+
+// F4 (ciclo 1): mensagem da API pode chegar com "." final e os templates §5.2/
+// §5.4 pontuam próprios — normaliza na fonte removendo a terminação pontuada
+// (evita ".."); linhas E tooltips leem a mesma msg limpa. Strings do §5 não
+// mudam; contrato não muda.
+function modelMsgClean(m) {
+  return typeof m === 'string' ? m.trim().replace(/\.+$/, '') : '';
+}
+
+const chipModel = document.getElementById('chip-model');
+const chipModelValue = chipModel.querySelector('.hud-chip-value');
+const chipModelLive = document.getElementById('chip-model-live');
+// Linha inline de erro (§3.2/§3.5): criada em app.js (precedente: drawer/hint)
+// e inserida ENTRE .hud-chips e .hud-chart; visível só durante erro.
+const hudModelLine = document.createElement('div');
+hudModelLine.className = 'hud-model-line';
+hudModelLine.hidden = true;
+document.getElementById('hud-metrics').insertBefore(hudModelLine, document.getElementById('hud-chart'));
+
+// ---- estado ----
+let modelDisplayState = 'verificando'; // estado exibido no chip (§5.1)
+let modelEngineState = null; // último estado de MOTOR válido via GET — reportes BE
+// 'erro' NÃO atualizam esta variável (não são estado de processo); é a base do
+// clique (§4.1: "último estado de motor confirmado pelo polling").
+let modelEngineMsg = '';     // 'message' do reporte BE 'erro' vigente (§2.4.6)
+let modelOverlay = null;     // { kind, line, message, preOp } — erro client-side (§2.4)
+let modelPollTimer = null;   // ciclo de polling (5 s / 2 s)
+let modelPollSeq = 0;        // sequência: descarta resposta velha de GET sobreposto
+let modelOp = null;          // 'start' | 'stop' — operação ACEITA em curso neste browser
+let modelOpTimer = null;     // timeout de segurança start 120 s / stop 10 s (§2.4.2–3)
+let modelQueryFails = 0;     // falhas consecutivas de GET (§2.4.4)
+let modelTickTimer = null;   // contador 1 s (somente start local; §3.3)
+let modelIniciandoSince = 0; // instante do contador local (0 = sem contador)
+let modelIniciandoSecs = 0;
+let modelPopover = null;         // painel de confirmação de desligar (§3.4) ou null
+// Handler de "clique fora fecha" = function modelPopoverOutside(e) no bloco do popover (§3.4).
+
+// ---- announce para leitores de tela (§4.6) ----
+// Live region polite FORA do chip: o contador por segundo NÃO entra aqui —
+// só o rótulo do estado (e a linha de erro, uma única vez por ocorrência).
+function modelAnnounce(text) {
+  chipModelLive.textContent = text;
+}
+
+// ---- render do chip (data-state para QA, valor, tooltip, disabled, classes) ----
+function modelRenderChip(state) {
+  modelDisplayState = state;
+  chipModel.dataset.state = state;
+  let value = MODEL_VALUES[state];
+  if (state === 'iniciando') {
+    // Contador SOMENTE em start clicado no site (§3.3): "iniciando… <n> s";
+    // start externo sem clique ⇒ só "iniciando…".
+    value = modelIniciandoSince ? 'iniciando… ' + modelIniciandoSecs + ' s' : 'iniciando…';
+  }
+  chipModelValue.textContent = value;
+  if (state === 'erro') {
+    const msg = modelOverlay ? modelOverlay.message : modelEngineMsg;
+    chipModel.title = msg
+      ? 'Qwen4 — erro. ' + msg + '. Clique para tentar novamente.'
+      : 'Qwen4 — erro. Clique para tentar novamente.';
+  } else {
+    chipModel.title = MODEL_TOOLTIPS[state] || '';
+  }
+  // Desabilitado em verificando/iniciando/parando (§4.1 + §4.3 — atributo
+  // `disabled` nativo: clique/Enter/Espaço não produzem efeito nenhum).
+  chipModel.disabled = state === 'verificando' || state === 'iniciando' || state === 'parando';
+  // Carregamento reusa o vocabulário HUD (— e contador pulsam via hud-pulse).
+  chipModel.classList.toggle('hud-loading', state === 'verificando' || state === 'iniciando');
+}
+
+// Linha inline de erro (§3.5): visível só em erro; title carrega o texto
+// completo (linha única com ellipsis — mensagem sem truncamento).
+function modelShowLine(text) {
+  hudModelLine.hidden = false;
+  hudModelLine.textContent = text;
+  hudModelLine.title = text;
+}
+function modelHideLine() {
+  hudModelLine.hidden = true;
+  hudModelLine.textContent = '';
+  hudModelLine.title = '';
+}
+
+// Transição para estado normal (offline/online/iniciando/parando): limpa a
+// linha de erro; announce apenas em mudança real de estado (§4.6).
+function modelShowState(state) {
+  const prev = modelDisplayState;
+  // Sair de 'iniciando' mata o contador local: um 'iniciando' posterior
+  // (ex.: start externo) é exibido sem contador (§3.3).
+  if (state !== 'iniciando' && prev === 'iniciando') {
+    modelIniciandoSince = 0;
+    modelIniciandoSecs = 0;
+  }
+  modelRenderChip(state);
+  modelHideLine();
+  modelSyncTick();
+  if (prev !== state) modelAnnounce(MODEL_LABEL + ': ' + state);
+}
+
+// Transição para erro (overlay client-side §2.4.1–§2.4.4 ou BE §2.4.6):
+// chip 'erro' + linha. Anunciada UMA única vez por ocorrência (na entrada —
+// §3.5); repetições do mesmo estado não re-anunciam.
+function modelEnterErro(overlay) {
+  const prev = modelDisplayState;
+  modelOverlay = overlay;
+  modelIniciandoSince = 0; // operação resolvida: o contador local morre
+  modelIniciandoSecs = 0;
+  modelRenderChip('erro');
+  modelShowLine(overlay.line);
+  modelSyncTick();
+  if (prev !== 'erro') modelAnnounce(overlay.line.replace(/^⚠ /, ''));
+}
+
+// Contador 1 s: roda apenas com o chip exibindo 'iniciando' E contador local
+// ativo. Escreve direto no valor — NUNCA na live region (§4.6).
+function modelSyncTick() {
+  if (modelDisplayState === 'iniciando' && modelIniciandoSince) {
+    if (!modelTickTimer) modelTickTimer = setInterval(modelTimerTick, 1000);
+    modelTimerTick();
+  } else {
+    clearInterval(modelTickTimer);
+    modelTickTimer = null;
+  }
+}
+function modelTimerTick() {
+  if (modelDisplayState !== 'iniciando' || !modelIniciandoSince) return;
+  modelIniciandoSecs = Math.max(0, Math.floor((Date.now() - modelIniciandoSince) / 1000));
+  chipModelValue.textContent = 'iniciando… ' + modelIniciandoSecs + ' s';
+}
+
+// ---- polling GET /api/model (§2.5: 5 s / 2 s / imediato pós-ação) ----
+function modelPollPace() {
+  const transient = modelDisplayState === 'iniciando' || modelDisplayState === 'parando';
+  return (transient || modelOverlay) ? MODEL_POLL_TRANSIENT_MS : MODEL_POLL_STABLE_MS;
+}
+function modelSchedulePoll() {
+  clearTimeout(modelPollTimer);
+  modelPollTimer = setTimeout(modelPoll, modelPollPace());
+}
+function modelPollImmediate() {
+  clearTimeout(modelPollTimer);
+  modelPoll();
+}
+
+async function modelPoll() {
+  const seq = ++modelPollSeq;
+  let data;
+  try {
+    const r = await fetch('/api/model', { cache: 'no-store' });
+    if (!r.ok) throw new Error('non-2xx');
+    data = await r.json();
+  } catch {
+    // falha de consulta (§2.4.4): rede, não-2xx (404 incluso) ou JSON inválido
+    if (seq === modelPollSeq) handleModelQueryFail();
+    modelSchedulePoll(); // responde-ou-falha: o ciclo nunca quebra
+    return;
+  }
+  if (seq !== modelPollSeq) return; // resposta velha de GET sobreposto: descarta
+  // (o GET mais recente, se houver, cuida do próprio reagendamento)
+  handleModelQueryOk(data);
+  modelSchedulePoll(); // ritmo recalculado DEPOIS do estado processado (§2.5)
+}
+
+function handleModelQueryOk(data) {
+  // Payload malformado (critério 26): o chip permanece no último estado válido
+  // e a resposta CONTA como falha de consulta (§2.4.4) — sem exceção lançada.
+  // A limpeza da contagem só ocorre com payload VÁLIDO: 3 malformados
+  // consecutivos precisam atingir o limite sem reset no meio (§2.4.4/crit. 26).
+  if (!data || typeof data !== 'object' || typeof data.state !== 'string' || !MODEL_ENGINE_STATES.has(data.state)) {
+    handleModelQueryFail();
+    return;
+  }
+  modelQueryFails = 0; // sucesso limpa a contagem (§2.4.4)
+  const state = data.state;
+  if (state === 'erro') {
+    // 'erro' vindo do BE (§2.4.6): chip 'erro' + linha "Erro no Qwen4 —
+    // <message>." (genérica sem message). preOp null: o stickiness de §2.4.5
+    // vale para overlays de operação client-side; o reporte BE limpa quando o
+    // polling informar OUTRO estado (next poll com 'offline'/'online'/etc.
+    // sai daqui e cai no ramo normal, que limpa preOp null). Resolve também a
+    // operação em curso (clock de segurança morre — o BE reportou o desfecho).
+    const msg = modelMsgClean(data.message); // F4: sem "." final duplicado na linha
+    modelEngineMsg = msg;
+    modelOp = null;
+    modelOpTimerClear();
+    modelEnterErro({
+      kind: 'be-erro',
+      message: msg,
+      preOp: null,
+      line: msg ? '⚠ Erro no Qwen4 — ' + msg + '.' : MODEL_LINE_BE_ERR_GENERIC,
+    });
+    return;
+  }
+  // Estado normal de MOTOR: atualiza a base do clique (§4.1).
+  modelEngineState = state;
+  modelEngineMsg = '';
+  // Sticky overlay (§2.4.5): motor informando o MESMO estado pré-operação
+  // mantém o erro visível (falha de stop com modelo ainda online ⇒ continua
+  // 'erro'); estado diferente — ou pré-operação desconhecida (falha de
+  // consulta, §2.4.4) — limpa e restaura o estado real.
+  if (modelOverlay) {
+    const preOp = modelOverlay.preOp;
+    if (preOp != null && state === preOp) return; // mantém o overlay (chip 'erro')
+    modelOverlay = null;
+  }
+  // Operação resolvida: start confirmado online / stop confirmado offline.
+  if (modelOp === 'start' && state === 'online') { modelOp = null; modelOpTimerClear(); }
+  if (modelOp === 'stop' && state === 'offline') { modelOp = null; modelOpTimerClear(); }
+  modelShowState(state);
+}
+
+function handleModelQueryFail() {
+  modelQueryFails++;
+  if (modelQueryFails < MODEL_QUERY_FAIL_MAX) return; // < 3 falhas: segue o ritmo
+  modelQueryFails = 0; // o overlay genérico assume o ritmo de 2 s (§2.4.4)
+  if (modelOverlay) return; // overlay já ativo: mantém o existente (não troca a linha)
+  // preOp null ⇒ o próximo sucesso limpa e restaura o estado real (§2.4.4).
+  modelEnterErro({ kind: 'query-fail', message: '', preOp: null, line: MODEL_LINE_QUERY_FAIL });
+}
+
+// ---- timeout de segurança das operações (clock local; §2.4.2–§2.4.3) ----
+function modelOpTimerClear() {
+  if (modelOpTimer) {
+    clearTimeout(modelOpTimer);
+    modelOpTimer = null;
+  }
+}
+
+// ---- POST start/stop (§2.3: resposta ≤ 3 s; operação assíncrona) ----
+// Retorna { ok, data } quando o HTTP respondeu; null em falha de rede.
+async function modelPost(path) {
+  try {
+    const r = await fetch(path, { method: 'POST' });
+    let data = null;
+    try { data = await r.json(); } catch { data = null; }
+    return { ok: r.ok, data };
+  } catch {
+    return null; // rede indisponível — também conta como falha de POST (§2.4.1)
+  }
+}
+// Mensagem de erro como veio do BE (contrato §1: non-2xx sempre {error});
+// '' quando ausente ⇒ linha genérica (§5.4). FE exibe sem truncar — apenas a
+// terminação pontuada é normalizada na fonte (F4 ciclo 1: modelMsgClean).
+function modelErrorMsg(res) {
+  return res && res.data && typeof res.data.error === 'string' ? modelMsgClean(res.data.error) : '';
+}
+
+async function modelDoStart() {
+  // Nova tentativa (§2.4.5a): overlay limpo no início da operação; clock de
+  // segurança e contagem de consultas falhas zerados.
+  modelOverlay = null;
+  modelOp = null;
+  modelOpTimerClear();
+  modelQueryFails = 0;
+  // Pré-operação lembrada p/ sticky (§2.4.1/§2.4.5): estado de motor agora.
+  const preOp = modelEngineState;
+  // Otimista 'iniciando' (§4.1/§4.3): contador local a partir de 0 (§3.3).
+  modelIniciandoSince = Date.now();
+  modelIniciandoSecs = 0;
+  modelShowState('iniciando');
+  const res = await modelPost('/api/model/start');
+  if (!res || !res.ok) {
+    // Falha de POST (§2.4.1): chip 'erro' + linha com a mensagem como veio
+    // (genérica sem mensagem — §5.4). Sticky contra a pré-operação (§2.4.5):
+    // polling repetindo 'offline' mantém o erro; estado diferente limpa.
+    const msg = modelErrorMsg(res);
+    modelEnterErro({
+      kind: 'start-fail',
+      message: msg,
+      preOp,
+      line: msg ? '⚠ Falha ao ligar o Qwen4 — ' + msg + '.' : MODEL_LINE_FAIL_START_GENERIC,
+    });
+    modelSchedulePoll(); // overlay ativo ⇒ ritmo de 2 s (§2.5)
+    return;
+  }
+  // Aceita (≤ 3 s): polling imediato (§2.5) + timeout de segurança de 120 s
+  // (§2.4.2 — o load real leva ~25–60 s; o FE nunca segura a request).
+  modelOp = 'start';
+  modelOpTimerClear();
+  modelOpTimer = setTimeout(modelStartTimeout, MODEL_START_TIMEOUT_MS);
+  modelPollImmediate();
+}
+
+// Timeout de start (§2.4.2): aceito, mas 120 s sem confirmação ⇒ 'erro' +
+// linha. Pré-operação = estado de motor NO INSTANTE do disparo: polling
+// repetindo o mesmo mantém o sticky (§2.4.5); 'online' posterior limpa e o
+// chip recupera sozinho (crit. 14). O polling continua durante o overlay.
+function modelStartTimeout() {
+  modelOpTimer = null;
+  if (modelOp !== 'start') return; // operação resolvida no meio do caminho
+  modelOp = null;
+  modelEnterErro({
+    kind: 'start-timeout',
+    message: '',
+    preOp: modelEngineState,
+    line: MODEL_LINE_START_TIMEOUT,
+  });
+  modelSchedulePoll(); // overlay ativo ⇒ ritmo de 2 s
+}
+
+async function modelDoStop() {
+  modelOverlay = null;
+  modelOp = null;
+  modelOpTimerClear();
+  modelQueryFails = 0;
+  const preOp = modelEngineState;
+  // Otimista 'parando…' (§4.2.2): transiente < 2 s no caso real.
+  modelShowState('parando');
+  const res = await modelPost('/api/model/stop');
+  if (!res || !res.ok) {
+    // Falha de POST (§2.4.1). O modelo pode continuar online (§4.5): sticky
+    // contra a pré-operação mantém o erro visível (crit. 15 — o clique
+    // seguinte reabre a confirmação, pois o motor segue 'online'); o BE, com
+    // probe online, devolve 'online' (contrato §2) e o sticky preserva.
+    const msg = modelErrorMsg(res);
+    modelEnterErro({
+      kind: 'stop-fail',
+      message: msg,
+      preOp,
+      line: msg ? '⚠ Falha ao desligar o Qwen4 — ' + msg + '.' : MODEL_LINE_FAIL_STOP_GENERIC,
+    });
+    modelSchedulePoll();
+    return;
+  }
+  // Aceita: polling imediato + timeout de segurança de 10 s (§2.4.3).
+  modelOp = 'stop';
+  modelOpTimerClear();
+  modelOpTimer = setTimeout(modelStopTimeout, MODEL_STOP_TIMEOUT_MS);
+  modelPollImmediate();
+}
+
+// Timeout de stop (§2.4.3): aceito, mas 10 s sem confirmar 'offline' ⇒ 'erro'
+// + linha. Mesma lógica de pré-operação do start (instante do disparo).
+function modelStopTimeout() {
+  modelOpTimer = null;
+  if (modelOp !== 'stop') return;
+  modelOp = null;
+  modelEnterErro({
+    kind: 'stop-timeout',
+    message: '',
+    preOp: modelEngineState,
+    line: MODEL_LINE_STOP_TIMEOUT,
+  });
+  modelSchedulePoll();
+}
+
+// ---- clique no chip (§4.1): semântica pelo ÚLTIMO ESTADO DE MOTOR
+// confirmado pelo polling — nunca pelo overlay client-side ----
+function modelOnChipClick() {
+  // Popover aberto ⇒ clique no chip fecha (toggle §4.2.4/crit. 11), sem POST.
+  if (modelPopover) {
+    modelClosePopover();
+    return;
+  }
+  switch (modelDisplayState) {
+    case 'verificando':
+    case 'iniciando':
+    case 'parando':
+      return; // desabilitado (§4.3); guarda defensiva (Enter/Espaço/2º clique)
+    case 'offline':
+      modelDoStart(); // ação inofensiva: 1 clique ⇒ POST start, sem confirmação
+      return;
+    case 'online':
+      modelOpenPopover(); // ação destrutiva: só com confirmação prévia (§4.2)
+      return;
+    case 'erro':
+      // §4.1/§4.5: o que define a tentativa é o estado de motor pré-erro.
+      if (modelEngineState === 'offline') modelDoStart(); // nova tentativa de start
+      else if (modelEngineState === 'online') modelOpenPopover(); // reabre a confirmação
+      else modelPollImmediate(); // motor desconhecido/transiente: tenta consultar de novo
+      return;
+  }
+}
+// <button> nativo: Enter/Espaço disparam 'click' com a mesma semântica (§4.6).
+chipModel.addEventListener('click', modelOnChipClick);
+
+// ---- popover de confirmação de desligar (§3.4, D1a) ----
+// Criado em app.js (precedente: drawer/hint) e apensado ao body;
+// position:fixed ancorado abaixo do chip com clamp na viewport; z-index 1200
+// > drawer (1000) — confirmação bloqueante. Sobrepor chips/gráfico É por
+// design (overlay flutuante — F2 ciclo 1, ver handoff). Fecha por: Cancelar,
+// clique fora,
+// Esc (handler global do drawer — §4.6/crit. 22) ou "Desligar" confirmado.
+function modelBuildPopover() {
+  const pop = document.createElement('div');
+  pop.className = 'hud-popover';
+  pop.id = 'hud-model-popover';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-modal', 'false');
+  pop.setAttribute('aria-label', 'Confirmar desligamento do Qwen4');
+  pop.hidden = true;
+
+  const title = document.createElement('div');
+  title.className = 'hud-popover-title';
+  title.textContent = 'Desligar o Qwen4?'; // §5.3 exato
+
+  const text = document.createElement('div');
+  text.className = 'hud-popover-text';
+  text.textContent = 'As sessões dos agentes em andamento serão interrompidas — o modelo alimenta as sessões do opencode. Você poderá ligá-lo de novo a qualquer momento.'; // §5.3 exato
+
+  const actions = document.createElement('div');
+  actions.className = 'hud-popover-actions';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'hud-popover-btn';
+  cancelBtn.textContent = 'Cancelar'; // §5.3 exato
+  const stopBtn = document.createElement('button');
+  stopBtn.type = 'button';
+  stopBtn.className = 'hud-popover-btn hud-popover-btn-danger';
+  stopBtn.textContent = 'Desligar'; // §5.3 exato
+  actions.append(cancelBtn, stopBtn);
+  pop.append(title, text, actions);
+  document.body.appendChild(pop);
+
+  // A11y (§3.4/§4.6/crit. 21): Tab circula entre os 2 botões (os únicos
+  // focáveis do painel); foco inicial em "Cancelar" (default seguro — Enter
+  // não desliga por acidente).
+  pop.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    (document.activeElement === cancelBtn ? stopBtn : cancelBtn).focus();
+  });
+  cancelBtn.addEventListener('click', () => modelClosePopover()); // §4.2.3: nenhum POST
+  stopBtn.addEventListener('click', () => {
+    modelClosePopover(); // fecha primeiro: foco volta ao chip (§3.4)
+    modelDoStop(); // §4.2.2: POST stop + optimista 'parando…'
+  });
+  return { pop, cancelBtn, stopBtn };
+}
+
+// Clique fora fecha (§3.4/§4.2.3/crit. 10): o chip fica EXCLUÍDO — clique no
+// chip com popover aberto é toggle (§4.2.4/crit. 11), tratado pelo handler de
+// clique dele; "▾"/abrir o gráfico fecha o popover como "fora" (§4.7).
+function modelPopoverOutside(e) {
+  if (!modelPopover) return;
+  if (modelPopover.pop.contains(e.target) || chipModel.contains(e.target)) return;
+  // C10 (ciclo 1): o default do mousedown sobre alvo não-focável move o foco
+  // (para o body) DEPOIS do handler — sobrescrevia o focus() no chip. O
+  // preventDefault bloqueia esse default; o popover fecha e o foco volta ao
+  // chip (§4.2.3). O comportamento externo não depende do default de mousedown;
+  // os caminhos Cancelar (interno) e Esc não passam por este handler.
+  e.preventDefault();
+  modelClosePopover();
+}
+
+// Âncora abaixo do chip, alinhado à esquerda dele; estourando à direita, alinha
+// a borda direita do painel a 8px da borda da viewport (§3.4/crit. 27); sem
+// espaço abaixo, inverte para cima. position:fixed é recalculada em
+// scroll/resize enquanto aberto (o chip acompanha o layout da página).
+function modelPositionPopover() {
+  if (!modelPopover || modelPopover.pop.hidden) return;
+  const pop = modelPopover.pop;
+  pop.style.visibility = 'hidden'; // mede sem flash na posição antiga
+  const r = chipModel.getBoundingClientRect();
+  const w = pop.offsetWidth;
+  const h = pop.offsetHeight;
+  let left = r.left;
+  if (left + w > window.innerWidth - 8) left = window.innerWidth - 8 - w; // clamp direita
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = r.top - h - 6; // inverte para cima
+  top = Math.max(8, top);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+  pop.style.visibility = '';
+}
+
+function modelOpenPopover() {
+  if (modelPopover) return; // já aberto (o toggle é tratado pelo clique do chip)
+  modelPopover = modelBuildPopover();
+  modelPopover.pop.hidden = false;
+  modelPositionPopover();
+  document.addEventListener('mousedown', modelPopoverOutside);
+  window.addEventListener('resize', modelPositionPopover);
+  window.addEventListener('scroll', modelPositionPopover, true);
+  modelPopover.cancelBtn.focus(); // §4.2.1/crit. 8: foco inicial em "Cancelar"
+}
+
+function modelClosePopover() {
+  if (!modelPopover) return;
+  document.removeEventListener('mousedown', modelPopoverOutside);
+  window.removeEventListener('resize', modelPositionPopover);
+  window.removeEventListener('scroll', modelPositionPopover, true);
+  // F1 (ciclo 1): o nó SAI DO DOM no fechamento (antes só escondia — reabrir
+  // acumulava cópias de #hud-model-popover, id duplicado; QA viu 2 nós).
+  // Ciclo build-on-open / remove-on-close ⇒ no máximo 1 nó, zero ids duplicados.
+  modelPopover.pop.remove();
+  modelPopover = null;
+  chipModel.focus(); // §3.4/§4.2.3: ao fechar, por qualquer motivo, foco volta ao chip
+}
+
+// ---- boot: 'verificando' até a 1ª resposta do GET (§2.5: imediato) ----
+// O index.html já renderiza o estado inicial (data-state="verificando", valor
+// "—", title e disabled); o render sincroniza tooltip/classes/contador.
+modelRenderChip('verificando');
+modelPollImmediate();
+
 // ---------- stats do card (contrato §3 da demanda ux-status-agentes) ----------
 const OUTPUT_CAP_FALLBACK = 8192; // espelha limit.output do opencode.jsonc
 const STATS_TITLE = 'Sessões acumuladas do agente e pico de tokens de uma mensagem vs teto de saída';
@@ -985,7 +1517,11 @@ function loop() {
 
 window.addEventListener('resize', resize);
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && drawerAgentId !== null) closeDrawer();
+  if (e.key !== 'Escape') return;
+  // §4.6/crit. 22: com o popover de desligar aberto, Esc fecha SÓ o popover
+  // (não propaga para o drawer); com o popover fechado, o drawer fecha como antes.
+  if (modelPopover) { modelClosePopover(); return; }
+  if (drawerAgentId !== null) closeDrawer();
 });
 resize();
 connect();
