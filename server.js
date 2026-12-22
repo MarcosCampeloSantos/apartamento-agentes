@@ -3,6 +3,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
 const { spawn } = require('child_process');
@@ -616,6 +617,8 @@ const MODEL_PYTHON = process.env.MODEL_PYTHON || path.join(MODEL_DIR, '.venv', '
 // Ausente => comando default do contrato §2 (módulo python em MODEL_DIR).
 const MODEL_START_CMD = process.env.MODEL_START_CMD || '';
 const MODEL_PROBE_TIMEOUT_MS = 1500;   // timeout do probe (AbortController)
+const MODEL_HEALTH_TIMEOUT_MS = 500;   // GET /health (progresso) — contrato agent_model_config §1 (≤ 500 ms, best-effort)
+const MODEL_STATE_BUDGET_MS = 1950;    // orçamento total do GET /api/model (contrato agent_model_config §1: ≤ 2 s)
 const MODEL_SPAWN_WAIT_MS = 500;       // janela p/ capturar falha de spawn (ENOENT etc. ou morte imediata)
 const MODEL_NETSTAT_TIMEOUT_MS = 1200; // teto da enumeração netstat (resposta <= 3 s)
 const MODEL_KILL_TIMEOUT_MS = 1200;    // teto da espera do taskkill (resposta <= 3 s)
@@ -763,41 +766,115 @@ function modelSpawn() {
   });
 }
 
-// Probe do modelo: GET {MODEL_API_BASE}/v1/models com timeout 1500 ms via
-// AbortController. HTTP 200 + data[].id contendo "qwen4" (case-insensitive)
-// => online; qualquer falha (recusa/conexão, timeout, não-200, JSON malformado)
-// => offline. Probe NÃO é "erro" (contrato §1).
+// Probe do modelo (demanda agent_model_config §1 — D2a RIGOROSO): GET
+// {MODEL_API_BASE}/v1/models com timeout 1500 ms via AbortController. Entrada
+// do modelo (id contendo "qwen4", case-insensitive):
+//   status.value === 'loaded'              => 'online'
+//   status.value === 'loading'             => 'loading' (carga em curso — inclusive
+//                                            start externo, fase idle)
+//   'unloaded'|'failed'|entrada ausente    => 'offline'
+//   status ausente/desconhecido            => fallback /health (loaded===true &&
+//                                            loading===false => online; loading =>
+//                                            loading; resto/inacessível => offline —
+//                                            nunca afirma online sem prova)
+// Qualquer falha (recusa/conexão, timeout, não-200, JSON malformado) => 'offline'.
+// Probe NÃO é "erro" (contrato model_toggle §1 — inalterado).
 function probeModel() {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     let settled = false;
-    const done = (online) => {
+    const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ online });
+      resolve({ result });
     };
     const ac = new AbortController();
     const timer = setTimeout(() => {
       try { ac.abort(); } catch { /* já finalizado */ }
-      done(false);
+      done('offline');
     }, MODEL_PROBE_TIMEOUT_MS);
     timer.unref();
     const url = MODEL_API_BASE.replace(/\/+$/, '') + '/v1/models';
     try {
       fetch(url, { signal: ac.signal, headers: { accept: 'application/json' } })
         .then(async (r) => {
-          if (!r.ok) return done(false);
+          if (!r.ok) return done('offline');
           let body;
-          try { body = await r.json(); } catch { return done(false); }
+          try { body = await r.json(); } catch { return done('offline'); }
           const list = body && Array.isArray(body.data) ? body.data : [];
-          const online = list.some((m) => m && typeof m.id === 'string' && m.id.toLowerCase().includes('qwen4'));
-          done(online);
+          const entry = list.find((m) => m && typeof m.id === 'string' && m.id.toLowerCase().includes('qwen4'));
+          if (!entry) return done('offline');
+          const value = entry.status && typeof entry.status === 'object' ? entry.status.value : undefined;
+          if (value === 'loaded') return done('online');
+          if (value === 'loading') return done('loading');
+          if (value === 'unloaded' || value === 'failed') return done('offline');
+          // status ausente/desconhecido — não afirma online sem prova: fallback
+          // /health com o tempo restante do orçamento total (best-effort).
+          const left = MODEL_STATE_BUDGET_MS - (Date.now() - startedAt);
+          if (left <= 50) return done('offline');
+          fetchModelHealth(left).then((h) => {
+            if (!h.ok || !h.body || typeof h.body !== 'object') return done('offline');
+            if (h.body.loading === true) return done('loading');
+            if (h.body.loaded === true) return done('online');
+            done('offline');
+          });
         })
-        .catch(() => done(false));
+        .catch(() => done('offline'));
     } catch {
-      done(false); // URL malformada etc. — probe falho é offline, nunca exceção
+      done('offline'); // URL malformada etc. — probe falho é offline, nunca exceção
     }
   });
+}
+
+// GET {MODEL_API_BASE}/health — timeout ≤ 500 ms (ou budget restante, o que for
+// menor). LÊ O CORPO MESMO EM 503: com a flag --health-loading 503 o basalt
+// responde 503 durante o load trazendo os MESMES campos no corpo (investigação,
+// handler.py:508-516). Nunca rejeita: inacessível/malformado => { ok:false }.
+function fetchModelHealth(budgetMs) {
+  const budget = Math.max(1, Math.min(MODEL_HEALTH_TIMEOUT_MS, Number(budgetMs) || MODEL_HEALTH_TIMEOUT_MS));
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      try { ac.abort(); } catch { /* já finalizado */ }
+      done({ ok: false });
+    }, budget);
+    timer.unref();
+    const url = MODEL_API_BASE.replace(/\/+$/, '') + '/health';
+    try {
+      fetch(url, { signal: ac.signal, headers: { accept: 'application/json' } })
+        .then(async (r) => {
+          let body = null;
+          try { body = await r.json(); } catch { /* corpo não-JSON — segue com body:null */ }
+          // 503-com-corpo conta como resposta útil (mesmos campos no corpo).
+          done({ ok: !!body && typeof body === 'object', status: r.status, body });
+        })
+        .catch(() => done({ ok: false }));
+    } catch {
+      done({ ok: false }); // URL malformada etc.
+    }
+  });
+}
+
+// Campo `progress` do 'iniciando' (contrato agent_model_config §1): best-effort
+// a partir do /health. percent inteiro 0-100; malformado/ausente/null => null;
+// gib numérico opcional. /health inacessível/malformado => null (progresso
+// OMITIDO na resposta) — NUNCA conta como falha de consulta.
+function healthProgress(h) {
+  if (!h || !h.ok || !h.body || typeof h.body !== 'object') return null;
+  const p = h.body.percent;
+  const percent = typeof p === 'number' && Number.isInteger(p) && p >= 0 && p <= 100 ? p : null;
+  const progress = { percent };
+  const g = h.body.gib;
+  if (typeof g === 'number' && Number.isFinite(g)) progress.gib = g;
+  return progress;
 }
 
 // PIDs LISTENING na porta via `netstat -ano -p TCP` (contrato §2:
@@ -892,8 +969,11 @@ function modelKillTree(pid) {
 async function modelStartOp() {
   if (modelState.phase !== 'idle') return { status: 409, body: { error: MODEL_LOCK_MSG } };
   const probe = await probeModel(); // <= ~1,6 s — dentro do orçamento de 3 s
-  if (probe.online) {
-    modelState.lastOp = null; // no-op: limpeza de lastOp pendente
+  if (probe.result !== 'offline') {
+    // 'online' (loaded) => no-op clássico (limpa lastOp — §3). 'loading' (carga
+    // em curso, ex. start externo) => também no-op: NÃO spawnar processo
+    // duplicado na mesma porta; lastOp só é limpo pelo probe online (§3).
+    if (probe.result === 'online') modelState.lastOp = null;
     return { status: 200, body: { ok: true } };
   }
   modelState.lastOp = null; // nova operação aceita => limpeza do lastOp (§3)
@@ -950,11 +1030,14 @@ async function modelStopOp() {
   return { status: 200, body: { ok: true } };
 }
 
-// GET /api/model — resposta sempre <= 2 s (probe com timeout 1500 ms; nunca
-// espera carregamento de modelo). Precedência (contrato §1): operação em curso
-// ('iniciando'/'parando') > 'erro' (lastOp falho ainda não limpo) > probe
-// (online/offline). Probe online limpa lastOp; spawn morto antes de online cai
-// p/ offline (sem lastOp — contrato §2).
+// GET /api/model — resposta sempre <= 2 s (orçamento MODEL_STATE_BUDGET_MS:
+// probe <= 1500 ms + /health best-effort <= 500 ms com deadline race). Precedência
+// (contrato agent_model_config §1 + model_toggle §1): operação 'parando' > probe
+// 'online' > probe 'loading' ('iniciando' + progress — D2a, mesmo fora de fase
+// 'starting': start externo na fase idle) > 'erro' (lastOp) > 'offline'.
+// Probe online limpa lastOp; spawn morto antes de online cai p/ offline (sem
+// lastOp — contrato §2). Progresso é best-effort: deadline atingido ou /health
+// inacessível/malformado => responde SEM `progress` (FE degrada).
 async function modelGetState() {
   if (modelState.phase === 'stopping') {
     // Revalidação lazy: sem child vivo e fase parada há >= 20 s (rede de
@@ -970,18 +1053,386 @@ async function modelGetState() {
     }
     if (modelState.phase === 'stopping') return { state: 'parando' };
   }
+  const startedAt = Date.now();
   const probe = await probeModel();
-  if (probe.online) {
+  if (probe.result === 'online') {
     modelState.lastOp = null; // limpeza: probe online (§3)
     if (modelState.phase === 'starting') modelSetPhase('idle'); // child segue trackeado
     return { state: 'online' };
   }
+  if (probe.result === 'loading') {
+    // D2a: engine em carga => 'iniciando' + progress, INDEPENDENTE de quem
+    // spawnou (fase idle = start externo). Tem precedência sobre 'erro';
+    // lastOp NÃO é limpo aqui (só probe online limpa — §3).
+    if (modelState.phase === 'starting' && !modelChildAlive()) {
+      modelSetPhase('idle'); // processo próprio morreu; a carga é de outra origem
+    }
+    const out = { state: 'iniciando' };
+    const left = MODEL_STATE_BUDGET_MS - (Date.now() - startedAt);
+    if (left > 50) {
+      const progress = healthProgress(await fetchModelHealth(left));
+      if (progress) out.progress = progress;
+    }
+    return out;
+  }
+  // probe 'offline' — precedência intacta do model_toggle (§1).
   if (modelState.phase === 'starting') {
     if (modelChildAlive()) return { state: 'iniciando' };
     modelSetPhase('idle'); // processo morreu antes de online => offline (§2)
   }
   if (modelState.lastOp) return { state: 'erro', message: modelState.lastOp.message };
   return { state: 'offline' };
+}
+
+// ---------- modo de configuração dos modelos (demanda agent-model-config) ----------
+// Override do modelo por agente no config do opencode (jsonc) + listagem de
+// modelos disponíveis. Contrato congelado: docs/contrato-api.md — seção
+// "Demanda agent-model-config". Envs (§4): OPENCODE_CONFIG_FILE (caminho do
+// jsonc — QA aponta p/ cópia temp OBRIGATÓRIA; o config real fica intocado) e
+// OPENCODE_MODELS_CMD (comando de listagem — QA aponta p/ stub). PROIBIDO
+// reiniciar/matar opencode ou engine nessas rotas (§3): escrita é local e a
+// listagem é read-only com cache (TTL 10 min + ?refresh=1 — D7a).
+
+// Regex do id "provider/model" — MESMA regex para o parse da listagem (§2) e a
+// whitelist do PUT (§3).
+const MODEL_ID_RE = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
+const MODELS_LIST_TIMEOUT_MS = 8000;         // teto do OPENCODE_MODELS_CMD (§2)
+const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;  // cache de SUCESSO — TTL 10 min (D7a)
+const MODELS_LIST_MAX_OUT = 4 * 1024 * 1024; // trava defensiva de acumulo de stdout
+
+let modelsCache = null;     // { items, cachedAt } — SOMENTE sucesso (§2)
+let modelsInFlight = null;  // promise da listagem em curso (dedupe de concorrentes)
+
+// Caminho do config (jsonc): OPENCODE_CONFIG_FILE explícito, senão default
+// ~/.config/opencode/opencode.jsonc com fallback opencode.json (§2). Resolvido
+// a cada chamada (o env pode variar entre requests em teste isolado).
+function opencodeConfigFile() {
+  const explicit = String(process.env.OPENCODE_CONFIG_FILE || '').trim();
+  if (explicit) return explicit;
+  const dir = path.join(os.homedir(), '.config', 'opencode');
+  const jsonc = path.join(dir, 'opencode.jsonc');
+  if (fs.existsSync(jsonc)) return jsonc;
+  return path.join(dir, 'opencode.json'); // fallback (§2) — ausente => leitura falha => 5xx
+}
+
+// Leitura FRESCA do config a cada request (§2 — sem cache). O jsonc atual é
+// JSON puro (investigação) — JSON.parse sem suporte a comentários. Resolve
+// { json, file } ou { error } PT-BR (ilegível/malformado/não-objeto => 5xx — §2).
+function readOpenCodeConfig() {
+  const file = opencodeConfigFile();
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return { error: `não foi possível ler a configuração do opencode: ${modelShortReason(err)}` };
+  }
+  let json;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return { error: 'não foi possível ler a configuração do opencode: JSON malformado' };
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    return { error: 'não foi possível ler a configuração do opencode: formato inesperado' };
+  }
+  return { json, file };
+}
+
+// Execução do comando de listagem (default `cmd /c opencode models`): comando
+// de ENV fixo (NUNCA input de request — segurança §2), via cmd.exe /d /s /c
+// com verbatim (mesmo padrão do MODEL_START_CMD). Timeout 8 s (mata a árvore).
+// Resolve { items } (linhas trimadas casando MODEL_ID_RE) ou { error } PT-BR —
+// nunca lança.
+function runModelsListCmd() {
+  return new Promise((resolve) => {
+    const cmd = String(process.env.OPENCODE_MODELS_CMD || '').trim() || 'cmd /c opencode models';
+    let child;
+    try {
+      const exec = process.env.ComSpec || 'cmd.exe';
+      child = spawn(exec, ['/d', '/s', '/c', '"' + cmd + '"'], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsVerbatimArguments: true,
+      });
+    } catch (err) {
+      return resolve({ error: `não foi possível executar a listagem de modelos (${modelShortReason(err)})` });
+    }
+    let out = '';
+    let settled = false;
+    const done = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* já morto */ }
+      modelKillTree(child.pid); // árvore cmd -> filho real (fire-and-forget)
+      done({ error: 'a lista de modelos do opencode não respondeu a tempo' }); // literal fixo (§2)
+    }, MODELS_LIST_TIMEOUT_MS);
+    timer.unref();
+    child.stdout.on('data', (d) => {
+      if (out.length < MODELS_LIST_MAX_OUT) out += d;
+    });
+    child.stdout.on('error', () => done({ error: 'não foi possível ler a saída da listagem de modelos' }));
+    child.on('error', () => done({ error: 'não foi possível executar a listagem de modelos' }));
+    child.on('close', (code) => {
+      if (code !== 0) return done({ error: `a lista de modelos do opencode falhou (código ${code})` });
+      const items = [];
+      // BOM eventual + split tolerante (\r\n | \r | \n); linhas trimadas casando a regex.
+      const text = out.charCodeAt(0) === 0xfeff ? out.slice(1) : out;
+      for (const line of text.split(/\r\n|\r|\n/)) {
+        const t = line.trim();
+        if (t && MODEL_ID_RE.test(t)) items.push(t);
+      }
+      if (!items.length) return done({ error: 'a lista de modelos do opencode veio vazia ou fora do formato' });
+      done({ items });
+    });
+  });
+}
+
+// Listagem de modelos com cache de SUCESSO (TTL 10 min). force (?refresh=1)
+// ignora o cache (§2). FALHA (exit≠0/timeout/vazia) NUNCA cacheia:
+// items:null + error PT-BR e NÃO serve cache vencido (§2, literal).
+// Chamadas concorrentes caronam a mesma listagem em curso. Mesma fonte para o
+// GET (§2) e a whitelist do PUT (§3).
+async function listOpenCodeModels(force) {
+  if (!force && modelsCache && Date.now() - modelsCache.cachedAt < MODELS_CACHE_TTL_MS) {
+    return { items: modelsCache.items, error: null, cachedAt: modelsCache.cachedAt };
+  }
+  if (!modelsInFlight) {
+    modelsInFlight = runModelsListCmd().finally(() => { modelsInFlight = null; });
+  }
+  const r = await modelsInFlight;
+  if (r && Array.isArray(r.items) && r.items.length) {
+    modelsCache = { items: r.items, cachedAt: Date.now() };
+    return { items: modelsCache.items, error: null, cachedAt: modelsCache.cachedAt };
+  }
+  return {
+    items: null,
+    error: (r && r.error) || 'não foi possível listar os modelos do opencode',
+    cachedAt: modelsCache ? modelsCache.cachedAt : null,
+  };
+}
+
+// GET /api/model-config(?refresh=1) — 200 §2:
+// { globalModel, agents:[{id, model}|null ... ordem alfabética], models:{items, error, cachedAt} }
+// agents = MESMA fonte do agent-defs (scanDefs — scan de ~/.config/opencode/
+// agents/*.md, ordem alfabética; sem hardcode — §2). Config fresco do disco a
+// cada request. Parcial (lista falhou) => 200 com models.items:null + error;
+// total (config ilegível) => 5xx PT-BR. Orçamento: < 1 s cache quente; ~8 s
+// pior caso (CLI fria) — nunca bloqueia o opencode.
+async function modelConfigGet(url) {
+  const refresh = url.searchParams.get('refresh') === '1';
+  const cfg = readOpenCodeConfig();
+  if (cfg.error) return { status: 500, body: { error: cfg.error } };
+  let defs = [];
+  try {
+    defs = scanDefs();
+  } catch {
+    defs = []; // defensivo — scanDefs nunca lança (o do agent-defs.js)
+  }
+  const agentSection =
+    cfg.json.agent && typeof cfg.json.agent === 'object' && !Array.isArray(cfg.json.agent) ? cfg.json.agent : {};
+  const agents = defs.map((d) => {
+    const a = agentSection[d.id];
+    const model = a && typeof a === 'object' && typeof a.model === 'string' ? a.model : null;
+    return { id: d.id, model };
+  });
+  const models = await listOpenCodeModels(refresh);
+  return {
+    status: 200,
+    body: {
+      globalModel: typeof cfg.json.model === 'string' ? cfg.json.model : null,
+      agents,
+      models,
+    },
+  };
+}
+
+// PUT /api/model-config — corpo { agents:{ <id>: "<provider/model>" | null } }
+// (§3; FE envia SOMENTE os staged; BE aceita subconjunto dos ids conhecidos).
+// TUDO-OU-NADA: valida ANTES de gravar — id ∉ defs conhecidos => 400
+// `agente desconhecido: <id>`; valor não-null fora da whitelist/regex => 400
+// `modelo indisponível: <modelo>` (C18/§5.3 — a mensagem leva o MODELO recebido,
+// não o id do agente); whitelist TOTALMENTE indisponível (sem cache e
+// CLI falhou) e há valor não-null => 503 `lista de modelos indisponível —
+// tente novamente.`. Qualquer entrada inválida => NADA é gravado. Entradas
+// checam em ordem alfabética de id (determinístico). Lock de escrita única =>
+// 409 `operação de configuração em andamento — aguarde`. Sucesso 200
+// { ok:true } SEM echo (§3 — FE refaz o GET). NUNCA reinicia/mata opencode
+// ou engine (§3).
+let configWriteLock = false;
+
+// Merge cirúrgico sobre clone profundo do jsonc atual (§3/B3): SOMENTE
+// agent.<id>.model (set/delete) + remoção de agent.<id> que ficou vazio
+// (+ container agent vazio). Nunca reescreve $schema/provider/mcp/model
+// global/outras chaves/objetos de outros agentes. extras do agente-alvo
+// permanecem (campo a campo — C17).
+function surgicalModelMerge(base, entries) {
+  const next = JSON.parse(JSON.stringify(base)); // jsonc é JSON puro — clone estável
+  for (const e of entries) {
+    if (e.value === null) {
+      const cur = next.agent && typeof next.agent === 'object' && !Array.isArray(next.agent)
+        ? next.agent[e.id]
+        : undefined;
+      if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+        delete cur.model; // só a chave model — campos extras do agente permanecem
+        if (Object.keys(cur).length === 0) delete next.agent[e.id]; // objeto vazio sai (§3)
+        if (Object.keys(next.agent).length === 0) delete next.agent; // container vazio sai
+      }
+      continue;
+    }
+    if (!next.agent || typeof next.agent !== 'object' || Array.isArray(next.agent)) next.agent = {};
+    const cur = next.agent[e.id];
+    if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+      cur.model = e.value; // merge campo a campo — resto do objeto intacto
+    } else {
+      next.agent[e.id] = { model: e.value }; // cria (ou substitui objeto malformado)
+    }
+  }
+  return next;
+}
+
+// Asserções do merge (§3/B3 item 3) — roda sobre (orig, serialized, next,
+// entries) ANTES de gravar: serialized re-parseia e é idêntico a next; chaves
+// top-level fora de `agent` intactas; sem chaves novas inesperadas; agentes
+// não-tocados intactos; cada id tocado no estado esperado (null => chave model
+// ausente; objeto que só tinha model => removido; valor => aplicado). Qualquer
+// divergência lança — o chamador aborta e preserva o original.
+function assertSurgicalMerge(orig, serialized, next, entries) {
+  const reparsed = JSON.parse(serialized);
+  if (JSON.stringify(reparsed) !== JSON.stringify(next)) throw new Error('re-serialize divergente');
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  for (const k of Object.keys(orig)) {
+    if (k === 'agent') continue;
+    if (!(k in next)) throw new Error(`chave perdida: ${k}`);
+    if (!same(orig[k], next[k])) throw new Error(`chave alterada: ${k}`);
+  }
+  for (const k of Object.keys(next)) {
+    if (k !== 'agent' && !(k in orig)) throw new Error(`chave inesperada: ${k}`);
+  }
+  const oAgent = orig.agent && typeof orig.agent === 'object' && !Array.isArray(orig.agent) ? orig.agent : {};
+  const nAgent = next.agent && typeof next.agent === 'object' && !Array.isArray(next.agent) ? next.agent : {};
+  const touched = new Set(entries.map((e) => e.id));
+  for (const k of Object.keys(oAgent)) {
+    if (touched.has(k)) continue;
+    if (!(k in nAgent)) throw new Error(`agente perdido: ${k}`);
+    if (!same(oAgent[k], nAgent[k])) throw new Error(`agente alterado: ${k}`);
+  }
+  for (const k of Object.keys(nAgent)) {
+    if (!touched.has(k) && !(k in oAgent)) throw new Error(`agente inesperado: ${k}`);
+  }
+  for (const e of entries) {
+    const a = nAgent[e.id];
+    if (e.value === null) {
+      const o = oAgent[e.id];
+      const hadObj = o && typeof o === 'object' && !Array.isArray(o);
+      if (hadObj && Object.keys(o).length === 1 && Object.prototype.hasOwnProperty.call(o, 'model')) {
+        if (a !== undefined) throw new Error(`objeto vazio não removido: ${e.id}`);
+      } else if (a !== undefined && Object.prototype.hasOwnProperty.call(a, 'model')) {
+        throw new Error(`override não removido: ${e.id}`);
+      }
+    } else if (!a || typeof a !== 'object' || a.model !== e.value) {
+      throw new Error(`override não aplicado: ${e.id}`);
+    }
+  }
+}
+
+// Escrita defensiva (§3/B3): (1) backup do arquivo ATUAL em <file>.bak
+// (sobrescreve a cada escrita) ANTES de qualquer mudança; (2) merge cirúrgico
+// + re-serialização JSON indent 2 + \n final (jsonc atual é JSON puro — não
+// introduz comentários); (3) re-parse + asserções ANTES de gravar; (4) grava
+// via <file>.tmp + rename (mesmo volume => troca quase atômica no Windows).
+// Qualquer falha (backup/leitura/parse/validação/gravação) => 500 PT-BR com
+// o ORIGINAL preservado (tmp removido). Nunca reinicia opencode/engine (§3).
+function writeConfigSafely(file, orig, entries) {
+  const fail = (err) => modelConfigWriteErr(err);
+  let next;
+  let serialized;
+  try {
+    next = surgicalModelMerge(orig, entries);
+    serialized = JSON.stringify(next, null, 2) + '\n';
+    assertSurgicalMerge(orig, serialized, next, entries);
+  } catch (err) {
+    return fail(err);
+  }
+  try {
+    fs.copyFileSync(file, file + '.bak'); // (1) backup — sobrescreve a cada escrita
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, serialized, 'utf8');
+    fs.renameSync(tmp, file); // troca sobre o alvo
+  } catch (err) {
+    try { fs.rmSync(file + '.tmp', { force: true }); } catch { /* nada a limpar */ }
+    // Rename falhou => original intacto; falha no write tmp => original intacto;
+    // falha após rename concluído é improvável (writeFileSync já terminou).
+    return fail(err);
+  }
+  return { status: 200, body: { ok: true } };
+}
+
+function modelConfigWriteErr(err) {
+  const reason = err && err.message ? String(err.message).trim().slice(0, 120) : 'motivo desconhecido';
+  return { status: 500, body: { error: `não foi possível gravar a configuração: ${reason || 'motivo desconhecido'}` } };
+}
+
+async function modelConfigPut(body) {
+  if (configWriteLock) {
+    return { status: 409, body: { error: 'operação de configuração em andamento — aguarde' } };
+  }
+  configWriteLock = true; // lock da operação inteira (validação + escrita — §3)
+  try {
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !body.agents || typeof body.agents !== 'object' || Array.isArray(body.agents)) {
+      return { status: 400, body: { error: 'corpo inválido — envie { "agents": { "<id>": "<modelo>" | null } }' } };
+    }
+    // Ordenação alfabética determinística (§3) + forma de objeto {id, value}
+    // esperada por surgicalModelMerge/assertSurgicalMerge.
+    const entries = Object.entries(body.agents)
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([id, value]) => ({ id, value }));
+    if (!entries.length) return { status: 200, body: { ok: true } }; // nada a fazer — arquivo intocado
+    // Ids conhecidos = MESMA fonte dos agents do GET (scanDefs — sem hardcode).
+    let defs = [];
+    try {
+      defs = scanDefs();
+    } catch {
+      defs = [];
+    }
+    const knownIds = new Set(defs.map((d) => d.id));
+    // Validação TUDO-OU-NADA antes de qualquer escrita (§3). Whitelist: cache
+    // válido senão CLI (≤ 8 s — dentro do orçamento de ~15 s do FE, §3). Lista
+    // totalmente indisponível só importa quando há valor não-null (limpar
+    // override não depende da lista).
+    let whitelist = null;
+    let whitelistLoaded = false;
+    for (const { id: agentId, value } of entries) {
+      if (!knownIds.has(agentId)) {
+        return { status: 400, body: { error: `agente desconhecido: ${agentId}` } };
+      }
+      if (value === null) continue;
+      if (typeof value !== 'string' || !MODEL_ID_RE.test(value)) {
+        return { status: 400, body: { error: `modelo indisponível: ${value}` } }; // C18: o MODELO, não o id
+      }
+      if (!whitelistLoaded) {
+        const list = await listOpenCodeModels(false);
+        whitelist = Array.isArray(list.items) ? list.items : null;
+        whitelistLoaded = true;
+      }
+      if (whitelist === null) {
+        return { status: 503, body: { error: 'lista de modelos indisponível — tente novamente.' } };
+      }
+      if (!whitelist.includes(value)) {
+        return { status: 400, body: { error: `modelo indisponível: ${value}` } }; // C18: o MODELO, não o id
+      }
+    }
+    // Config fresco no momento da escrita (fonte única — sem eco do GET).
+    const cfg = readOpenCodeConfig();
+    if (cfg.error) return modelConfigWriteErr(new Error(cfg.error));
+    return writeConfigSafely(cfg.file, cfg.json, entries);
+  } finally {
+    configWriteLock = false;
+  }
 }
 
 // Roteamento interno das rotas /api/model* feito em handleApi (dispatch por
@@ -1016,6 +1467,29 @@ async function handleApi(req, res, url) {
       return sendJson(res, r.status, r.body);
     }
     return sendJson(res, 404, { error: 'rota não encontrada' });
+  }
+
+  // ---------- rotas /api/model-config (demanda agent-model-config) ----------
+  // GET (?refresh=1) e PUT — contrato congelado na seção "Demanda
+  // agent-model-config" de docs/contrato-api.md. PUT tem corpo (agents staged);
+  // sem shell com input externo em nenhuma das duas (listagem = env fixo).
+  if (parts[0] === 'api' && parts[1] === 'model-config') {
+    if (parts.length !== 2) return sendJson(res, 404, { error: 'rota não encontrada' });
+    if (req.method === 'GET') {
+      const r = await modelConfigGet(url);
+      return sendJson(res, r.status, r.body);
+    }
+    if (req.method === 'PUT') {
+      let body;
+      try {
+        body = await readBody(req);
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      const r = await modelConfigPut(body);
+      return sendJson(res, r.status, r.body);
+    }
+    return sendJson(res, 405, { error: 'método não permitido' });
   }
 
   if (req.method === 'GET' && parts.length === 2) {
@@ -1243,5 +1717,7 @@ server.listen(PORT, () => {
   // Log de configuração do modelo (demanda model_toggle): visível no log do
   // site; em produção é só informativo (nunca logar segredos — envs aqui não são).
   console.log(`[model] probe=${MODEL_API_BASE} porta=${MODEL_PORT || '(sem porta)'} start=${MODEL_START_CMD ? 'override (MODEL_START_CMD)' : 'default (python em ' + MODEL_DIR + ')'}`);
+  // Log do modo de configuração (demanda agent-model-config) — informativo.
+  console.log(`[model-config] arquivo=${opencodeConfigFile()} listagem="${String(process.env.OPENCODE_MODELS_CMD || '').trim() || 'cmd /c opencode models'}"`);
   if (process.argv.includes('--no-sim')) console.log('Simulador desativado (--no-sim)');
 });

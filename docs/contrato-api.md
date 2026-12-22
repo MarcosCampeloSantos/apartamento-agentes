@@ -265,6 +265,20 @@ confirmação sempre ao desligar). Fonte: arbitragem do Tech Lead congelada em
   (child vivo + probe ainda não-online); `parando`: stop em curso (espera de
   liberação da porta roda em background, ≤ 5 s).
 
+> **AJUSTE DE CONTRATO (demanda agent-model-config, 2026-12-22 — arbitragem
+> D2a do TL):** o §1 acima é REVISADO nesta parte — (1) `online` passa a ser
+> **RIGOROSO**: a entrada do modelo (`qwen4`) em `/v1/models` precisa ter
+> `status.value === 'loaded'` (antes bastava o id existir na resposta);
+> (2) fase de carga detectada (`status.value === 'loading'` ou `/health
+> loading===true`) ⇒ `iniciando` **+ campo novo `progress`**
+> (`{ percent: int 0-100|null, gib?: num }`, best-effort via `GET
+> {MODEL_API_BASE}/health` ≤ 500 ms, corpo lido mesmo em 503) — **também em
+> start externo** (fase `idle`), não só em spawn próprio; (3) orçamento total
+> da resposta permanece ≤ 2 s (deadline race; `progress` é omitido se o
+> deadline estourar). Demais regras do §1 (precedência, probe nunca `erro`,
+> no-ops, lock 409, lastOp) **inalteradas**. Shape e detalhes completos na
+> seção "Demanda agent-model-config" abaixo.
+
 ### 2. `POST /api/model/start` — ≤ 3 s, `200 { "ok": true }`
 
 - Probe já `online` ⇒ **no-op de sucesso** (não reinicia; limpa lastOp pendente).
@@ -354,3 +368,146 @@ probe recusa ⇒ `iniciando`; porta aberta ⇒ resposta imediata ⇒ `online`) �
 atraso na *resposta* não pode exceder o timeout do probe (1500 ms). NUNCA
 tocar o qwen4 real (porta 8080, pid 10184, `C:\IAs\basalt`); toggle do
 modelo real só pós-merge, pelo usuário (contrato §5).
+
+## Demanda agent-model-config (2026-12-22)
+
+Modo de configuração dos modelos por agente: painel no site (FE) que lê e
+grava overrides `agent.<id>.model` no config do opencode (jsonc) + lista os
+modelos disponíveis; extensão do `GET /api/model` com progresso de carga do
+Qwen4 (AJUSTE DE CONTRATO D2a registrado na seção model_toggle §1 acima).
+Fonte: arbitragem do Tech Lead congelada em `contrato.md` da demanda
+(2026-12-21). BE = `server.js`. **PROIBIDO reiniciar/matar opencode ou
+engine** nessas rotas (mataria a sessão viva; config não tem hot-reload).
+
+### 1. `GET /api/model` — extensão (progresso de carga)
+
+Shape 200 (vocabulário de `state` INALTERADO —
+`verificando|offline|online|iniciando|parando|erro`; na prática o BE emite
+`offline|online|iniciando|parando|erro`):
+
+```json
+{
+  "state": "iniciando",
+  "message": "<PT-BR, só em erro>",
+  "progress": { "percent": 42, "gib": 13.5 }
+}
+```
+
+- **Probe rigoroso (D2a):** `online` ⇔ entrada do modelo (id contendo
+  `qwen4`, case-insensitive) em `/v1/models` com `status.value === 'loaded'`.
+  `status.value === 'loading'` (ou `/health loading===true`) ⇒ `iniciando`
+  **+ `progress`** — inclusive **sem spawn do site** (fase `idle`, start
+  externo). `unloaded|failed`/entrada ausente ⇒ `offline`. `status`
+  ausente/desconhecido ⇒ fallback `/health` (`loaded===true &&
+  loading===false` ⇒ online; `loading` ⇒ loading; resto/inacessível ⇒
+  offline — nunca afirma online sem prova).
+- **`progress`** (só significativo em `iniciando`; FE ignora em outros
+  estados): best-effort via `GET {MODEL_API_BASE}/health`, timeout ≤ 500 ms,
+  disparado só quando carga é detectada. **Lê o corpo mesmo em 503** (flag
+  `--health-loading 503` do basalt responde 503 durante o load com os mesmos
+  campos — `handler.py:508-516`). `percent` inteiro 0-100; malformado
+  (não-inteiro/fora de faixa) ⇒ `percent: null`; `gib` opcional (numérico).
+  `/health` inacessível/malformado ⇒ `progress` **omitido** — nunca conta
+  como falha de consulta (probe falho segue `offline`, jamais `erro`).
+- **Orçamento ≤ 2 s** total (deadline race): probe ≤ 1500 ms + health
+  best-effort ≤ 500 ms dentro do teto `MODEL_STATE_BUDGET_MS`; deadline
+  atingido ⇒ responde sem `progress` (FE degrada).
+- Precedência: `parando` > probe `online` > probe `loading` (`iniciando` +
+  `progress`, com precedência sobre `erro`) > `erro` (lastOp) > `offline`.
+  Probe `online` limpa lastOp (§3 do model_toggle). `POST /api/model/start|
+  stop` e lock 409 `Operação em andamento no Qwen4 — aguarde.` **INALTERADOS**
+  (start com engine em `loading` externo é no-op de sucesso — não spawnna
+  processo duplicado; lastOp só limpa com `online`).
+
+### 2. `GET /api/model-config` (nova; aceita `?refresh=1`)
+
+200:
+
+```json
+{
+  "globalModel": "basalt/qwen4",
+  "agents": [ { "id": "analista", "model": null } ],
+  "models": { "items": ["basalt/qwen4", "opencode/..."], "error": null, "cachedAt": 1735000000000 }
+}
+```
+
+- **`agents`** (7 itens, ordem alfabética): MESMA fonte do `agent-defs.js`
+  (`scanDefs()` — scan de `~/.config/opencode/agents/*.md`, basename = id;
+  **sem hardcode**). `model` por agente = `agent.<id>.model` do jsonc ou
+  `null` (herda o global).
+- **`globalModel`**: chave `model` do jsonc (string) ou `null`.
+- **Config fresco do disco a cada request** (sem cache): `OPENCODE_CONFIG_FILE`
+  ou default `~/.config/opencode/opencode.jsonc` (fallback `opencode.json`
+  se `.jsonc` não existir). jsonc atual é JSON puro.
+- **`models.items`**: lista via `OPENCODE_MODELS_CMD` (default
+  `cmd /c opencode models`; **timeout 8 s**; comando de env fixo — sem
+  interpolação de input externo). Parse: linhas trimadas casando
+  `^[a-z0-9-]+\/[a-z0-9._-]+$`. **Sucesso ⇒ cache TTL 10 min** (`cachedAt`);
+  `?refresh=1` ignora o cache. **Falha (exit≠0, timeout, vazia/malformada)
+  ⇒ NÃO cacheia** e responde `items: null` + `error` PT-BR (timeout ⇒
+  literal `a lista de modelos do opencode não respondeu a tempo`). Cache
+  vencido + CLI falhou ⇒ falha (não serve cache vencido).
+- **Falha parcial é requisito**: config OK + lista falhou ⇒ **200** com
+  `models.items: null` + `models.error`. **Falha total** (jsonc
+  ilegível/malformado/inacessível) ⇒ **5xx** `{ "error": "<PT-BR>" }`.
+- `cachedAt`/`error` são metadado interno — FE não exibe. Orçamento: < 1 s
+  cache quente; ~8 s pior caso (CLI fria). Nunca espera/bloqueia o opencode.
+
+### 3. `PUT /api/model-config` (nova)
+
+Corpo: `{ "agents": { "<id>": "<provider/model>" | null } }` — FE envia
+SOMENTE os staged; BE aceita subconjunto dos ids conhecidos. `null` ⇒ limpar
+override (apaga `agent.<id>.model`; se o objeto `agent.<id>` ficar vazio,
+remove-o — e o container `agent` se ficar vazio).
+
+- **Validação TUDO-OU-NADA antes de escrever** (entradas em ordem alfabética
+  de id; qualquer inválida ⇒ NADA gravado):
+  - chave ∉ ids conhecidos ⇒ `400 { "error": "agente desconhecido: <id>" }`;
+  - valor não-null fora da whitelist (lista fresca/cacheada do momento) ou
+    fora da regex `^[a-z0-9-]+\/[a-z0-9._-]+$` ⇒ `400 { "error": "modelo indisponível: <modelo>" }` (C18/§5.3 — o MODELO recebido no corpo, não o id do agente);
+  - whitelist TOTALMENTE indisponível (sem cache válido e CLI falhou) com
+    valor não-null ⇒ `503 { "error": "lista de modelos indisponível — tente novamente." }`
+    (limpar override — `null` — não depende da lista);
+  - corpo malformado (sem `agents` objeto) ⇒ `400 { "error": "corpo inválido — envie { \"agents\": { \"<id>\": \"<modelo>\" | null } }" }`.
+- **Lock de escrita única** (operação inteira: validação + escrita) ⇒
+  concorrente: `409 { "error": "operação de configuração em andamento — aguarde" }`.
+- **Escrita defensiva (B3):** (1) backup do arquivo atual em `<file>.bak`
+  (**sobrescreve a cada escrita**) ANTES de qualquer mudança; (2) merge
+  cirúrgico — toca SOMENTE `agent.<id>.model` (set/delete) + remoção de
+  objeto vazio; nunca reescreve `$schema`/`provider`/`mcp`/`model` global/
+  outras chaves/campos extras do agente; re-serializa como JSON válido
+  (indent 2 + `\n` final — jsonc é JSON puro, sem comentários); (3) VALIDA o
+  resultado (re-parse + asserções do merge) antes de gravar; inválido ⇒
+  aborta e preserva o original; (4) falha de backup/leitura/parse/validação/
+  gravação ⇒ `500 { "error": "não foi possível gravar a configuração: <motivo curto>" }`
+  com original preservado (gravação via `<file>.tmp` + rename — troca
+  atômica no mesmo volume).
+- Sucesso: `200 { "ok": true }` — **SEM echo do estado** (FE refaz o
+  `GET /api/model-config`; fonte única = disco).
+- **PROIBIDO reiniciar/matar opencode ou engine.** PUT não roda a CLI de
+  lista quando há cache válido (caminho local); cache frio roda a CLI uma
+  vez (≤ 8 s — dentro do teto de ~15 s do FE).
+
+### 4. Envs (novas; vigentes do model_toggle mantidas)
+
+| Env | Default | Uso |
+|---|---|---|
+| `OPENCODE_CONFIG_FILE` | `~/.config/opencode/opencode.jsonc` (fallback `.json`) | caminho do jsonc a ler/gravar (QA ⇒ cópia temp OBRIGATÓRIA) |
+| `OPENCODE_MODELS_CMD` | `cmd /c opencode models` | comando completo de listagem (QA ⇒ stub) |
+| `MODEL_API_BASE` | `http://127.0.0.1:8080` | alvo do probe/health/stop (model_toggle) |
+| `OPENCODE_AGENTS_DIR` | `~/.config/opencode/agents` | override do dir de defs (agent-defs — usado nos testes) |
+
+Mantidas: `MODEL_DIR`, `MODEL_PYTHON`, `MODEL_START_CMD`, `PORT`, `SITE_DIR`,
+`AGENTS_DATA_FILE`. O boot loga `[model-config] arquivo=… listagem="…"`.
+
+### 5. QA (stub — contrato §7)
+
+Smoke BE automatizado: `Temp\opencode\agent_model_config\smoke-be.js` — stub
+do engine (`/v1/models` com `status.value` loading→loaded; `/health` com
+`loading`/`percent` variando por resposta + variante 503-com-corpo), stub da
+CLI de lista (96 `opencode/*` + `basalt/qwen4`; variantes exit≠0/vazia/lenta
+p/ timeout), config fake via `OPENCODE_CONFIG_FILE` (cópia temp de fixture)
+e instância de site isolada (`PORT` ≥ 3123, `AGENTS_DATA_FILE` temp,
+`OPENCODE_AGENTS_DIR` temp). Guardas: config real (`opencode.jsonc`,
+`agents/*.md`) com hash verificado antes/depois; produção (3000) e engine
+(8080) intocados; portas de teste livres ao fim.
