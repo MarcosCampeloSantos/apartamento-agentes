@@ -21,56 +21,24 @@ node server.js
 
 O estado é persistido em `data/agents.json` (criado automaticamente).
 
-## Instalação do zero (passo a passo)
+## Instalação do zero (1 clique)
 
-Caminho completo para qualquer máquina: stack do site + serve isolado do opencode. Premissas: **Windows** (scripts PowerShell 5.1), **Git**, **Node.js 22+** no PATH (npm só no 1º install do runtime); **Python 3** apenas para buildar o launcher (opcional).
+Premissas: **Git** e **Node.js 22+** no PATH (Windows; **Python 3** só se quiser buildar o launcher).
 
-1. **Clonar**
+1. Clone o repo:
 
    ```
    git clone https://github.com/MarcosCampeloSantos/apartamento-agentes.git
-   cd apartamento-agentes
    ```
 
-2. **Runtime vendorizado** — instala o `opencode-ai` pinado em `version.lock.json` em `.instance\runtime` (gitignored, ~340 MB):
+2. **Duplo clique em `setup.cmd`** na pasta do repo.
 
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-runtime.ps1
-   ```
+Pronto: o `setup.cmd` instala o runtime vendorizado (pin de `version.lock.json`, em `.instance\runtime` — gitignored), sobe a stack completa (site :3000 + bridge; o serve isolado :4096 sobe sozinho com o server) e abre o http://localhost:3000 no navegador. Os 7 agentes canônicos vêm do código — não precisa de `data/`.
 
-   Idempotente (re-executar é no-op se o pin já bate). Também roda sozinho no 1º start do serve.
-
-3. **Subir a stack** (server :3000 + bridge; o serve isolado na porta `OPENCODE_SITE_PORT`, default 4096, é iniciado/reiniciado automaticamente pelo `server.js` via `scripts\start-serve.ps1`):
-
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-site.ps1 -Action Start
-   ```
-
-   Abrir http://localhost:3000 — os 7 agentes canônicos sobem do código, sem precisar de `data/`.
-
-4. **Status e parada**
-
-   ```
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-site.ps1 -Action Status
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-site.ps1 -Action Stop
-   ```
-
-   Logs e PIDs ficam em `%TEMP%\opencode` (`site-*.log`, `site-services.pids.txt`); o PID do serve em `.instance\serve.pid`.
-
-5. **(Opcional) Launcher GUI/CLI** — precisa de Python 3; gera o exe onefile (artefato, nunca commitar):
-
-   ```
-   launcher\build.cmd
-   launcher\dist\ApartamentoLauncher.exe
-   ```
-
-   Na 1ª execução o launcher configura vault/pasta do projeto e passa a subir/derrubar a stack delegando ao `deploy-site.ps1` (janela de status com Iniciar/Parar/Reiniciar).
-
-Notas:
-
-- **Segredos fora do repo**: `.instance/` (runtime + XDG + logs do serve) e `data/` são gitignored; o `auth.json` de provedores, ausente na instância, é copiado do perfil global (`~\.local\share\opencode`) com warning — fallback transitório; a config sem segredo vive versionada em `config-site\`.
-- **Portas / instâncias extras**: site customiza com `PORT`/`SITE_PORT`, serve com `OPENCODE_SITE_PORT`; uma 2ª instância isolada (QA) usa `start-site.ps1` (nomes de PID/log por porta, shutdown escopado) + `SERVE_SITE_DIR`/`SITE_DIR`. O bridge só sobe na porta 3000 (a API dele é hardcoded) — em porta diferente ele é pulado de propósito.
-- **Contrato e detalhes**: `docs/contrato-api.md` e os headers dos scripts em `scripts\` documentam cada passo (readiness, cadeia de pin de versão, sync de config).
+- **Portas / QA**: `setup.cmd <porta>` sobe uma instância isolada em outra porta (bridge só na 3000; PID/log com nome da porta, shutdown escopado).
+- **Uso diário**: atalho "Site dos bots" do desktop ou o launcher do site (`launcher\build.cmd` gera o exe; na 1ª execução ele configura o vault e passa a subir/derrubar a stack).
+- **Segredos**: nunca no repo — `.instance/` e `data/` são gitignored; o `auth.json` ausente é copiado do perfil global (`~\.local\share\opencode`) como fallback transitório; a config sem segredo vive versionada em `config-site\`.
+- **Detalhes**: headers dos `scripts\*.ps1` (readiness, cadeia de pin, sync de config) e `docs/contrato-api.md`.
 
 ## API REST
 
