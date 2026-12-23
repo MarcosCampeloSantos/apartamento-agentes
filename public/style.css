@@ -1277,3 +1277,138 @@ canvas#scene:active { cursor: grabbing; }
 @media (max-width: 639px) {
   #hud-chart-canvas { height: 80px; }
 }
+
+/* ---------- Configurações do site (demanda config-obsidian — Entrega 1) ---------- */
+/* Entrada (§3.7.1): MESMO padrão do chip "⚙️ Modelos" (.drawer-chip/.hud-chip-
+ * btn); margin-left menor separa levemente (grupos distintos: métricas |
+ * controle | modelos | configurações). .hud-chips tem flex-wrap — quebra sem
+ * overflow em telas estreitas; flex-shrink 0 evita amassagem do botão. */
+.hud-config {
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+/* Painel: base .hud-popover (fixed, z-index 1200 — precedent .hud-model-config-
+ * panel) com largura maior: min(380px, calc(100vw - 16px)) — 4 campos +
+ * feedback por item cabem sem overflow (AC-4.7). O JS ancora ABAIXO da
+ * entrada com clamp/inversão (mesmo algoritmo do painel de modelos, §4.4).
+ * max-height + scroll interno: cabe em viewport baixa (§3.7.9).
+ * color-scheme dark: o input nativo segue o tema escuro do site. */
+.hud-popover.hud-config-panel {
+  width: min(380px, calc(100vw - 16px));
+  max-width: none;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  color-scheme: dark;
+}
+/* Navegação interna (§3.7.2): seção ativa é RÓTULO (.cfg-nav-active +
+ * aria-current); Agentes/Provedores são placeholders discretos "em breve"
+ * (disabled — sem controles falsos, AC-4.5). */
+.cfg-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+.cfg-nav-item {
+  font-family: inherit;
+  font-size: 11px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-dim);
+}
+.cfg-nav-active {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.10);
+  font-weight: 600;
+}
+.cfg-nav-soon { opacity: 0.55; cursor: default; }
+/* Badge de escopo (§3.7.3/AC-4.1) — SEMPRE visível: pílula discreta, tom neutro. */
+.cfg-scope-row { display: flex; margin-bottom: 6px; }
+.cfg-badge {
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+/* Nota curta (§3.7.4/AC-4.6): mesmo tom dim do .hud-popover-text. */
+.cfg-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  margin: 0 0 8px;
+}
+/* Form de 4 campos (§3.7.5): label + hint estrutural; o input espelha o
+ * .mc-select (fundo/borda/raio/tamanho) em largura total. */
+.cfg-form { display: flex; flex-direction: column; gap: 8px; }
+.cfg-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cfg-label {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.cfg-hint { font-size: 10px; opacity: 0.75; }
+.cfg-input {
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 5px 8px;
+  width: 100%;
+  min-width: 0;
+}
+.cfg-input:disabled { opacity: 0.55; cursor: default; }
+.cfg-input:focus-visible { outline: none; border-color: rgba(255, 255, 255, 0.38); }
+/* Feedback de teste por item (§3.7.6): nome + status do contrato (ok|aviso|
+ * erro|n/a) + reason do BE. Tons de estado via :root (--working/--thinking/
+ * --error); n/a discreto (--idle). O reason quebra sem overflow horizontal —
+ * caminhos longos não estouram o painel (AC-4.7). */
+.cfg-test { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+.cfg-test[hidden] { display: none; }
+.cfg-test-item {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+.cfg-test-name { color: var(--text-dim); white-space: nowrap; }
+.cfg-test-status { font-weight: 600; }
+.cfg-test-ok { color: var(--working); }
+.cfg-test-aviso { color: var(--thinking); }
+.cfg-test-erro { color: var(--error); }
+.cfg-test-na { color: var(--idle); opacity: 0.75; }
+.cfg-test-na .cfg-test-name { color: var(--idle); }
+.cfg-test-reason {
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+/* Linha de status ÚNICA (§3.3/§4.5 — espelha .mc-status): dim o padrão;
+ * variantes de tom/ pulso aplicadas por classe no cfgRender (erro ⚠ / sucesso ✓). */
+.cfg-status { font-size: 11px; line-height: 1.45; color: var(--text-dim); margin-top: 8px; }
+.cfg-status[hidden] { display: none; }
+.cfg-status-pulse { animation: hud-pulse 1.6s ease-in-out infinite; }
+.cfg-status-error { color: var(--error); }
+.cfg-status-success { color: var(--working); }
+/* Rodapé (§3.7.6/§3.7.7): "Fechar" à esquerda (margin-right auto — padrão
+ * .mc-bar-text); ações à direita (.hud-popover-actions já é flex-end/gap 8px). */
+.cfg-footer .cfg-close { margin-right: auto; }
+/* Estreito (≤480px — AC-4.7 mobile): painel ocupa a largura útil; label do
+ * campo empilha (rótulo/hint) sem wrap apertado. */
+@media (max-width: 480px) {
+  .hud-popover.hud-config-panel { width: calc(100vw - 16px); }
+  .cfg-label { flex-direction: column; gap: 0; }
+}

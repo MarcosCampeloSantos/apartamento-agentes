@@ -52,6 +52,14 @@
                 aria-label="Modo de configuração dos modelos dos agentes" title="Modo de configuração dos modelos dos agentes">
           <span class="hud-chip-text"><span aria-hidden="true">⚙️</span> Modelos</span>
         </button>
+        <!-- Entrada das configurações do site (demanda config-obsidian, handoff
+             §3.7.1): MESMO grupo do chip "⚙️ Modelos", IMEDIATAMENTE depois dele.
+             O painel é criado/removido em app.js (build-on-open — lição F1). -->
+        <button class="drawer-chip hud-chip hud-chip-btn hud-config" id="btn-config" type="button"
+                aria-expanded="false" aria-controls="hud-config-panel"
+                aria-label="Configurações do site" title="Configurações do site">
+          <span class="hud-chip-text"><span aria-hidden="true">🛠️</span> Configurações</span>
+        </button>
       </div>
       <!-- Live region polite: anúncios de mudança de estado do Qwen4 (§4.6).
            O contador "Carregando… <n>%"/"<n> s" (§4.1 da demanda
