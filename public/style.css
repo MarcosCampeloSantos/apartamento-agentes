@@ -924,9 +924,9 @@ canvas#scene:active { cursor: grabbing; }
   flex-shrink: 0;
 }
 .chat-new-btn:disabled { opacity: 0.5; cursor: default; }
-/* Seletor: mesmo padrão visual do .mc-select (precedente do repo p/ selects),
- * com largura fluida — opções longas "<resumo> · dd/mm hh:mm · <status>" (A.3)
- * encolhem sem estourar a linha (min-width 0 + max-width 100%). */
+/* Seletor: mesmo padrão visual dos selects do repo, com largura fluida —
+ * opções longas "<resumo> · dd/mm hh:mm · <status>" (A.3) encolhem sem
+ * estourar a linha (min-width 0 + max-width 100%). */
 .chat-hist-select {
   flex: 1 1 120px;
   min-width: 0;
@@ -1148,84 +1148,6 @@ canvas#scene:active { cursor: grabbing; }
 }
 .hud-popover-btn-danger:hover { color: var(--error); background: color-mix(in srgb, var(--error) 20%, transparent); }
 
-/* ---------- Modo de configuração dos modelos (demanda agent_model_config — Feature B) ---------- */
-/* Entrada (spec §3.2): MESMO padrão do chip Qwen4 (.drawer-chip/.hud-chip-btn);
- * margin-left menor separa levemente do chip (grupos distintos: métricas |
- * controle | modelos). .hud-chips tem flex-wrap — quebra sem overflow em
- * ≤640px (C30); flex-shrink 0 evita amassagem do botão. */
-.hud-model-config {
-  margin-left: 2px;
-  flex-shrink: 0;
-}
-/* Painel: base .hud-popover (fixed, z-index 1200 — contrato §6 UI B) com
- * largura maior: min(340px, calc(100vw - 16px)). O JS ancora ABAIXO da entrada
- * com clamp/inversão (mesmo algoritmo do popover de desligar, §3.3). */
-.hud-popover.hud-model-config-panel {
-  width: min(340px, calc(100vw - 16px));
-  max-width: none;
-  color-scheme: dark; /* dropdown nativo do select segue o tema escuro do site */
-}
-/* Nota de reinício (§3.3/§5.2): SIEMPRE visível, tom de aviso (--thinking) —
- * é o custo de saber que o site não reinicia o opencode. */
-.mc-note {
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--thinking);
-  margin: 2px 0 8px;
-}
-.mc-body { display: flex; flex-direction: column; gap: 8px; }
-.mc-rows { display: flex; flex-direction: column; gap: 6px; }
-.mc-rows[hidden] { display: none; }
-/* Linha agente: nome/emoji à esquerda, select à direita; wrap sem overflow em
- * telas estreitas (C30). */
-.mc-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-}
-.mc-row-label {
-  font-size: 11px;
-  color: var(--text-dim);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-.mc-select {
-  flex: 1 1 130px;
-  min-width: 0;
-  max-width: 200px;
-  font-family: inherit;
-  font-size: 11px;
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 6px;
-  padding: 3px 4px;
-  cursor: pointer;
-}
-.mc-select:disabled { opacity: 0.55; cursor: default; }
-.mc-select optgroup { font-size: 10px; color: var(--text-dim); }
-/* Linha de status ÚNICA (role=status polite — §3.3/§4.5): dim o padrão;
- * variantes de tom aplicadas por classe no mcRender (erro ⚠ / sucesso ✓). */
-.mc-status { font-size: 11px; line-height: 1.45; color: var(--text-dim); }
-.mc-status[hidden] { display: none; }
-.mc-status-pulse { animation: hud-pulse 1.6s ease-in-out infinite; }
-.mc-status-error { color: var(--error); }
-.mc-status-success { color: var(--working); }
-.mc-retry-wrap { display: flex; }
-.mc-retry-wrap[hidden] { display: none; }
-/* Barra de descarte (§4.4): substitui o rodapé; texto à esquerda (margin-right
- * auto), botões à direita. "Descartar" reusa o padrão --error do popover. */
-.mc-bar-text {
-  margin-right: auto;
-  align-self: center;
-  font-size: 11px;
-  color: var(--text-dim);
-}
-
 /* Conteúdo apenas para leitores de tela (live region do chip Qwen4). */
 .visually-hidden {
   position: absolute;
@@ -1279,20 +1201,20 @@ canvas#scene:active { cursor: grabbing; }
 }
 
 /* ---------- Configurações do site (demanda config-obsidian — Entrega 1) ---------- */
-/* Entrada (§3.7.1): MESMO padrão do chip "⚙️ Modelos" (.drawer-chip/.hud-chip-
- * btn); margin-left menor separa levemente (grupos distintos: métricas |
- * controle | modelos | configurações). .hud-chips tem flex-wrap — quebra sem
- * overflow em telas estreitas; flex-shrink 0 evita amassagem do botão. */
+/* Entrada (§3.7.1): MESMO padrão do chip Qwen4 (.drawer-chip/.hud-chip-btn);
+ * margin-left menor separa levemente (grupos distintos: métricas | controle |
+ * configurações). .hud-chips tem flex-wrap — quebra sem overflow em telas
+ * estreitas; flex-shrink 0 evita amassagem do botão. */
 .hud-config {
   margin-left: 2px;
   flex-shrink: 0;
 }
-/* Painel: base .hud-popover (fixed, z-index 1200 — precedent .hud-model-config-
- * panel) com largura maior: min(380px, calc(100vw - 16px)) — 4 campos +
- * feedback por item cabem sem overflow (AC-4.7). O JS ancora ABAIXO da
- * entrada com clamp/inversão (mesmo algoritmo do painel de modelos, §4.4).
- * max-height + scroll interno: cabe em viewport baixa (§3.7.9).
- * color-scheme dark: o input nativo segue o tema escuro do site. */
+/* Painel: base .hud-popover (fixed, z-index 1200) com largura maior:
+ * min(380px, calc(100vw - 16px)) — 4 campos + feedback por item + a seção
+ * Agentes cabem sem overflow (AC-4.7). O JS ancora ABAIXO da entrada com
+ * clamp/inversão (mesmo algoritmo do popover de desligar, §4.4). max-height
+ * + scroll interno: cabe em viewport baixa (§3.7.9). color-scheme dark: o
+ * input nativo segue o tema escuro do site. */
 .hud-popover.hud-config-panel {
   width: min(380px, calc(100vw - 16px));
   max-width: none;
@@ -1344,8 +1266,8 @@ canvas#scene:active { cursor: grabbing; }
   color: var(--text-dim);
   margin: 0 0 8px;
 }
-/* Form de 4 campos (§3.7.5): label + hint estrutural; o input espelha o
- * .mc-select (fundo/borda/raio/tamanho) em largura total. */
+/* Form de 4 campos (§3.7.5): label + hint estrutural; o input segue o padrão
+ * de control escuro do repo (fundo/borda/raio) em largura total. */
 .cfg-form { display: flex; flex-direction: column; gap: 8px; }
 .cfg-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .cfg-label {
@@ -1396,15 +1318,15 @@ canvas#scene:active { cursor: grabbing; }
   overflow-wrap: anywhere;
   min-width: 0;
 }
-/* Linha de status ÚNICA (§3.3/§4.5 — espelha .mc-status): dim o padrão;
- * variantes de tom/ pulso aplicadas por classe no cfgRender (erro ⚠ / sucesso ✓). */
+/* Linha de status ÚNICA (§3.3/§4.5): dim o padrão; variantes de tom/pulso
+ * aplicadas por classe no cfgRender (erro ⚠ / sucesso ✓). */
 .cfg-status { font-size: 11px; line-height: 1.45; color: var(--text-dim); margin-top: 8px; }
 .cfg-status[hidden] { display: none; }
 .cfg-status-pulse { animation: hud-pulse 1.6s ease-in-out infinite; }
 .cfg-status-error { color: var(--error); }
 .cfg-status-success { color: var(--working); }
-/* Rodapé (§3.7.6/§3.7.7): "Fechar" à esquerda (margin-right auto — padrão
- * .mc-bar-text); ações à direita (.hud-popover-actions já é flex-end/gap 8px). */
+/* Rodapé (§3.7.6/§3.7.7): "Fechar" à esquerda (margin-right auto); ações à
+ * direita (.hud-popover-actions já é flex-end/gap 8px). */
 .cfg-footer .cfg-close { margin-right: auto; }
 /* Estreito (≤480px — AC-4.7 mobile): painel ocupa a largura útil; label do
  * campo empilha (rótulo/hint) sem wrap apertado. */
@@ -1412,3 +1334,183 @@ canvas#scene:active { cursor: grabbing; }
   .hud-popover.hud-config-panel { width: calc(100vw - 16px); }
   .cfg-label { flex-direction: column; gap: 0; }
 }
+
+/* ---------- Seção Agentes (demanda config-agentes-modelos — contrato §7) ---------- */
+/* Dentro do painel .hud-config-panel (380px; ≤480px largura útil). Reusa os
+ * padrões do repo: pílula da .cfg-badge, controls escuros (fundo/borda/raio
+ * dos .cfg-input), tons --thinking (aviso) / --working (sucesso) / --error,
+ * animação hud-pulse. Sem !important; todo display autoral tem o par
+ * [hidden]{display:none} (o atributo hidden seria sobrecrito pelo flex). */
+.ag-section { margin-top: 10px; }
+/* Bloco do modelo padrão global (AC-1.5): label + select fluido + Salvar. */
+.ag-global { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+.ag-global-controls { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+.ag-global-controls .ag-select { flex: 1 1 auto; }
+.ag-global-controls .hud-popover-btn { flex-shrink: 0; }
+/* Select de modelo: mesmo padrão dos selects do repo (optgroups por provider —
+ * agBuildGroups; label = segmento após a barra). */
+.ag-select {
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 3px 4px;
+  cursor: pointer;
+  min-width: 0;
+}
+.ag-select:disabled { opacity: 0.55; cursor: default; }
+.ag-select:focus-visible { outline: none; border-color: rgba(255, 255, 255, 0.38); }
+.ag-select optgroup { font-size: 10px; color: var(--text-dim); }
+/* Linha de erro de CARGA (retry próprio): texto do BE em tom de erro (quebra
+ * sem overflow — caminhos/mensagens longas), botão reusa .hud-popover-btn. */
+.ag-err-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.ag-err-row[hidden] { display: none; }
+.ag-err-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
+/* Linha ÚNICA de status (role=status polite — espelha .cfg-status). */
+.ag-status { font-size: 11px; line-height: 1.45; color: var(--text-dim); margin: 6px 0; }
+.ag-status[hidden] { display: none; }
+.ag-status-pulse { animation: hud-pulse 1.6s ease-in-out infinite; }
+.ag-status-error { color: var(--error); }
+.ag-status-success { color: var(--working); }
+/* Lista dos agentes (ordem do BE = alfabética via scanDefs()). */
+.ag-list-head { font-size: 11px; font-weight: 600; color: var(--text-dim); margin: 8px 0 4px; }
+.ag-list { display: flex; flex-direction: column; gap: 2px; }
+.ag-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  color: var(--text);
+  background: none;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+.ag-row:hover { background: rgba(255, 255, 255, 0.06); }
+.ag-row-selected { background: rgba(255, 255, 255, 0.10); }
+.ag-row-emoji { flex-shrink: 0; }
+.ag-row-name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ag-row-id,
+.ag-row-model {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Pílula Padrão/Customizado (mesma família da .cfg-badge) — na linha, sem
+ * grow; "não salvo" recebe o tom de aviso (--thinking). */
+.ag-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.ag-row-dirty .ag-badge {
+  color: var(--thinking);
+  border-color: color-mix(in srgb, var(--thinking) 45%, transparent);
+}
+.ag-empty { font-size: 11px; color: var(--text-dim); padding: 4px 0; }
+.ag-empty[hidden] { display: none; }
+/* Detalhe do agente selecionado (separador do topo da lista). */
+.ag-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+}
+.ag-detail[hidden] { display: none; }
+.ag-detail-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ag-detail-name { font-size: 12px; font-weight: 600; }
+.ag-detail-id { font-size: 10px; color: var(--text-dim); }
+/* Nota de override local (§2.2) — tom de aviso discreto. */
+.ag-overridden { font-size: 11px; color: var(--thinking); }
+.ag-overridden[hidden] { display: none; }
+/* Aviso D1-A (modelInFrontmatter — AC-5.9): EXPLÍCITO, nunca em silêncio. */
+.ag-warn {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--thinking);
+  border: 1px solid color-mix(in srgb, var(--thinking) 45%, transparent);
+  background: color-mix(in srgb, var(--thinking) 10%, transparent);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+.ag-warn[hidden] { display: none; }
+.ag-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* Resumo read-only (D4): description/mode/color + permissions VERBATIM —
+ * <pre> preserva as linhas do BE (sem truncagem); quebra sem overflow. */
+.ag-summary { display: flex; flex-direction: column; gap: 2px; }
+.ag-summary-head { font-size: 11px; color: var(--text-dim); }
+.ag-summary-line { font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.ag-summary-perms-head { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.ag-perms {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 6px;
+  padding: 4px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Editor do corpo do prompt (D4 — só o corpo; frontmatter protegido). */
+.ag-textarea {
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  padding: 5px 8px;
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+}
+.ag-textarea:disabled { opacity: 0.55; cursor: default; }
+.ag-textarea:focus-visible { outline: none; border-color: rgba(255, 255, 255, 0.38); }
+/* Ações do detalhe — mesmo padrão .hud-popover-actions (flex-end/gap 8px). */
+.ag-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* Barra de confirmação do Restaurar (AC-4.3): texto à esquerda, botões à
+ * direita; tom de aviso — restaurar é destrutivo (limpa overrides). */
+.ag-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-dim);
+  border: 1px solid color-mix(in srgb, var(--thinking) 35%, transparent);
+  background: color-mix(in srgb, var(--thinking) 8%, transparent);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.ag-confirm[hidden] { display: none; }
+.ag-confirm-text { margin-right: auto; align-self: center; }
+/* Hint de restart PERSISTENTE (AC-2.6/contrato §7): SIEMPRE visível, tom de
+ * aviso — é o custo de saber que o site não reinicia o opencode. */
+.ag-hint { font-size: 10px; line-height: 1.45; color: var(--thinking); margin-top: 10px; }
