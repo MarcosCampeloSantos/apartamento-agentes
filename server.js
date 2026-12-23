@@ -3693,7 +3693,10 @@ async function chatActiveChatInfo(sid, knownSession) {
 // chat-sessao-real (contrato §1): SESSÃO REAL primeiro (top-level mais
 // recente do defId no DB principal — mesmo critério do bridge pickByAgent,
 // time_updated DESC) com source/running/title/endedAt; fallback no ponteiro
-// e na adoção F4 do chat (source:'chat') — lógica F4/adoção intacta.
+// e na adoção F4 do chat (source:'chat') — lógica F4/adoção intacta. Fallback
+// FINAL (demanda chat-subagente-visivel): sem top-level do defId, a sessão
+// FILHA (Task) mais recente ocupada no mapa global de status é devolvida com
+// source:'filha' (FE acompanha read-only; history/SSE inalterados).
 // Nunca 503 (site-DB-first preservado): DB principal ilegível degrada p/ o
 // ponteiro chat. 400 'agente desconhecido' permanece (o FE NUNCA trata 400
 // como offline — AC-13).
@@ -3749,6 +3752,34 @@ async function chatActive(req, res, url) {
   const top = r.body.filter(isTop).filter((s) => s.agent === agentId && s.id);
   const S = top.length ? top[0] : null;
   if (!S) {
+    // Subagente (demanda chat-subagente-visivel): sem sessão top-level do
+    // defId — a filho (Task) mais recente OCUPADA no mapa global de status é
+    // devolvida read-only (source:'filha'); o FE esconde o input e segue com
+    // history/SSE inalterados. Priming do cache SSE mantém o relay repassando
+    // os eventos do filho. Sem filho ocupada (ou status indisponível) => null
+    // — nunca 503.
+    const kids = r.body.filter((s) => (s.parentID || s.parent_id) && s.agent === agentId && s.id);
+    if (kids.length) {
+      try {
+        const st = await serveHttp('GET', '/session/status', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+        const map = (st.status === 200 && st.body && typeof st.body === 'object') ? st.body : null;
+        if (map) {
+          for (const kid of kids) { // /session já vem por time.updated desc — mais recente primeiro
+            const e = map[kid.id];
+            if (e && typeof e === 'object' && (e.type === 'busy' || e.type === 'retry')) {
+              rememberSessionAgent(kid.id, agentId);
+              return sendJson(res, 200, {
+                sessionId: kid.id,
+                source: 'filha',
+                running: true,
+                title: typeof kid.title === 'string' ? kid.title : '',
+                endedAt: null,
+              });
+            }
+          }
+        }
+      } catch { /* status indisponível => trata como sem filho ocupada (null) */ }
+    }
     return sendJson(res, 200, { sessionId: null, source: null, running: false, title: '', endedAt: null });
   }
   // F4 (anti-ressurreição): só adota sid AUSENTE em chat_session; row 'active'

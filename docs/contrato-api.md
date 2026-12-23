@@ -733,8 +733,13 @@ do dispatcher — exceções: `health`, `active` e `archive`) · `502
   (INSERT row active com `created_at` = `S.time?.created` epoch→ISO ?? agora e
   `summary=''` + ponteiro) ⇒ `{sessionId:S}`; `active` (deriva: row ativa +
   ponteiro NULL) ⇒ repara o ponteiro ⇒ `{sessionId:S}`; `archived` ⇒ NÃO adota
-  ⇒ `{sessionId:null}` (R4 — rotação é soberana). Nenhum top-level ⇒
-  `{sessionId:null}`. Falha do serve na adoção ⇒ `502` (padrão existente).
+   ⇒ `{sessionId:null}` (R4 — rotação é soberana). Nenhum top-level ⇒
+   **fallback subagente** (demanda chat-subagente-visivel): filho (Task) do
+   defId na mesma listagem (`parentID`/`parent_id`, `time.updated` desc — mais
+   recente primeiro) com `busy|retry` no mapa global `GET /session/status` ⇒
+   `{sessionId:<filho>, source:'filha', running:true, title, endedAt:null}` +
+   priming do cache SSE do filho; sem filho ocupada ou status indisponível ⇒
+   `{sessionId:null}`. Falha do serve na adoção ⇒ `502` (padrão existente).
   Idempotente — adoção só na 1ª vez (efeito colateral documentado: migração
   preguiçosa retrocompat D3).
 - `GET /api/chat/archive?agent=<id>` → `200 {sessions:[{sessionId, summary,
@@ -809,14 +814,17 @@ herdado; rotas reais **isentas** de `503 serve_down`.
 ### 1. [AJUSTE] `GET /api/chat/active?agent=` — shape expandido
 
 ```json
-200 { "sessionId": "sid|null", "source": "real|chat|null",
+200 { "sessionId": "sid|null", "source": "real|chat|filha|null",
       "running": false, "title": "", "endedAt": null }
 ```
 
 - Resolve defId (400 `agente desconhecido` vigente). Sessão top-level mais
   recente do defId no DB principal (`time_updated DESC`, mesmo critério do
   bridge) ⇒ `source:'real'`; senão ponteiro chat (F4 intacta) ⇒
-  `'chat'`; nada ⇒ tudo null/false/`''`. **Nunca 503.**
+  `'chat'`; sem top-level no runtime ⇒ filho (Task) ocupado mais recente ⇒
+  `'filha'` (FE acompanha SOMENTE-LEITURA — input oculto, faixa
+  `.chat-banner-filha`, chip derivado de `running`/eventos; conteúdo via
+  `history`/SSE inalterados); nada ⇒ tudo null/false/`''`. **Nunca 503.**
 - `running` (D9): real ⇒ `now - time_updated <= 300000` (5 min); chat ⇒
   status `busy|retry` no mapa global OU mesma regra de 5 min.
 - `title` = `session.title ?? ''`; `endedAt` = epoch ms da última

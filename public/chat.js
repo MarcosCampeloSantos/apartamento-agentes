@@ -70,7 +70,8 @@ let hydrateSeq = 0;          // token de sobreposição: hidratação mais nova 
 
 // ---------- demanda chat-sessao-real: sessão real + feed contínuo (Decisão 1=A) ----------
 let activeSource = null;     // 'real' | 'chat' | null — origem do sid (contrato §1)
-let activeRunning = false;   // sessão real em execução (D9 — booleano vindo do BE)
+let activeReadOnly = false;  // source:'filha' normalizado p/ 'chat' internamente; drawer acompanha sessão subagente (Task) somente-leitura (demanda chat-subagente-visivel)
+let activeRunning = false;   // sessão real em execução (D9 — booleano vindo do BE; em filha: seed até o primeiro evento/idle)
 let activeEndedAt = null;    // epoch ms da última atividade quando running:false
 let activeHasMore = false;   // há página mais antiga na sessão ativa (real-history cursor)
 let activeNextBefore = null; // cursor da página anterior da sessão ativa
@@ -121,6 +122,7 @@ const TXT_UNKNOWN_AGENT = 'Agente sem chat — este agente não possui conversa 
 const TXT_REAL_WRITE_OFF = 'Escrita em sessão real indisponível — o servidor não aceita mensagens nesta sessão agora.'; // 503 escrita (AC-19)
 const TXT_OLD_LOADING = 'Carregando…';                             // placeholder de segmento antigo
 const TXT_OLD_DIVIDER = 'Sessão antiga';                           // prefixo da divisória (D7 — literal completo montado abaixo)
+const TXT_FILHA_BAND = 'Sessão de subagente (Task) — somente leitura; o envio permanece com o agente que delegou.'; // faixa informativa da vista filha (demanda chat-subagente-visivel)
 // Status de sessão arquivada — valores IDÊNTICOS ao STATUS_PT (public/app.js:4-12;
 // contrato F3: API retorna código interno 'done'|'truncated'|'error'|null; sem
 // import entre módulos — chat.js usa texto local em minúsculas, cf. updateChip).
@@ -832,6 +834,11 @@ function updateChip() {
   } else if (busy) {
     cls = 'chip-working';
     txt = 'trabalhando';
+  } else if (activeReadOnly) {
+    // sessão subagente (filha): busy vem dos eventos SSE; até o primeiro evento
+    // o `running` semeado pelo BE (activeRunning) cobre; idle limpa activeRunning.
+    cls = activeRunning ? 'chip-working' : 'chip-idle';
+    txt = activeRunning ? 'trabalhando' : 'ocioso';
   } else if (activeSource === 'real') {
     // sessão real (chat-sessao-real): chip deriva do `running` do BE (D9) e o
     // serve `:4096` nunca o marca "offline" (D5 — fontes independentes)
@@ -874,12 +881,15 @@ function renderBanner() {
   bannerPaintAt = Date.now();
   const slot = els.bannerSlot;
   const active = delegOrder.map((k) => delegs.get(k)).find((d) => d && d.state === 'active');
-  const kind = active ? 'deleg' : (serveDown ? 'offline' : null);
+  // filha (subagente Task) tem prioridade: o drawer acompanha a sessão do
+  // filho, não o fluxo de delegação deste agente.
+  const kind = activeReadOnly ? 'filha' : (active ? 'deleg' : (serveDown ? 'offline' : null));
   if (kind !== bannerKind) {
     bannerKind = kind;
     slot.textContent = '';
     slot.hidden = kind === null;
     if (kind === 'deleg') slot.appendChild(el('div', 'chat-banner chat-banner-deleg'));
+    else if (kind === 'filha') slot.appendChild(el('div', 'chat-banner chat-banner-filha', TXT_FILHA_BAND));
     else if (kind === 'offline') {
       slot.appendChild(el('div', 'chat-banner chat-banner-offline', 'Serviço de chat offline. Tentando reconectar…'));
     }
@@ -1802,7 +1812,7 @@ async function loadActive() {
   }
   const prevSid = sid;
   const nextSid = (j && typeof j.sessionId === 'string' && j.sessionId) ? j.sessionId : null;
-  const nextSource = (j && (j.source === 'real' || j.source === 'chat')) ? j.source : null;
+  const nextRaw = (j && (j.source === 'real' || j.source === 'chat' || j.source === 'filha')) ? j.source : null;
   if (nextSid !== prevSid) {
     real404Tried = false;
     activeInsertBefore = null;
@@ -1814,7 +1824,10 @@ async function loadActive() {
   const activeChanged = !!prevSid && prevSid !== nextSid;
   unknownAgent = false;
   sid = nextSid;
-  activeSource = nextSource;
+  // 'filha' (subagente Task): drawer read-only acompanha a conversa pelo fluxo
+  // chat (history/SSE intactos) — activeSource interno vira 'chat'.
+  activeReadOnly = nextRaw === 'filha';
+  activeSource = activeReadOnly ? 'chat' : nextRaw;
   activeRunning = !!(j && j.running);
   activeEndedAt = (j && j.endedAt != null) ? j.endedAt : null;
   activeHasMore = false;      // paginação da sessão ativa reinicia na hidratação
@@ -1848,6 +1861,7 @@ async function loadActive() {
     syncControls();
   }
   syncRealPoll();
+  renderBanner(); // banner reavalia (filha > delegação > offline) a cada loadActive
 }
 
 // 400 `agente desconhecido` (B9/AC-13): estado específico "agente sem chat".
@@ -1857,6 +1871,7 @@ async function loadActive() {
 function markUnknownAgent() {
   unknownAgent = true;
   activeSource = null;
+  activeReadOnly = false;
   activeRunning = false;
   activeEndedAt = null;
   activeHasMore = false;
@@ -2543,6 +2558,23 @@ function refreshControls() {
     syncControls();
     return;
   }
+  if (activeReadOnly) {
+    // Sessão subagente (Task): acompanhamento somente-leitura — área de input
+    // oculta como no read-only arquivado; guards redundantes ficam em
+    // sendMessage/cancelSession/rotateSession. Asks (permissão/pergunta) do
+    // filho CONTINUAM respondíveis (chips não são input de mensagem).
+    if (els.inputArea) els.inputArea.hidden = true;
+    els.ta.hidden = true;
+    els.ta.disabled = true;
+    els.sendBtn.hidden = true;
+    els.sendBtn.disabled = true;
+    els.cancelBtn.hidden = true;
+    if (els.sendError) els.sendError.hidden = true;
+    if (els.resendBtn) els.resendBtn.hidden = true;
+    if (els.realWarn) els.realWarn.hidden = true;
+    syncControls();
+    return;
+  }
   if (els.inputArea) els.inputArea.hidden = false;
   els.ta.hidden = false;
   els.sendBtn.hidden = false;
@@ -2582,10 +2614,10 @@ function syncControls() {
   if (!els.controls) return;
   const real = activeSource === 'real';
   const blocked = busy || !!retryInfo;
-  const showNew = !!sid && !roView && !real;         // R11 + D4 (oculto em source:'real')
+  const showNew = !!sid && !roView && !real && !activeReadOnly; // R11 + D4 + filha (rotação de subagente não existe aqui)
   const showHist = false;                            // Decisão 1=A: sem seletor/dropdown (§7.2)
   let warnText = '';
-  if (!roView) {
+  if (!roView && !activeReadOnly) {
     if (real) warnText = sendBusy409 ? TXT_BUSY_WARN : '';             // AC-18: A.4 só após 409
     else if (blocked || rotateBusy409 || sendBusy409) warnText = TXT_BUSY_WARN; // E3/E8
     else warnText = rotateError;                                        // A.9 em falha
@@ -2613,7 +2645,7 @@ function syncControls() {
 // liberar; outras falhas (503/rede) => A.9 até nova tentativa. Sucesso: entrada
 // nova zera o contexto da aba (A.7 — R20) e recarrega a lista de arquivadas.
 async function rotateSession() {
-  if (closed || !agentId || rotateInFlight || roView) return; // roView: botão some (R11) — guarda redundante
+  if (closed || !agentId || rotateInFlight || roView || activeReadOnly) return; // roView/filha: botão some (R11) — guarda redundante
   if (!sid) return; // R11: sem sessão ativa não há rotação (botão hidden; defesa)
   if (busy || retryInfo || rotateBusy409 || serveDown) { syncControls(); return; } // já bloqueado — nada a fazer
   const g = gen;
@@ -2761,7 +2793,7 @@ function syncRoBar() {
 function sendMessage() {
   // roView: conversa arquivada é estática (R5). realWriteBlocked: escrita em
   // sessão real indisponível (AC-19 — aviso visível no input, campo não morto).
-  if (closed || !agentId || !hydrated || roView || realWriteBlocked) return;
+  if (closed || !agentId || !hydrated || roView || activeReadOnly || realWriteBlocked) return;
   // D5/AC-14: serve `:4096` down NÃO bloqueia o envio na sessão real — o
   // offline (A.10) vale só para o fluxo do chat do site.
   if (serveDown && activeSource !== 'real') return;
@@ -2883,7 +2915,7 @@ let cancelFailed = false;
 function cancelSession() {
   // roView: botão oculto (defesa em profundidade). Sessão real: não existe
   // rota de cancel no contrato (§4) — botão também fica oculto.
-  if (!sid || cancelInFlight || serveDown || roView || activeSource === 'real') return;
+  if (!sid || cancelInFlight || serveDown || roView || activeReadOnly || activeSource === 'real') return;
   const g = gen;
   cancelInFlight = true;
   cancelFailed = false;
@@ -3134,6 +3166,9 @@ function onSessionStatus(p) {
 
 function onSessionIdle() {
   if (!sid) return;
+  // sessão subagente (filha): o `running` semeado pelo BE acaba no idle — chip
+  // volta a 'ocioso' sem precisar reabrir o drawer.
+  if (activeReadOnly) activeRunning = false;
   afterIdle();
 }
 
@@ -3350,6 +3385,7 @@ function resetState() {
   // default a cada abertura (troca de agente ou reabrir o drawer) — nunca
   // arrastar segmentos antigos ou bloqueios para outra sessão.
   activeSource = null;
+  activeReadOnly = false;
   activeRunning = false;
   activeEndedAt = null;
   activeHasMore = false;

@@ -446,6 +446,13 @@ canvas#scene:active { cursor: grabbing; }
   background: color-mix(in srgb, var(--error) 10%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
 }
+/* faixa informativa da vista de subagente (demanda chat-subagente-visivel):
+ * tom neutro — acompanhamento read-only, nem espera nem erro. */
+.chat-banner-filha {
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--text-dim) 12%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--text-dim) 30%, transparent);
+}
 .chat-deleg-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* lista de mensagens (.drawer-body = container rolável compartilhado) */
