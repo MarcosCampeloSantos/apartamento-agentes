@@ -1248,10 +1248,10 @@ async function tick() {
   // Degradação graciosa (demanda portabilidade-instancia, contrato §5): o DB
   // principal (constante DB - resolvida por OPENCODE_MAIN_DB/homedir, ver topo
   // do arquivo) pode NÃO existir em máquina nova => db=null e o tick roda SÓ
-  // com o DB do site (cards byAgent); o card 'global' (R1: só DB principal)
-  // fica sem fonte e é pulado neste tick. Sem nenhuma das fontes => return
-  // silencioso (mesma postura do código anterior em erro de abertura do DB -
-  // nunca crash no loop).
+  // com o DB do site (cards byAgent); o card 'global' (R1) degrada para byAgent
+  // no DB do site (desacoplamento do opencode global, 2026-12-23). Sem nenhuma
+  // das fontes => return silencioso (mesma postura do código anterior em erro
+  // de abertura do DB - nunca crash no loop).
   let db = null;
   try {
     db = new DatabaseSync(DB, { readOnly: true });
@@ -1273,27 +1273,30 @@ async function tick() {
     for (const src of sources) {
       let dbUse = db;
       let res;
-      if (src.kind === 'byAgent') {
+      // Desacoplamento do opencode global (2026-12-23): sem DB principal o
+      // card primary (TL) degrada para byAgent no DB do site — espelha SÓ a
+      // atividade do drawer (antes ficava congelado no último valor).
+      const kind = (!db && src.kind === 'global') ? 'byAgent' : src.kind;
+      if (kind === 'byAgent') {
         const picked = pickByAgent(db, siteDb, src.agent);
         dbUse = picked.db;
         res = picked.res;
       } else {
-        // R1: fonte global continua SÓ no DB principal - sem DB principal
-        // (degradação §5) não há card a publicar neste tick (null => continue).
-        res = db ? globalState(db) : null;
+        // R1: fonte global espelha o DB principal (GLOBAL_ORIGIN_AGENTS).
+        res = globalState(db);
       }
       if (!res) continue;
       // userEvents somente para fonte global (spec §4.5 — cards de subagente
       // nunca trazem entradas "Você"; a única msg user da filha é o prompt de
       // delegação, já representado pela entrada task).
-      const insights = res.state && res.sessionId ? buildInsights(dbUse, res.sessionId, { userEvents: src.kind === 'global' }) : null;
+      const insights = res.state && res.sessionId ? buildInsights(dbUse, res.sessionId, { userEvents: kind === 'global' }) : null;
       // Stats: união com o DB do site quando ele existe (soma de sessões +
       // pico máximo); sem ele, idêntico ao comportamento anterior. A
       // semântica de mergeAgentStats é INTACTA em todos os caminhos antigos;
       // a degradação §5 (db principal ausente por completo) fica isolada no
       // ramo !db && siteDb: stats só do site.
       let stats;
-      if (src.kind === 'byAgent') {
+      if (kind === 'byAgent') {
         if (!db && siteDb) {
           stats = buildAgentStats(siteDb, originAgentsOf(src));
         } else {

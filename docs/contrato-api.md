@@ -852,7 +852,9 @@ herdado; rotas reais **isentas** de `503 serve_down`.
   `hasMore = totalBuscado > limit`. Colisão de ms exata no limite do
   cursor pode pular item (aceito, documentado).
 - FE pula o item = `active.sessionId` (BE não exclui). Nunca 503;
-  `200 {sessions:[]}` válido; `502` DB ilegível.
+  `200 {sessions:[]}` válido; DB principal ilegível/ausente ⇒ fonte (a)
+  vazia e feed só com `chat` (degradação §5 — site desacoplado do opencode
+  global; mesmo precedente do fallback de `active`).
 
 ### 4. [AJUSTE] `POST /api/chat/message` — ramo real
 

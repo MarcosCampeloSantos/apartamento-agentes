@@ -1759,9 +1759,11 @@ function cfgSilentRefresh() {
 // VERBATIM — sem truncagem; edição SOMENTE do corpo do prompt) e D1-A (aviso
 // EXPLÍCITO quando modelInFrontmatter=true — nunca divergir em silêncio). Hint
 // de restart persistente obrigatório (literal reaproveitado do bloco MC
-// removido — contrato §7). FE implementado contra o contrato congelado (a
-// integração real é responsabilidade do QA).
-const AG_RESTART_NOTE = '⚠ As alterações só valem após reiniciar o opencode — o site não reinicia o opencode.';
+// removido — contrato §7) + bloco de runtime com restart MANUAL do opencode do
+// site (pedido direto do usuário — 2026-12-23; POST /api/settings/opencode/
+// restart — single-flight compartilhado com o laço de health). FE implementado
+// contra o contrato congelado (a integração real é responsabilidade do QA).
+const AG_RESTART_NOTE = '⚠ As alterações só valem após reiniciar o opencode — use o botão de reinício do bloco "Runtime opencode" abaixo.';
 // Mesmo shape do BE (server.js MODEL_ID_RE) — validação defensiva da lista:
 const AG_MODEL_ID_RE = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
 const AG_INHERIT = 'Herdar o padrão global'; // option '' ⇒ model null no corpo (precedente C16)
@@ -1797,6 +1799,31 @@ const AG_PERMS_LABEL = 'permissions (verbatim)'; // D4 — linhas VERBATIM, sem 
 const AG_NO_PERMS = '(sem permissões declaradas)';
 const AG_GET_TIMEOUT_MS = CFG_GET_TIMEOUT_MS; // 12 s (precedente §2)
 const AG_PUT_TIMEOUT_MS = CFG_PUT_TIMEOUT_MS; // 15 s (precedente §2.3/§4.3)
+// ---- bloco "Runtime opencode" (pedido direto do usuário — 2026-12-23) ----
+// Status via GET /api/chat/health (já é o endpoint que o chat usa p/ detectar
+// serve down); restart via POST /api/settings/opencode/restart (Stop+Start no
+// start-serve.ps1 — o BE responde só quando o probe finalizou). Teto do FE
+// cobre os DOIS spawns do script + readiness embutida (Stop é rápido; Start
+// <= 15 s + sync/eventual npm do 1º boot).
+const AG_RT_HEAD = 'Runtime opencode (instância do site)';
+const AG_RT_CHECKING = 'opencode: verificando status…';
+const AG_RT_ONLINE = 'online';
+const AG_RT_OFFLINE = 'offline';
+const AG_RT_UNKNOWN = 'opencode: status indisponível';
+const AG_RT_RESTART = 'Reiniciar opencode';
+const AG_RT_CONFIRM_TEXT = 'Reiniciar o opencode do site? Turnos de agente em andamento serão interrompidos.';
+const AG_RT_CONFIRM_KEEP = 'Cancelar';
+const AG_RT_CONFIRM_DO = 'Reiniciar';
+const AG_RT_RESTARTING = 'Reiniciando o opencode…';
+const AG_RT_DONE = '✓ opencode reiniciado';
+const AG_RT_FAIL = '⚠ Falha ao reiniciar — ';
+const AG_RT_FAIL_GENERIC = '⚠ Falha ao reiniciar — tente novamente.';
+const AG_RT_LOCK = '⚠ Reinício já em andamento — aguarde. (409 do BE: laço de health ou outro clique)';
+const AG_RT_TIMEOUT_MSG = '⚠ Reinício não confirmado no tempo esperado — verifique o status acima.';
+const AG_RT_TIMEOUT_MS = 160000;
+function agRtStatusText(up, port) {
+  return 'opencode: ' + (up ? AG_RT_ONLINE : AG_RT_OFFLINE) + (port ? ' · porta ' + port : '');
+}
 
 // D1-A/EB13/AC-5.9 — aviso EXPLÍCITO quando modelInFrontmatter=true (redação do
 // exemplo do handoff §2.2, com o id interpolado):
@@ -1825,6 +1852,8 @@ let agRestoreError = null;      // idem para o Restaurar
 let agSaveNote = '';            // `note` do 200 das rotas novas (exibido com ✓ — D2)
 let agRestoreDone = false;      // ✓ Restaurar — até o próximo ciclo do usuário
 let agConfirmOpen = false;      // barra de confirmação do Restaurar aberta
+let agRestarting = false;       // POST /api/settings/opencode/restart em voo (bloco runtime)
+let agRestartConfirmOpen = false; // barra de confirmação do reinício aberta
 
 // ---- helpers ----
 // Trava ÚNICA de escrita (FE): PUT/DELETE em voo ⇒ controles travam + trap de
@@ -1854,6 +1883,8 @@ function agResetForOpen() {
   agSaveNote = '';
   agRestoreDone = false;
   agConfirmOpen = false;
+  agRestarting = false;
+  agRestartConfirmOpen = false;
 }
 
 // Nome/emoji: mesma fonte dos cards (`list` — auto-agentes do BE). O match usa
@@ -2096,11 +2127,71 @@ function agBuildDetail() {
   return { root, headName, headId, headBadge, overriddenEl, warnEl, modelSel, summaryBody, promptTa, saveBtn, restoreBtn, confirm, confirmKeep, confirmDo };
 }
 
+// Bloco "Runtime opencode" (pedido direto do usuário — 2026-12-23): status do
+// serve do site (GET /api/chat/health) + botão de restart MANUAL com
+// confirmação explícita (mesmo padrão da barra do Restaurar) + linha de
+// feedback. O restart em si é do BE (POST /api/settings/opencode/restart —
+// Stop+Start no start-serve.ps1, single-flight compartilhado com o laço de
+// health); o FE apenas orquestra cliques/feedback. Constrói os elementos e os
+// fios ficam em agBuildSection (mesmo padrão de agBuildDetail).
+function agBuildRuntime() {
+  const root = document.createElement('div');
+  root.className = 'ag-runtime';
+
+  const head = document.createElement('div');
+  head.className = 'ag-runtime-head';
+  head.textContent = AG_RT_HEAD;
+
+  const row = document.createElement('div');
+  row.className = 'ag-runtime-row';
+  const status = document.createElement('span');
+  status.className = 'ag-runtime-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.textContent = AG_RT_CHECKING;
+  const restartBtn = document.createElement('button');
+  restartBtn.type = 'button';
+  restartBtn.className = 'hud-popover-btn';
+  restartBtn.textContent = AG_RT_RESTART;
+  restartBtn.setAttribute('aria-label', AG_RT_RESTART + ' — opencode do site');
+
+  // Barra de confirmação (reusa .ag-confirm do Restaurar — texto à esquerda,
+  // botões à direita; tom de aviso: reinício INTERROMPE turnos em andamento).
+  const confirm = document.createElement('div');
+  confirm.className = 'ag-confirm';
+  confirm.hidden = true;
+  const confirmText = document.createElement('span');
+  confirmText.className = 'ag-confirm-text';
+  confirmText.textContent = AG_RT_CONFIRM_TEXT;
+  const confirmKeep = document.createElement('button');
+  confirmKeep.type = 'button';
+  confirmKeep.className = 'hud-popover-btn';
+  confirmKeep.textContent = AG_RT_CONFIRM_KEEP;
+  const confirmDo = document.createElement('button');
+  confirmDo.type = 'button';
+  confirmDo.className = 'hud-popover-btn hud-popover-btn-danger';
+  confirmDo.textContent = AG_RT_CONFIRM_DO;
+  confirm.append(confirmText, confirmKeep, confirmDo);
+
+  // Linha de feedback do ciclo de reinício (pulse durante, ✓/⚠ no fim).
+  const feedback = document.createElement('div');
+  feedback.className = 'ag-runtime-feedback';
+  feedback.hidden = true;
+  feedback.setAttribute('role', 'status');
+  feedback.setAttribute('aria-live', 'polite');
+  feedback.setAttribute('aria-atomic', 'true');
+
+  row.append(status, restartBtn);
+  root.append(head, row, confirm, feedback);
+  return { root, status, restartBtn, confirm, confirmKeep, confirmDo, feedback };
+}
+
 // Seção Agentes completa (contrato v2.0 §7): badge de escopo + bloco do modelo
 // padrão global + linha ÚNICA de status (role=status polite) + lista de agentes
 // (ordem do BE — alfabética via scanDefs(); o FE NÃO reordena nem hardcode) +
-// detalhe + hint de restart PERSISTENTE (obrigatório — AC-2.6; literal
-// reaproveitado do bloco MC removido — a seção não reinicia o opencode).
+// detalhe + hint de restart PERSISTENTE (obrigatório — AC-2.6) + bloco de
+// runtime com restart manual do opencode do site (pedido direto do usuário —
+// 2026-12-23).
 function agBuildSection() {
   const root = document.createElement('div');
   root.className = 'cfg-section ag-section';
@@ -2164,13 +2255,17 @@ function agBuildSection() {
 
   const detail = agBuildDetail();
 
-  // Hint de restart persistente (AC-2.6/contrato §7): o custo de saber que o
-  // site não reinicia o opencode — fica sempre visível na seção.
+  // Hint de restart persistente (AC-2.6/contrato §7): o custo de saber que as
+  // alterações dependem de reinício — sempre visível; logo abaixo, o bloco de
+  // runtime com o botão de restart manual (pedido direto do usuário
+  // 2026-12-23 — o hint referencia o bloco pelo nome).
   const hint = document.createElement('div');
   hint.className = 'ag-hint';
   hint.textContent = AG_RESTART_NOTE;
 
-  root.append(scopeRow, globalBlock, status, listHead, listWrap, agentsErr.el, emptyEl, detail.root, hint);
+  const rt = agBuildRuntime();
+
+  root.append(scopeRow, globalBlock, status, listHead, listWrap, agentsErr.el, emptyEl, detail.root, hint, rt.root);
 
   // Fios: conteúdo dinâmico (linhas do lista) é construído nos renders; os
   // controles PERMANENTES ficam presos aqui (uma vez por abertura).
@@ -2189,11 +2284,29 @@ function agBuildSection() {
   });
   detail.confirmDo.addEventListener('click', agDoRestore);
 
+  // Runtime opencode: abrir confirmação (com status fresco antes da decisão),
+  // cancelar sem efeito, reiniciar com confirmação — o POST e o feedback vivem
+  // em agDoRestart (fios só de ciclo de vida do bloco).
+  rt.restartBtn.addEventListener('click', () => {
+    agRestartConfirmOpen = true;
+    agRefreshRuntime(rt);
+    agRenderRuntime();
+    rt.confirmKeep.focus();
+  });
+  rt.confirmKeep.addEventListener('click', () => {
+    agRestartConfirmOpen = false; // cancelar ⇒ NADA; foco de volta ao gatilho
+    agRenderRuntime();
+    rt.restartBtn.focus();
+  });
+  rt.confirmDo.addEventListener('click', () => agDoRestart(rt));
+  agRefreshRuntime(rt); // status inicial assim que a seção é construída
+
   return {
     root, status,
     global: { select: globalSelect, saveBtn: globalSave, err: modelsErr },
     list: listWrap, err: agentsErr, emptyEl,
     detail,
+    runtime: rt,
   };
 }
 
@@ -2213,6 +2326,7 @@ function agRender() {
   agRenderDetail();
   agRenderStatus();
   agRenderConfirm();
+  agRenderRuntime();
   const af = document.activeElement;
   if (af && af !== cfgPanel.root && (af === document.body || !document.contains(af) || af.disabled || (cfgPanel.root.contains(af) && af.offsetParent === null))) {
     cfgPanel.root.focus();
@@ -2285,6 +2399,83 @@ function agRenderConfirm() {
   if (!cfgPanel) return;
   const d = cfgPanel.ag.detail;
   d.confirm.hidden = !(agConfirmOpen && !d.root.hidden);
+}
+
+// ---- bloco "Runtime opencode" (pedido direto do usuário — 2026-12-23) ----
+// Render SOMENTE do ciclo de vida da UI do bloco (barra de confirmação +
+// botão); o TEXTO do status é do agRefreshRuntime (assíncrono — /api/chat/
+// health). Reinício em voo ⇒ barra some, gatilho trava (duplo clique impossível
+// no FE; backstop: 409 do BE com single-flight compartilhado com o laço).
+function agRenderRuntime() {
+  if (!cfgPanel || !cfgPanel.ag || !cfgPanel.ag.runtime) return;
+  const rt = cfgPanel.ag.runtime;
+  rt.confirm.hidden = !(agRestartConfirmOpen && !agRestarting);
+  rt.restartBtn.disabled = agRestarting || agRestartConfirmOpen;
+  rt.confirmDo.disabled = agRestarting;
+}
+
+// Status na ponta: GET /api/chat/health (o MESMO endpoint do banner do chat —
+// serveUp + porta). Falha de rede ⇒ "status indisponível" (o bloqueio real é
+// do botão, não do status). Resposta pós-desmontagem do painel é descartada
+// (isConnected — padrão agSeq).
+function agRefreshRuntime(rt) {
+  if (!rt || !rt.root.isConnected) return;
+  fetch('/api/chat/health', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((j) => {
+      if (!rt.root.isConnected) return;
+      const up = !!(j && j.serveUp);
+      const text = agRtStatusText(up, j && j.port);
+      if (rt.status.textContent !== text) rt.status.textContent = text;
+      rt.status.className = 'ag-runtime-status ' + (up ? 'ag-runtime-status-ok' : 'ag-runtime-status-off');
+    })
+    .catch(() => {
+      if (!rt.root.isConnected) return;
+      if (rt.status.textContent !== AG_RT_UNKNOWN) rt.status.textContent = AG_RT_UNKNOWN;
+      rt.status.className = 'ag-runtime-status';
+    });
+}
+
+function agSetRtFeedback(rt, mod, text) {
+  rt.feedback.hidden = false;
+  if (rt.feedback.textContent !== text) rt.feedback.textContent = text;
+  rt.feedback.className = 'ag-runtime-feedback' + (mod ? ' ' + mod : '');
+}
+
+// Reinício manual: POST sem corpo (o BE não lê payload) com AbortController no
+// teto do FE. Sucesso = j.ok (probe finalizou com serve de pé). 409 = laço de
+// health (ou outro clique) em voo — mensagem própria. Demais falhas: texto do
+// BE quando houver (error/detail — caudas dos scripts, nunca segredos), senão
+// genérica. Timeout ⇒ "não confirmado" (o restart pode ter concluído depois —
+// o status é refrescado no fim de qualquer forma).
+async function agDoRestart(rt) {
+  if (agRestarting) return;
+  agRestartConfirmOpen = false;
+  agRestarting = true;
+  agRenderRuntime();
+  agSetRtFeedback(rt, 'ag-status-pulse', AG_RT_RESTARTING);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AG_RT_TIMEOUT_MS);
+  try {
+    const r = await fetch('/api/settings/opencode/restart', { method: 'POST', cache: 'no-store', signal: ctrl.signal });
+    const j = await r.json().catch(() => null);
+    if (r.status === 409) {
+      agSetRtFeedback(rt, 'error', AG_RT_LOCK);
+    } else if (r.ok && j && j.ok) {
+      agSetRtFeedback(rt, 'success', AG_RT_DONE + (j.port ? ' (porta ' + j.port + ')' : '') + '.');
+    } else {
+      const detail = j && typeof j.detail === 'string' ? j.detail.trim() : '';
+      agSetRtFeedback(rt, 'error', AG_RT_FAIL + (detail || 'tente novamente.') + (detail ? ' — ' + detail.slice(0, 160) : ''));
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') agSetRtFeedback(rt, 'error', AG_RT_TIMEOUT_MSG);
+    else agSetRtFeedback(rt, 'error', AG_RT_FAIL_GENERIC);
+  } finally {
+    clearTimeout(timer);
+    agRestarting = false;
+    agRenderRuntime();
+    agRefreshRuntime(rt); // status fresco pós-ciclo (online/offline real)
+  }
 }
 
 // Lista dos agentes: uma linha por agente (emoji+nome, id, modelo efetivo,

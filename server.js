@@ -2394,6 +2394,8 @@ async function settingsObsidianPut(req) {
 //   GET|PUT /api/settings/agents      -> buildAgentsList | agentsSettingsPut
 //   DELETE /api/settings/agents/<id>  -> agentsSettingsDelete (id = segmento
 //     cru — fora da whitelist scanDefs => 400; nunca compõe caminho)
+//   POST /api/settings/opencode/restart -> settingsOpencodeRestart (restart
+//     manual do serve pela UI — single-flight compartilhado com o laço de health)
 //   partes >= 5 (travessias com / literal) => 404 do rodapé.
 // Padrões do repo: 405 'método não permitido'; 404 'rota não encontrada';
 // 400 via readBody ('JSON inválido'/'payload muito grande'). SEM 503.
@@ -2427,6 +2429,11 @@ async function handleSettingsApi(req, res, parts) {
   if (parts.length === 4 && parts[2] === 'agents') { // DELETE /api/settings/agents/<agent_id>
     if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'método não permitido' });
     const r = await agentsSettingsDelete(parts[3]); // segmento cru — whitelist decide
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 4 && parts[2] === 'opencode' && parts[3] === 'restart') { // POST ...
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = await settingsOpencodeRestart();
     return sendJson(res, r.status, r.body);
   }
   return sendJson(res, 404, { error: 'rota não encontrada' });
@@ -2793,12 +2800,14 @@ function sleep(ms) {
 // (últimas linhas) — o script nunca imprime segredos. Envs do processo atual
 // (incl. SERVE_SITE_DIR em QA) são herdadas; OPENCODE_SITE_PORT é fixado na
 // porta deste servidor para o script subir o serve "do lado certo".
-function spawnServeScript() {
+// extraArgs (opcional): argumentos extras do script — o restart manual da UI
+// passa ['-Action','Stop'] para o shutdown escopado antes do Start padrão.
+function spawnServeScript(extraArgs = []) {
   return new Promise((resolve) => {
     const script = path.join(ROOT, 'scripts', 'start-serve.ps1');
     let cp;
     try {
-      cp = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
+      cp = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...extraArgs], {
         cwd: ROOT,
         env: { ...process.env, OPENCODE_SITE_PORT: String(SERVE_PORT) },
         windowsHide: true,
@@ -2860,6 +2869,42 @@ async function runServeRestartLoop() {
         break;
       }
     }
+  } finally {
+    restartRunning = false;
+  }
+}
+
+// ---- restart MANUAL do serve pela UI (pedido direto do usuário — 2026-12-23) ----
+// POST /api/settings/opencode/restart (Configurações → Agentes → Runtime
+// opencode): single-flight COMPARTILHADO com o laço de backoff (restartRunning)
+// — responde 409 se qualquer um dos dois estiver em voo. Sequência:
+// start-serve.ps1 -Action Stop (shutdown escopado: wrapper PID salvo +
+// listeners da porta + remoção do pidfile) e em seguida o Start padrão (sync +
+// spawn + readiness <= 15 s embutidos — o script só sai quando o serve está de
+// pé ou falhou). Após o Start, o probe sincroniza os estados (serveUp/
+// serveFails/serveRestarts); se o serve não voltou, o ciclo de health segue
+// conduzindo o laço automático (recuperação sem intervenção). O detail leva
+// apenas as caudas dos scripts — NUNCA segredos (AC-23).
+const OC_RESTART_LOCK_MSG = 'Reinício do opencode já em andamento — aguarde.';
+
+async function settingsOpencodeRestart() {
+  if (restartRunning) return { status: 409, body: { error: OC_RESTART_LOCK_MSG } };
+  restartRunning = true;
+  try {
+    const stop = await spawnServeScript(['-Action', 'Stop']);
+    const start = await spawnServeScript();
+    const up = await serveProbe();
+    serveUp = up;
+    if (up) {
+      serveFails = 0;
+      serveRestarts = 0;
+      ensureChatSse();
+    } else {
+      console.warn('[settings] restart manual: serve não respondeu ao probe (stop.code=' + stop.code + ' start.code=' + start.code + (stop.tail ? ' :: ' + stop.tail : '') + (start.tail ? ' :: ' + start.tail : '') + ')');
+    }
+    console.log('[settings] restart manual do opencode: concluído — serveUp=' + up);
+    const detail = [stop.tail, start.tail].filter(Boolean).join(' | ');
+    return { status: 200, body: { ok: up, serveUp: up, port: SERVE_PORT, detail } };
   } finally {
     restartRunning = false;
   }
@@ -3735,7 +3780,9 @@ async function chatOldSessions(req, res, url) {
 
   // (a) real: TODAS as top-level do defId no DB principal (parent_id nulo —
   // B18), limit+1 por fonte (§3), cursor time_created < before (D8: ordem
-  // createdAt DESC). DB ilegível => 502 (catálogo §0 — contratado em §3).
+  // createdAt DESC). DB ilegível/ausente => fonte (a) vazia e o feed segue SÓ
+  // com o chat (degradação §5 — mesma postura do fallback de `active`; site
+  // desacoplado do opencode global, ver deploy-site.ps1 OPENCODE_MAIN_DB).
   const realRows = [];
   let db = null;
   try {
@@ -3767,8 +3814,7 @@ async function chatOldSessions(req, res, url) {
       });
     }
   } catch (err) {
-    console.error('[chat-real] old-sessions: DB principal ilegível:', err.message);
-    return chatErr(res, 502, 'falha na leitura do DB principal');
+    console.warn('[chat-real] old-sessions: DB principal ilegível — feed só com chat:', err.message);
   } finally {
     if (db) { try { db.close(); } catch { /* já fechado */ } }
   }

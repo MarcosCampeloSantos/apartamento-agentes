@@ -1512,5 +1512,19 @@ canvas#scene:active { cursor: grabbing; }
 .ag-confirm[hidden] { display: none; }
 .ag-confirm-text { margin-right: auto; align-self: center; }
 /* Hint de restart PERSISTENTE (AC-2.6/contrato §7): SIEMPRE visível, tom de
- * aviso — é o custo de saber que o site não reinicia o opencode. */
+ * aviso — é o custo de saber que as alterações dependem de reinício. */
 .ag-hint { font-size: 10px; line-height: 1.45; color: var(--thinking); margin-top: 10px; }
+/* Bloco "Runtime opencode" (pedido direto do usuário — 2026-12-23): cabeçalho
+ * discreto + linha status/botão + barra de confirmação (.ag-confirm reusada) +
+ * linha de feedback do ciclo. Separador do topo no padrão .ag-detail. */
+.ag-runtime { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.10); }
+.ag-runtime-head { font-size: 11px; font-weight: 600; color: var(--text-dim); }
+.ag-runtime-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ag-runtime-status { font-size: 11px; color: var(--text-dim); margin-right: auto; min-width: 0; overflow-wrap: anywhere; }
+.ag-runtime-status-ok { color: var(--working); }
+.ag-runtime-status-off { color: var(--error); }
+.ag-runtime-row .hud-popover-btn { flex-shrink: 0; }
+.ag-runtime-feedback { font-size: 11px; line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+.ag-runtime-feedback[hidden] { display: none; }
+.ag-runtime-feedback-error { color: var(--error); }
+.ag-runtime-feedback-success { color: var(--working); }

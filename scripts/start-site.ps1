@@ -61,6 +61,15 @@ if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tm
 # Nomes de arquivo INCLUEM A PORTA (multi-instancia QA sem colisao de PID/log).
 $pidFile = Join-Path $tmp ('site-' + $PortNum + '.pids.txt')
 
+# Desacoplamento do opencode global (2026-12-23 - mesma decisao do helper de
+# referencia deploy-site.ps1): models pelo exe vendorizado da instancia +
+# XDG_* da instancia; OPENCODE_MAIN_DB caminho INEXISTENTE de proposito
+# (degradacao secao 5: server/bridge leem so o DB do site; o DB global fica
+# intacto para a TUI). Valores SEM aspas duplas (gravados em set "K=V").
+$inst = Join-Path $SiteDir '.instance'
+$mainDbDisabled = Join-Path $inst 'data\opencode\db-global-desativado.db'
+$modelsCmd = (Join-Path $inst 'runtime\node_modules\opencode-ai\bin\opencode.exe') + ' models'
+
 # node.exe: PATH primeiro; fallback no caminho fixo da maquina (nvm4w).
 $nodeExe = $null
 $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue
@@ -118,7 +127,16 @@ function Start-SiteService([string]$Name, [string]$Script) {
   $cmdFile = Join-Path $tmp ('run-' + $Name + '-' + $PortNum + '.cmd')
   $vbsFile = Join-Path $tmp ('run-' + $Name + '-' + $PortNum + '.vbs')
   $lines = @('@echo off', ('cd /d "' + $SiteDir + '"'))
-  if ($Name -eq 'server') { $lines += ('set "PORT=' + $PortNum + '"') }
+  if ($Name -eq 'server') {
+    $lines += ('set "PORT=' + $PortNum + '"')
+    $lines += ('set "XDG_CONFIG_HOME=' + (Join-Path $inst 'config') + '"')
+    $lines += ('set "XDG_DATA_HOME=' + (Join-Path $inst 'data') + '"')
+    $lines += ('set "XDG_STATE_HOME=' + (Join-Path $inst 'state') + '"')
+    $lines += ('set "OPENCODE_MODELS_CMD=' + $modelsCmd + '"')
+    $lines += ('set "OPENCODE_MAIN_DB=' + $mainDbDisabled + '"')
+  } else {
+    $lines += ('set "OPENCODE_MAIN_DB=' + $mainDbDisabled + '"')
+  }
   # Pass-through AGENTS_DATA_FILE: instancia de teste isolada (contrato secao 5 QA).
   if ($env:AGENTS_DATA_FILE) { $lines += ('set "AGENTS_DATA_FILE=' + $env:AGENTS_DATA_FILE + '"') }
   $lines += ('"' + $nodeExe + '" ' + $Script + ' > "' + $outLog + '" 2> "' + $errLog + '"')
