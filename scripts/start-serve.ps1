@@ -95,7 +95,7 @@ $errLog = Join-Path $site 'serve.err.log'
 # PID salvo: nome por porta (default = serve.pid, como diz o contrato).
 if ($PortNum -eq 4096) { $pidFile = Join-Path $site 'serve.pid' } else { $pidFile = Join-Path $site ('serve-' + $PortNum + '.pid') }
 
-$tmp = 'C:\Users\marco\AppData\Local\Temp\opencode'
+$tmp = Join-Path $env:TEMP 'opencode'
 if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tmp -Force | Out-Null }
 $cmdFile = Join-Path $tmp ('run-serve-' + $PortNum + '.cmd')
 $vbsFile = Join-Path $tmp ('run-serve-' + $PortNum + '.vbs')

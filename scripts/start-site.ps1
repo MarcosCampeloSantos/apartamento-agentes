@@ -18,7 +18,7 @@
 #   AGENTS_DATA_FILE pass-through para instancias de teste isoladas (contrato secao 5).
 #
 # PS 5.1-compativel (arquivo ASCII de proposito: PS 5.1 le .ps1 sem BOM como
-# ANSI). Logs em C:\Users\marco\AppData\Local\Temp\opencode\site-*.log (mesmo
+# ANSI). Logs em %TEMP%\opencode\site-*.log (mesmo
 # padrao do helper de referencia deploy-site.ps1 - referencia LEGIVEL, nunca
 # dependencia em runtime).
 #
@@ -55,7 +55,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $SiteDir 'server.js'))) {
   exit 1
 }
 
-$tmp = 'C:\Users\marco\AppData\Local\Temp\opencode'
+$tmp = Join-Path $env:TEMP 'opencode'
 if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tmp -Force | Out-Null }
 
 # Nomes de arquivo INCLUEM A PORTA (multi-instancia QA sem colisao de PID/log).

@@ -2,14 +2,18 @@
 
 const { DatabaseSync } = require('node:sqlite');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { scanDefs, nameFor } = require('./agent-defs');
 
 const API = 'http://localhost:3000';
-// DB principal (instancia TUI do usuario): permanece HARDCODED - fora de escopo
-// (contrato §5 da demanda portabilidade-instancia). Degradação graciosa se o
+// DB principal (instancia TUI do usuario): resolvido por OPENCODE_MAIN_DB ou,
+// no default, pelo diretorio global do opencode no home do usuario
+// (~/.local/share/opencode/opencode.db) — MESMA env e MESMO default do
+// server.js (demanda chat-sessao-real); portabilidade sem caminho hardcoded
+// (demanda hardening-instancia, contrato §1). Degradação graciosa se o
 // arquivo nao existir (maquina nova): o tick segue só com o DB do site (ver tick()).
-const DB = 'C:/Users/marco/.local/share/opencode/opencode.db';
+const DB = process.env.OPENCODE_MAIN_DB || path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
 // Dual-read (demanda chat-agentes §1): DB do runtime isolado do site
 // (opencode serve da instância do site). Só é consultado quando o arquivo
 // existe; leitura readOnly com as MESMAS queries do DB principal. A união é
@@ -1242,11 +1246,12 @@ async function push(name, state, insights, stats) {
 
 async function tick() {
   // Degradação graciosa (demanda portabilidade-instancia, contrato §5): o DB
-  // global (constante DB, hardcoded - fora de escopo) pode NÃO existir em
-  // máquina nova => db=null e o tick roda SÓ com o DB do site (cards byAgent);
-  // o card 'global' (R1: só DB principal) fica sem fonte e é pulado neste
-  // tick. Sem nenhuma das fontes => return silencioso (mesma postura do
-  // código anterior em erro de abertura do DB - nunca crash no loop).
+  // principal (constante DB - resolvida por OPENCODE_MAIN_DB/homedir, ver topo
+  // do arquivo) pode NÃO existir em máquina nova => db=null e o tick roda SÓ
+  // com o DB do site (cards byAgent); o card 'global' (R1: só DB principal)
+  // fica sem fonte e é pulado neste tick. Sem nenhuma das fontes => return
+  // silencioso (mesma postura do código anterior em erro de abertura do DB -
+  // nunca crash no loop).
   let db = null;
   try {
     db = new DatabaseSync(DB, { readOnly: true });
