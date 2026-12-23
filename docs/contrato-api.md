@@ -575,8 +575,11 @@ inesperada do upstream (loga só status/`_tag`, nunca corpo com conteúdo).
 - `GET /api/chat/history?sessionId=&limit=50&before=` → `200
   {messages:[{info,parts}], pending:{permissions:[],questions:[]}, hasMore}`.
   `messages` em ordem ASC (shape nativo do serve). `pending` = estado ATUAL via
-  legados `GET /api/session/{sid}/permission|question` (`body.data`), nunca
-  replay de eventos (D2). `hasMore` heurístico (`messages.length >= limit`).
+  v1 `GET /permission|/question` (array cru; BE filtra por `sessionID`), nunca
+  replay de eventos (D2). 2026-12-23 medido no 1.18.18: os asks do runtime
+  vivem na v1; `/api/session/{sid}/permission|question` são família **v2**
+  (store separado — lista vazia para asks do runtime). `hasMore` heurístico
+  (`messages.length >= limit`).
   `before` é **pass-through**: formato do cursor não documentado no spec 1.18.18
   (id de mensagem, epoch ms e ISO todos → 400 medido); FE v1 não pagina
   retroativo — sem impacto.
@@ -595,7 +598,10 @@ inesperada do upstream (loga só status/`_tag`, nunca corpo com conteúdo).
   `POST /session/{sid}/abort` (200 `true` mesmo ocioso, medido). Ointerrupt
   legado do contrato **não foi necessário** e não é chamado.
 - `POST /api/chat/permission` `{sessionId, requestID, reply, message?}` →
-  `200 {ok:true}` — proxy `POST /api/session/{sid}/permission/{rid}/reply`.
+  `200 {ok:true}` — proxy v1 `POST /permission/{rid}/reply` (body `{reply,
+  message?}`; a rota v1 não usa o sessionID no path — requestID é global).
+  2026-12-23 medido no 1.18.18: a rota v2 `POST /api/session/{sid}/permission/
+  {rid}/reply` devolve **404** para asks do runtime (store separado).
   Enum validado contra serve vivo (§5.1): **`once|always|reject`** (fora ⇒ 400;
   rid inexistente ⇒ 404 `permissão não encontrada`).
 - `POST /api/chat/question` `{requestID, answers?, reject?}` → `200 {ok:true}`

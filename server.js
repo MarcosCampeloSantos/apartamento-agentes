@@ -3279,13 +3279,18 @@ async function chatHistory(req, res, url) {
   // priming de cache: info.agent da 1ª mensagem ancora o sid como sessão de chat.
   const firstAgent = messages.length && messages[0] && messages[0].info ? messages[0].info.agent : null;
   if (firstAgent && siteAgentIds().has(firstAgent)) rememberSessionAgent(sid, firstAgent);
-  // pending (D2): estado ATUAL do serve via legados (NÃO replay de eventos).
+  // pending (D2): estado ATUAL do serve via v1 (NÃO replay de eventos).
+  // 1.18.18 medido (2026-12-23): os asks do runtime vivem na família v1
+  // top-level (GET /permission|/question — array cru, itens com sessionID);
+  // /api/session/{sid}/permission|question são família v2 (store separado —
+  // nunca lista os asks do runtime; reply v2 devolve 404).
   const [perm, quest] = await Promise.all([
-    serveHttp('GET', '/api/session/' + encodeURIComponent(sid) + '/permission', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
-    serveHttp('GET', '/api/session/' + encodeURIComponent(sid) + '/question', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
+    serveHttp('GET', '/permission', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
+    serveHttp('GET', '/question', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
   ]);
-  const permissions = perm && perm.status === 200 && perm.body && Array.isArray(perm.body.data) ? perm.body.data : [];
-  const questions = quest && quest.status === 200 && quest.body && Array.isArray(quest.body.data) ? quest.body.data : [];
+  const askList = (r) => (r && r.status === 200 && Array.isArray(r.body) ? r.body : []);
+  const permissions = askList(perm).filter((p) => p && p.sessionID === sid);
+  const questions = askList(quest).filter((q) => q && q.sessionID === sid);
   // hasMore heurístico: voltou a página cheia => pode haver mais antigas.
   // (Cursor `before` do serve não tem formato documentado no spec — todos os
   // formatos testados nos probes retornaram 400; FE v1 não pagina retroativo.)
@@ -3456,9 +3461,10 @@ async function chatCancel(req, res) {
 }
 
 // Enums validados CONTRA O SERVE VIVO (contrato §5.1): reply de permissão
-// aceita once|always|reject (400 fora disso — medido no probe legacy);
-// answers de pergunta é matriz de strings (schema string[][], additionalProperties
-// false — medido no probe question).
+// aceita once|always|reject (400 fora disso — medido no probe v1; 2026-12-23:
+// a rota v2 /api/session/{sid}/permission/{rid}/reply devolve 404 para os
+// asks do runtime no 1.18.18); answers de pergunta é matriz de strings
+// (schema string[][], additionalProperties false — medido no probe question).
 const PERM_REPLIES = new Set(['once', 'always', 'reject']);
 
 async function chatPermission(req, res) {
@@ -3473,7 +3479,8 @@ async function chatPermission(req, res) {
   if (typeof body.message === 'string' && body.message) upstream.message = body.message;
   let r;
   try {
-    r = await serveHttp('POST', '/api/session/' + encodeURIComponent(sid) + '/permission/' + encodeURIComponent(rid) + '/reply', {
+    // v1 top-level: o requestID é global (a rota não usa sessionID no path).
+    r = await serveHttp('POST', '/permission/' + encodeURIComponent(rid) + '/reply', {
       body: upstream,
       timeoutMs: SERVE_CALL_TIMEOUT_MS,
     });
