@@ -1037,9 +1037,16 @@ próximo start do serve).
 
 **Limitações aceitas (model-config)**: mudanças valem só após restart do
 serve (padrão `MC_RESTART_NOTE`); overrides gravados na instância são
-resetados pelo `Sync-Config` a cada start — persistência em `config-site\` é
-demanda futura ("Provedores"). Rotas/shapes de `/api/model*` e
-`/api/model-config` INALTERADOS.
+resetados pelo `Sync-Config` a cada start — MAS desde a demanda
+config-agentes-modelos (2026-12-23) são **reaplicados logo após o Sync por
+`Apply-Agent-Overrides` (`scripts\start-serve.ps1`)** a partir de
+`data\agent-overrides.json` (seção "Demanda config-agentes-modelos" no fim
+deste documento). Persistência em `config-site\` continua fora de escopo
+(futuro "Provedores"). Rotas/shapes de `/api/model*` e `/api/model-config`
+INALTERADOS (D2-A); única convergência: `PUT /api/model-config` passa a
+gravar os mesmos overrides em `data\agent-overrides.json` (helper
+compartilhado com as rotas novas — fluxo único de escrita; mesmo lock
+`configWriteLock`).
 
 ### 1. `GET /api/settings` (nova)
 
@@ -1252,3 +1259,167 @@ Entregas 2/3 (funcionalidade Agentes/Provedores); auto-restart do serve
 `deploy-site.ps1`; `git push` (demanda de higiene apiKey é pré-requisito
 antes); escrita em `config-site\` além da normalização D1-A; persistência de
 overrides de modelo em `config-site\` (futuro "Provedores").
+
+> Update 2026-12-23: a funcionalidade "Agentes" (modelo + prompt por
+> agente) foi entregue como demanda própria **config-agentes-modelos** —
+> ver a seção "Demanda config-agentes-modelos" no fim deste documento.
+> "Provedores" (persistência em `config-site\`) segue fora de escopo.
+
+## Demanda config-agentes-modelos (2026-12-23) — seção vigente
+
+Configuração de MODELO e de PROMPT por agente na tela "Configurações" do
+site (**Entrega 2** — a Entrega 1 é a config-obsidian acima, INTACTA:
+`GET /api/settings`, `POST /api/settings/obsidian/test` e
+`PUT /api/settings/obsidian` sem mudanças). Rotas novas dentro do
+dispatcher dedicado `/api/settings*` existente (`handleSettingsApi`) —
+**SEM guard 503 serve_down** (file-based; funciona com serve :4096 fora
+do ar). Fonte: arbitragem do Tech Lead congelada no `contrato.md` da
+demanda (v2.0, 2026-12-23) e `handoff-produto.md` (EB1-EB17, ACs).
+BE = `server.js` + `agent-defs.js` (novo export `frontmatterRaw`;
+`scanDefs`/`nameFor`/`readAgentFile` inalterados) +
+`scripts\start-serve.ps1`.
+
+### 1. `data\agent-overrides.json` — fonte de sobrevivência
+
+Shape CONGELADO: `{ "globalModel": "<modelo>"|null, "agents": { "<id>": { "model": "<modelo>", "prompt": "<texto>" } } }`
+— campos `model`/`prompt` Só existem quando há override (ausente = não
+tocado; `null` no input limpa; `prompt: ""` é válido — corpo vazio);
+`globalModel` é sempre string ou null no arquivo. Auto-limpeza: arquivo
+REMOVIDO quando o estado fica no-op. Leitura ausente/corrompida/ilegível
+⇒ degrada campo a campo p/ "sem override" **em silêncio** (EB14). Escrita
+via `mkdirSync recursive` + `.tmp` + rename. env `AGENTS_OVERRIDES_FILE`
+(trim; mesmo padrão de `SETTINGS_DATA_FILE`) ⇒ QA 100% isolado; default
+`<repo>\data\agent-overrides.json` (gitignored via `data/`). **Nunca
+gravar segredos; jsonc (apiKey) jamais é ecoado.**
+
+### 2. `GET /api/settings/agents` (nova; read-only, SEM lock)
+
+200 `{ "agents": [ { id, name, model, overridden, description, mode, color,
+permissions, prompt, modelInFrontmatter } ] }` — 7 itens ALFABÉTICOS
+(fonte `scanDefs()`, sem hardcode; `.md` malformado/ilegível ⇒ agente
+AUSENTE — silêncio consolidado). `model` efetivo = `agent.<id>.model` do
+config resolvido via `opencodeConfigFile()` (string|null — MESMA resolução
+do `GET /api/model-config`); `overridden` = boolean (qualquer override em
+`data\` — model e/ou prompt); `permissions` linhas VERBATIM do bloco
+(ausente ⇒ `[]`); `prompt` corpo EFETIVO verbatim (override de `data\` tem
+precedência sobre o md da instância — EB6); `modelInFrontmatter` = chave
+top-level `model:` no cabeçalho (D1-A — aviso explícito na UI). Erro:
+config ilegível ⇒ 500 com MESMO literal do `GET /api/model-config`
+atual (`cfg.error`). Lista de modelos e `globalModel` NÃO duplicados
+(fonte única: `GET /api/model-config`).
+
+### 3. `PUT /api/settings/agents` (nova)
+
+Corpo TUDO-OU-NADA: `{ "globalModel": "<modelo>"|null, "agents": { "<id>":
+{ "model": "<modelo>"|null, "prompt": "<texto>"|null } } }` — campos
+opcionais; ao menos um presente; `null` limpa; ausente não toca; chaves
+desconhecidas IGNORADAS (leniente). Sem ação efetiva ⇒ `200 { ok: true }`
+SEM note e SEM tocar arquivo (precedente modelConfigPut).
+
+Ordem CONGELADA: lock (antes do primeiro await) ⇒ `readBody` (yield
+`setImmediate` — alcanza o 409 de concorrente) ⇒ FASE A estrutural
+(tipos; teto de prompt) ⇒ FASE B semântica por id ALFABÉTICO (`agente
+desconhecido`; whitelist preguiçosa — limpar/nular NÃO depende da lista)
+⇒ (3) `data\` (persistence-first) ⇒ (4a) jsonc da instância (merge
+cirúrgico estendido; `globalModel` só quando o patch tocou) ⇒ (4b) md do
+agente (SOMENTE corpo — frontmatter VERBATIM byte a byte, D4; prompt
+`null` restaura o estado versionado; alvo ausente ⇒ nada a limpar) ⇒
+`200 { ok: true, note }` SEM echo (FE refaz GET). Prompt NORMALIZADO na
+origem (CRLF→LF + `\n` único final — EB17): `data\` e md recebem o MESMO
+corpo ⇒ round-trip byte-idêntico.
+
+Literais CONGELADOS (não parameterizar):
+
+| Situação | Status | Literal |
+|---|---|---|
+| corpo/tipos inválidos | 400 | `corpo inválido — envie { "globalModel": "<modelo>"\|null, "agents": { "<id>": { "model": "<modelo>"\|null, "prompt": "<texto>"\|null } } }` |
+| prompt > 200000 chars | 400 | `prompt inválido — envie uma string de até 200000 caracteres` |
+| id fora da whitelist | 400 | `agente desconhecido: <id>` |
+| modelo fora de `MODEL_ID_RE`/whitelist | 400 | `modelo indisponível: <modelo>` (o erro leva o MODELO) |
+| lista de modelos indisponível | 503 | `lista de modelos indisponível — tente novamente.` |
+| lock ocupado (compartilhado) | 409 | `operação de configuração em andamento — aguarde` |
+| falha data\ / jsonc | 500 | `não foi possível gravar a configuração: <motivo ≤120>` |
+| falha md (e só md) | 500 | `não foi possível aplicar o prompt do agente: <motivo ≤120>` (override em `data\` PERMANECE — retry idempotente, sem rollback automático) |
+| JSON inválido/payload grande | 400 | via `readBody` (`JSON inválido` / `payload muito grande`) |
+
+`note` de sucesso (CONGELADO): `Configuração salva. As mudanças de modelo
+e de prompt valem após reiniciar o serve do site
+(scripts\start-serve.ps1) — o site não reinicia o opencode automaticamente.`
+
+### 4. `DELETE /api/settings/agents/<agent_id>` (nova)
+
+POR agente; MESMO lock; ordem CONGELADA: whitelist `scanDefs()` (inválido
+⇒ 400 `agente desconhecido: <id>` — o segmento é CRU, nunca compõe
+caminho; só ids da whitelist chegam ao `path.join`) ⇒ (1) remove a entrada
+de `data\` (+ auto-limpeza/arquivo removido se no-op) ⇒ (2) restaura o md
+da instância a partir da cópia limpa `config-site\agents\<id>.md`
+(frontmatter+corpo BYTE-A-BYTE ao estado versionado; alvo ausente ⇒ skip)
+⇒ (3) merge cirúrgico remove `agent.<id>.model` do jsonc SOMENTE se
+existir (objeto/container vazios removidos; `globalModel` NÃO tocado) ⇒
+`200 { ok: true }` SEM echo e SEM note. Sem override ⇒ 200 idempotente (as
+3 etapas rodam sempre; cada uma é no-op quando não há o que fazer).
+Falhas de escrita ⇒ 500 `não foi possível gravar a configuração: <motivo>`
+(data\ pode já ter gravado — retry idempotente).
+
+Dispatcher (partes ≥ 5 com travessias `/` literais, métodos errados etc.):
+405 `método não permitido`; 404 `rota não encontrada`.
+
+### 5. `scripts\start-serve.ps1` — reaplicação no start (irmão do Sync-Config)
+
+Após `Sync-Config` (que RESETA a instância) e ANTES do spawn do serve, a
+função nova `Apply-Agent-Overrides` reaplica os overrides de
+`data\agent-overrides.json` (env `AGENTS_OVERRIDES_FILE` ou default —
+mesma resolução do BE):
+
+- Arquivo AUSENTE ⇒ silêncio total (no-op, zero escrita); CORROMPIDO ⇒
+  warning ALTO + **start SEGUE** (nunca lança; conteúdo jamais impresso);
+- `globalModel` string ⇒ `model` top-level do jsonc da instância;
+  `globalModel` null ⇒ **NÃO toca o jsonc** (null é ambíguo — "nunca
+  definido" vs "limpo no PUT"; apagar destruiria o model versionado);
+- `agents.<id>.model` string ⇒ `agent.<id>.model` do jsonc (container
+  criado se faltar); id fora de `^[a-z0-9-]+$` ⇒ warning + skip (guard
+  de path-safety);
+- `agents.<id>.prompt` string (inclusive `""`) ⇒ substitui o CORPO do md
+  da instância preservando o frontmatter VERBATIM byte a byte (espelho
+  do `frontmatterRaw` do `agent-defs.js`; cadeia de fonte [md da
+  instância, `config-site\agents\<id>.md`] — seeding quando ausente);
+- escrita jsonc: `ConvertTo-Json -Depth 32` + `\n` final, UTF8 SEM BOM,
+  `.tmp` + `Move-Item -Force`; nunca altera `SyncOk`;
+- **Paridade comprovada** por harness local
+  (`demandas\config-agentes-modelos\ps-paridade\`): `Get-AgentFmRaw` ==
+  `frontmatterRaw` em 8 fixtures (LF/CRLF/BOM/malformado/sem EOL/FM
+  vazio) e md com acentos BYTE-IDÊNTICO ao esperado do BE (sha256).
+
+### 6. Convergência com a rota antiga (D2-A)
+
+`GET|PUT /api/model-config` e `/api/model*`: rotas/shapes/literais
+**INALTERADOS** (consumidor congelado `chat.js:780-797`). Únicas
+mudanças: (1) `PUT /api/model-config` passa a gravar os mesmos overrides
+em `data\agent-overrides.json` (helper compartilhado — fluxo ÚNICO de
+escrita; estado imediatamente visível em `GET /api/settings/agents` e no
+próprio `GET /api/model-config`); (2) as três rotas de escrita novas + a
+antiga compartilham o lock `configWriteLock` (concorrente ⇒ 409
+`operação de configuração em andamento — aguarde`).
+
+### 7. Envs novas + QA
+
+- `AGENTS_OVERRIDES_FILE` — arquivo de overrides em `data\` (trim; env
+  vazia/ausente ⇒ `<repo>\data\agent-overrides.json`).
+- Convenção de teste isolado (contrato §42): `PORT≥3123`,
+  `SERVE_SITE_DIR`=temp, `AGENTS_OVERRIDES_FILE`=temp,
+  `OPENCODE_CONFIG_FILE`=fixture temp, `OPENCODE_AGENTS_DIR`=temp;
+  produção 3000/4096/8080 intacta antes/depois; portas de teste livres
+  ao fim.
+- Smoke isolado (porta 3199): **86/86 checks PASS**, incluindo 409 de
+  lock determinístico — artefatos em `demandas\config-agentes-modelos\smoke\`.
+
+### 8. Decisões locais de BE (sem mudança de contrato)
+
+- Serialização PS 5.1 (`ConvertTo-Json`) difere FORMATAÇÃO do
+  `JSON.stringify` do BE no jsonc (cosmética; sem impacto semântico — o BE
+  reformatará no próximo PUT e o Sync recopia no start seguinte).
+- Leituras no PS via `ReadAllBytes` + `UTF8.GetString` (NÃO remove BOM —
+  byte-fidelity mesmo com arquivo BOM-prefixed) e escritas UTF8 sem BOM.
+- `scanDefs()` sombra parcialmente quando o dir de agents da instância
+  existe com só alguns `.md` (em operação normal o Sync preenche todos os
+  7 antes do spawn — listagem completa).
