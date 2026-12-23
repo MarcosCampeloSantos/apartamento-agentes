@@ -451,6 +451,46 @@ canvas#scene:active { cursor: grabbing; }
 /* lista de mensagens (.drawer-body = container rolável compartilhado) */
 .chat-list-wrap { position: relative; }
 .chat-list { display: flex; flex-direction: column; gap: 10px; }
+
+/* feed contínuo (demanda chat-sessao-real, Decisão 1=A): topo = sessões
+ * antigas (um bloco por sessão, com divisória), base = sessão ativa.
+ * As duas wrappers são colunas próprias — o gap do .chat-list só separa
+ * blocos, nunca mensagens de sessões diferentes. */
+.chat-old-feed,
+.chat-active-feed { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.chat-old-seg { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.chat-old-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.62);
+  text-transform: none;
+  margin-top: 6px;
+}
+.chat-old-divider::before,
+.chat-old-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.16);
+}
+.chat-old-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.chat-old-loading,
+.chat-old-empty { font-size: 12px; color: rgba(255, 255, 255, 0.55); padding: 2px 0; }
+.chat-old-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--error);
+  border: 1px dashed color-mix(in srgb, var(--error) 45%, transparent);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
 .chat-newbelow {
   position: absolute;
   bottom: 12px;
@@ -757,6 +797,24 @@ canvas#scene:active { cursor: grabbing; }
 }
 .chat-send-error { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--error); flex-wrap: wrap; }
 .chat-send-error-text { flex: 1; min-width: 0; }
+/* Aviso de escrita em sessão real indisponível (AC-19): explícito e estável
+ * no topo da área de input — tom de aviso (não "offline"), com retry próprio;
+ * o textarea permanece visível e editável (nunca input morto). */
+.chat-real-warn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--esperando);
+  background: color-mix(in srgb, var(--esperando) 10%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--esperando) 45%, transparent);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.chat-real-warn-text { flex: 1; min-width: 0; }
+.chat-real-warn .chat-retry-btn { color: var(--esperando); border-color: color-mix(in srgb, var(--esperando) 50%, transparent); }
 .chat-resend-btn {
   background: none;
   border: 1px solid color-mix(in srgb, var(--error) 50%, transparent);
@@ -928,6 +986,7 @@ canvas#scene:active { cursor: grabbing; }
  * demanda chat-sqlite-historico: controles/robar (display:flex próprio) e o
  * chip/área de input, que passam a ser ocultados no modo read-only (E5). */
 .chat-send-error[hidden],
+.chat-real-warn[hidden],
 .chat-msg-foot[hidden],
 .chat-tool-detail[hidden],
 .chat-hydrate-error[hidden],

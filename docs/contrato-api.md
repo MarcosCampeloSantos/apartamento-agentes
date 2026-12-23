@@ -764,3 +764,102 @@ produção (site 3000 / serve 4096) intocada · hash dos DBs do OpenCode
 checks diretos no `CHAT_DB_FILE` (sqlite read-only) para C2/C4 · limpeza
 final (C9): portas livres, `start-serve.ps1 -Action Stop`/taskkill,
 temporários removidos.
+
+## Demanda chat-sessao-real (2026-12-22)
+
+Clicar no card abre a **última sessão real** do agente (DB principal), com
+histórico paginado de **todas** as sessões antigas em **feed contínuo**
+dividido por `Sessão antiga — <dd/mm/yyyy hh:mm>` (Decisão 1 = A do usuário;
+sem seletor/dropdown), envio de mensagem na sessão real via **plug** no
+serve da instância principal (Decisão 2 = A2; env opcional), e **fix R7**:
+`syncAutoAgents` adota `defId` em card manual casado por nome (só `defId`).
+Contrato congelado pelo TL: `Temp\opencode\demandas\chat-sessao-real\contrato.md`.
+Desvios da spec do Produto registrados na §7 do congelado (rota
+`real-sessions` → `old-sessions` unificada com `source`; AC-10/12/20
+reinterpretados pelo feed A). Prefixo `/api/chat/`; catálogo de erros
+herdado; rotas reais **isentas** de `503 serve_down`.
+
+### 1. [AJUSTE] `GET /api/chat/active?agent=` — shape expandido
+
+```json
+200 { "sessionId": "sid|null", "source": "real|chat|null",
+      "running": false, "title": "", "endedAt": null }
+```
+
+- Resolve defId (400 `agente desconhecido` vigente). Sessão top-level mais
+  recente do defId no DB principal (`time_updated DESC`, mesmo critério do
+  bridge) ⇒ `source:'real'`; senão ponteiro chat (F4 intacta) ⇒
+  `'chat'`; nada ⇒ tudo null/false/`''`. **Nunca 503.**
+- `running` (D9): real ⇒ `now - time_updated <= 300000` (5 min); chat ⇒
+  status `busy|retry` no mapa global OU mesma regra de 5 min.
+- `title` = `session.title ?? ''`; `endedAt` = epoch ms da última
+  atividade se `running:false`, senão `null`.
+
+### 2. [NOVO] `GET /api/chat/real-history?sessionId=&limit=50&before=`
+
+```json
+200 { "messages": [ { "info": {}, "parts": [] } ],
+      "hasMore": false, "nextBefore": null }
+```
+
+- Read-only no DB principal (`DatabaseSync` readOnly — precedente
+  `bridge.js`; AC-22 hash inalterado). Shape de `messages` = `history`
+  vigente (ASC; parts internas filtradas). **Sem `pending`.**
+- `limit` default 50 teto 500; `before` cursor epoch ms opaco
+  (`nextBefore`); `hasMore` = página anterior existe. Isenta de 503.
+- Erros: `400` parâmetro · `404 {error:'sessão desconhecida'}` · `502`
+  DB principal ilegível.
+
+### 3. [NOVO] `GET /api/chat/old-sessions?agent=&limit=20&before=`
+
+**D2 arbitrado pelo TL** (desvio da spec — §7 do congelado): unifica
+`real-sessions` + chat num só feed. `archive` permanece intacto (AC-20).
+
+```json
+200 { "sessions": [ { "sessionId": "", "source": "real|chat",
+        "title": "", "createdAt": 0, "endedAt": null, "running": false,
+        "lastStatus": null } ],
+      "hasMore": false, "nextBefore": null }
+```
+
+- Fontes: (a) todas as top-level do defId no DB principal (`parent_id`
+  nulo); (b) todas as rows `chat_session` do agente (active+archived —
+  nada inalcançável). `title` = title||summary||`''`; `lastStatus` só
+  chat (`done|truncated|error|null`; real ⇒ null).
+- `createdAt DESC`; `before` epoch ms estrito (`<`); paginação: busca
+  `limit+1` por fonte (default 20 teto 100), merge, devolve `limit`;
+  `hasMore = totalBuscado > limit`. Colisão de ms exata no limite do
+  cursor pode pular item (aceito, documentado).
+- FE pula o item = `active.sessionId` (BE não exclui). Nunca 503;
+  `200 {sessions:[]}` válido; `502` DB ilegível.
+
+### 4. [AJUSTE] `POST /api/chat/message` — ramo real
+
+- Sid existe no DB principal ⇒ ramo **real**: mesmo
+  `POST /session/{sid}/message` do fluxo chat (com `agent:<defId>` no
+  corpo), base URL = env **`OPENCODE_MAIN_SERVE_URL`**.
+- Env ausente/inacessível ⇒ `503 {error:'escrita_em_sessao_real_indisponivel'}`
+  (**AC-19** — distinto de `serve_down`; FE mostra aviso no input, nunca
+  banner offline, nunca input morto). `SessionBusyError` ⇒ `409` (AC-18).
+- Sid inexistente em ambos DBs ⇒ `404`; validações 400 vigentes. Ramo
+  chat **inalterado** (AC-21). Site **nunca** sobe/mata opencode/serve.
+
+### 5. [NOVO] Fix R7 — `syncAutoAgents` adota `defId`
+
+Def casa com card por nome (case-insensitive/trim) e card sem `defId` ⇒
+grava **só** `card.defId = d.id`. Proibido: renomear/apagar/setar
+`auto:true`/mexer em role/emoji/status. Cards com `defId` ou sem casa por
+nome: intocados (AC-1..AC-4, B10).
+
+### 6. Envs novas + QA
+
+| Env | Default | Uso |
+|---|---|---|
+| `OPENCODE_MAIN_DB` | `~\.local\share\opencode\opencode.db` | leitura read-only das rotas reais (QA ⇒ cópia temp) |
+| `OPENCODE_MAIN_SERVE_URL` | (ausente) | escrita na sessão real via serve da instância principal (QA ⇒ serve de teste dedicado) |
+
+QA: precedente chat-agentes §5 + `OPENCODE_MAIN_DB` em cópia temp +
+serve de teste p/ AC-17/18; produção 3000/4096/8080 intocada; hash dos DBs
+reais antes/depois; limpeza final. **Spike (passo 0 do BE)**: serve em cópia
+do DB principal + prompt — falha ⇒ entrega com §4 no estado 503 (AC-19) e
+escala ao TL.

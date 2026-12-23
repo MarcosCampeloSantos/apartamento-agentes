@@ -68,7 +68,35 @@ let rotateBusy409 = false;   // última rotação caiu em 409 {error:'busy'} => 
 let rotateError = '';        // última falha de rotação (503/rede) => aviso A.9 até nova tentativa/sucesso
 let hydrateSeq = 0;          // token de sobreposição: hidratação mais nova invalida a anterior (entrada/saída do read-only)
 
+// ---------- demanda chat-sessao-real: sessão real + feed contínuo (Decisão 1=A) ----------
+let activeSource = null;     // 'real' | 'chat' | null — origem do sid (contrato §1)
+let activeRunning = false;   // sessão real em execução (D9 — booleano vindo do BE)
+let activeEndedAt = null;    // epoch ms da última atividade quando running:false
+let activeHasMore = false;   // há página mais antiga na sessão ativa (real-history cursor)
+let activeNextBefore = null; // cursor da página anterior da sessão ativa
+let activeLoadingPrev = false;
+let activeInsertBefore = null; // âncora de inserção durante prepend (null = append)
+let prepending = false;      // suppressão do markNew() durante prepend (followEnd intacto)
+let prevLoadAt = 0;          // cooldown anti-encadeamento das paginações (scroll programático)
+let real404Tried = false;    // 1 tentativa de reativar o active em 404 da sessão real
+let unknownAgent = false;    // 400 agente desconhecido ⇒ estado "agente sem chat" (AC-13)
+let realWriteBlocked = false;// 503 escrita_em_sessao_real_indisponivel (AC-19)
+let sendBusy409 = false;     // 409 busy no envio ⇒ aviso A.4 (AC-18/B13)
+let oldItems = [];           // sessões antigas carregadas (createdAt DESC — D8)
+let oldStarted = false;      // 1ª página de old-sessions já solicitada
+let oldHasMore = false;
+let oldNextBefore = null;
+let oldLoading = false;
+let realPollTimer = null;    // polling ≤10 s (D6) enquanto running:true
+let loadMoreRaf = 0;         // rAF do gatilho de carga por scroll
+
 const RENDERABLE_PARTS = new Set(['text', 'reasoning', 'tool', 'file']);
+const REAL_POLL_MS = 10000;  // D6: ≤10 s
+const FEED_PAGE = 20;        // old-sessions: 1ª página pequena (B17)
+const FEED_LIMIT = 500;      // teto de mensagens por segmento/sessão
+const ACTIVE_PAGE = 50;      // real-history: default do contrato
+const LOAD_MORE_GAP = 200;   // faixa de gatilho no topo do corpo rolável
+const LOAD_COOLDOWN_MS = 600;
 
 // Literais exatos do Apêndice A (handoff-produto; correção F1 do contrato) —
 // QA asserta literalmente. Nomenclatura A.x conforme a TABELA do apêndice.
@@ -85,6 +113,14 @@ const TXT_EMPTY_COLD = 'Sem mensagens ainda — envie a primeira mensagem para i
 const TXT_ROTATE_FAIL = 'Não foi possível iniciar nova sessão. Tente novamente.'; // A.9 — falha genérica de rotação (503/rede)
 const TXT_OFFLINE_TITLE = 'Serviço de chat offline — tentará reconectar em instantes.'; // A.10 — title do botão desabilitado por serveDown
 const TXT_NO_MSGS = 'Sessão sem mensagens';               // A.11 — fallback de resumo (defensivo no FE; BE garante via F2)
+
+// ---------- demanda chat-sessao-real (estados de erro/aviso — PT-BR estável) ----------
+const TXT_HYDRATE_ERR = 'Não foi possível carregar a conversa.';   // padrão .chat-hydrate-error (502/leitura)
+const TXT_SESSION_NOT_FOUND = 'Sessão não encontrada.';            // 404 (R5)
+const TXT_UNKNOWN_AGENT = 'Agente sem chat — este agente não possui conversa disponível.'; // 400 (B9)
+const TXT_REAL_WRITE_OFF = 'Escrita em sessão real indisponível — o servidor não aceita mensagens nesta sessão agora.'; // 503 escrita (AC-19)
+const TXT_OLD_LOADING = 'Carregando…';                             // placeholder de segmento antigo
+const TXT_OLD_DIVIDER = 'Sessão antiga';                           // prefixo da divisória (D7 — literal completo montado abaixo)
 // Status de sessão arquivada — valores IDÊNTICOS ao STATUS_PT (public/app.js:4-12;
 // contrato F3: API retorna código interno 'done'|'truncated'|'error'|null; sem
 // import entre módulos — chat.js usa texto local em minúsculas, cf. updateChip).
@@ -138,6 +174,22 @@ function dataHoraCurta(ts) {
   if (Number.isNaN(d.getTime())) return '';
   const p = (n) => (n < 10 ? '0' + n : String(n));
   return p(d.getDate()) + '/' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// Divisória do feed (Decisão 1=A / D7): `Sessão antiga — <dd/mm/yyyy hh:mm>`
+// (em dash U+2014, com ano e hora). QA asserta o literal completo.
+function dataHoraLonga(ts) {
+  const d = new Date(Number(ts));
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => (n < 10 ? '0' + n : String(n));
+  return p(d.getDate()) + '/' + p(d.getMonth() + 1) + '/' + d.getFullYear() +
+    ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+function oldDividerLabel(item) {
+  const ts = (item && Number(item.createdAt)) || (item && Number(item.endedAt)) || 0;
+  const stamp = dataHoraLonga(ts);
+  return stamp ? TXT_OLD_DIVIDER + ' — ' + stamp : TXT_OLD_DIVIDER;
 }
 
 // Opção do seletor (A.3): `<resumo> · dd/mm hh:mm[ · <status>]` — sufixo de
@@ -564,19 +616,26 @@ function buildShell(agentIn, optsIn) {
   body.setAttribute('tabindex', '-1');
   const hydrateErr = el('div', 'chat-hydrate-error');
   hydrateErr.hidden = true;
-  hydrateErr.appendChild(el('span', null, 'Não foi possível carregar a conversa.'));
+  const hydrateErrText = el('span', null, TXT_HYDRATE_ERR);
+  hydrateErr.appendChild(hydrateErrText);
   const hydrateRetryBtn = el('button', 'chat-retry-btn', 'Tentar novamente');
   hydrateRetryBtn.type = 'button';
   hydrateRetryBtn.addEventListener('click', () => {
     if (closed) return;
     // read-only: o retry re-entra no MESMO item arquivado (R19 — o item
     // permanece no seletor); caso contrário, mesma fonte do loadActive.
-    if (roView) hydrate(roView.sessionId);
+    if (roView) hydrate(roView.sessionId, 'chat'); // arquivada: sempre history (§1)
     else loadActive();
   });
   hydrateErr.appendChild(hydrateRetryBtn);
   body.appendChild(hydrateErr);
+  // Feed contínuo (Decisão 1=A): topo = sessões antigas (divisória por
+  // sessão), base = mensagens da sessão ativa (input logo abaixo).
   const list = el('div', 'chat-list');
+  const oldWrap = el('div', 'chat-old-feed');
+  const activeWrap = el('div', 'chat-active-feed');
+  list.appendChild(oldWrap);
+  list.appendChild(activeWrap);
   body.appendChild(list);
   const emptyEl = el('div', 'drawer-empty', 'Sem mensagens ainda — envie a primeira mensagem para iniciar a conversa.');
   body.appendChild(emptyEl);
@@ -596,6 +655,22 @@ function buildShell(agentIn, optsIn) {
   resendBtn.addEventListener('click', resendLast);
   sendError.appendChild(sendErrorText);
   sendError.appendChild(resendBtn);
+  // Aviso de escrita indisponível em sessão real (AC-19): explícito, estável
+  // e visível — NUNCA silencioso, NUNCA "offline"; input segue visível.
+  const realWarn = el('div', 'chat-real-warn');
+  realWarn.hidden = true;
+  const realWarnText = el('span', 'chat-real-warn-text', TXT_REAL_WRITE_OFF);
+  const realWarnRetry = el('button', 'chat-retry-btn', 'Tentar novamente');
+  realWarnRetry.type = 'button';
+  realWarnRetry.addEventListener('click', () => {
+    if (closed) return;
+    realWriteBlocked = false;
+    realWarn.hidden = true;
+    refreshControls();
+    if (els.ta) els.ta.focus({ preventScroll: true });
+  });
+  realWarn.appendChild(realWarnText);
+  realWarn.appendChild(realWarnRetry);
   const row = el('div', 'chat-input-row');
   const ta = el('textarea', 'chat-textarea');
   ta.rows = 2;
@@ -614,6 +689,7 @@ function buildShell(agentIn, optsIn) {
   row.appendChild(ta);
   row.appendChild(sendBtn);
   row.appendChild(cancelBtn);
+  inputArea.appendChild(realWarn);
   inputArea.appendChild(sendError);
   inputArea.appendChild(row);
 
@@ -628,7 +704,8 @@ function buildShell(agentIn, optsIn) {
     titleRow, titleModel, titleSep, titleSession,
     badge,
     controls, newBtn, histSel, rotateWarn,
-    bannerSlot, roBar, body, hydrateErr, list, emptyEl, newBelow, inputArea, sendError, sendErrorText,
+    bannerSlot, roBar, body, hydrateErr, hydrateErrText, list, oldWrap, activeWrap, emptyEl, newBelow,
+    inputArea, realWarn, sendError, sendErrorText,
     resendBtn, ta, sendBtn, cancelBtn, live,
   };
 
@@ -755,6 +832,11 @@ function updateChip() {
   } else if (busy) {
     cls = 'chip-working';
     txt = 'trabalhando';
+  } else if (activeSource === 'real') {
+    // sessão real (chat-sessao-real): chip deriva do `running` do BE (D9) e o
+    // serve `:4096` nunca o marca "offline" (D5 — fontes independentes)
+    cls = activeRunning ? 'chip-working' : 'chip-idle';
+    txt = activeRunning ? 'trabalhando' : 'ocioso';
   } else if (sid && serveDown) {
     cls = 'chip-error';
     txt = 'offline';
@@ -834,6 +916,11 @@ function onBodyScroll() {
   } else {
     followEnd = false;
   }
+  // feed contínuo: pagina sessões antigas / página anterior da sessão ativa /
+  // conteúdo de segmento visível (uma carga por frame)
+  if (!loadMoreRaf) {
+    loadMoreRaf = requestAnimationFrame(() => { loadMoreRaf = 0; maybeLoadMore(); });
+  }
 }
 
 function scrollToEnd() {
@@ -846,9 +933,34 @@ function scrollToEnd() {
 }
 
 function markNew() {
-  if (closed || followEnd || !els.newBelow) return;
+  if (closed || followEnd || prepending || !els.newBelow) return;
   pendingNew = true;
   els.newBelow.hidden = false;
+}
+
+// Inserção de linha da sessão ativa: append no fim (base do feed) ou antes da
+// âncora durante prepend de página mais antiga.
+function appendActiveRow(row) {
+  if (!row) return;
+  if (activeInsertBefore && activeInsertBefore.parentNode === els.activeWrap) {
+    els.activeWrap.insertBefore(row, activeInsertBefore);
+  } else if (els.activeWrap) {
+    els.activeWrap.appendChild(row);
+  } else if (els.list) {
+    els.list.appendChild(row);
+  }
+}
+
+// Compensa o scrollTop em toda inserção no TOPO do feed (página nova de
+// sessões antigas, prepend de mensagens, conteúdo de segmento) — a posição
+// visual do usuário não pula (âncora de scroll).
+function withAnchoredScroll(fn) {
+  const b = els.body;
+  if (!b) { fn(); return; }
+  const prev = b.scrollHeight;
+  fn();
+  const delta = b.scrollHeight - prev;
+  if (delta > 0) b.scrollTop += delta;
 }
 
 // ---------- registros de mensagem (spec §2.5: ASC, horaLocal no title) ----------
@@ -880,7 +992,7 @@ function ensureMsg(mid, roleHint, info) {
     msgs.set(mid, m);
     order.push(mid);
     if (els.emptyEl) els.emptyEl.hidden = true;
-    els.list.appendChild(m.row);
+    appendActiveRow(m.row);
     markNew();
   } else if (info) {
     m.info = info; // convergência: message.updated enriquece o registro
@@ -1342,7 +1454,9 @@ function postJSON(url, body) {
     const j = await r.json().catch(() => null);
     if (!r.ok) {
       const msg = j && typeof j.error === 'string' ? j.error : 'HTTP ' + r.status;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = r.status; // classificação de erro no chamador (400/409/503)
+      throw err;
     }
     return j;
   });
@@ -1405,7 +1519,7 @@ function buildPermAsk(p) {
   a.btnWrap = btnWrap;
   a.el = card;
   asks.set(rid, a);
-  els.list.appendChild(card);
+  (els.activeWrap || els.list).appendChild(card);
   if (followEnd) scrollToEnd(); else markNew();
   updateChip();
   announce('Permissão solicitada: ' + trunc(detail, 120));
@@ -1509,7 +1623,7 @@ function buildQuestionAsk(q) {
   a.sendBtn = sendBtn;
   a.el = card;
   asks.set(rid, a);
-  els.list.appendChild(card);
+  (els.activeWrap || els.list).appendChild(card);
   if (followEnd) scrollToEnd(); else markNew();
   updateChip();
   announce('Pergunta do agente aguardando resposta. Selecione uma opção ou escreva uma resposta.');
@@ -1604,9 +1718,10 @@ let hydrateBuf = [];      // eventos SSE bufferizados durante a hidratação
 let cancelInFlight = false;
 let sendFailed = false;
 
-function showHydrateError() {
+function showHydrateError(msg) {
   hydrateFailed = true;
   if (!els.hydrateErr) return;
+  if (els.hydrateErrText) els.hydrateErrText.textContent = msg || TXT_HYDRATE_ERR;
   els.hydrateErr.hidden = false;
   if (els.emptyEl) els.emptyEl.hidden = true;
 }
@@ -1615,6 +1730,7 @@ function hideHydrateError() {
   hydrateFailed = false;
   if (!els.hydrateErr) return;
   els.hydrateErr.hidden = true;
+  if (els.hydrateErrText) els.hydrateErrText.textContent = TXT_HYDRATE_ERR;
   // read-only: o vazio é decidido pelo fim da hidratação (syncEmptyState 'ro')
   if (els.emptyEl) els.emptyEl.hidden = roView ? true : msgs.size > 0;
 }
@@ -1646,41 +1762,81 @@ function syncEmptyState(mode) {
   els.emptyEl.hidden = msgs.size > 0;
 }
 
-// Seleção inicial (contrato §3.1/R6): o ponteiro ativo decide o que hidratar —
+// Seleção inicial (contrato §3.1/R6 + chat-sessao-real §1): o `active` decide
+// a sessão exibida — shape {sessionId, source, running, title, endedAt}:
+//   source:'real' => conteúdo via GET /api/chat/real-history (DB principal);
+//   source:'chat' => fluxo vigente intacto (history + pending + status);
+//   null          => estado vazio frio A.8 (input habilitado, cria no chat).
+// Erros distinguidos por STATUS (AC-13 — fix do "400 vira offline eterno"):
+//   400 => estado "agente sem chat" (sem markServeDown, sem banner, sem input
+//          travado); 502/leitura => .chat-hydrate-error + "Tentar novamente";
+//          só falha de REDE/5xx inesperado marca serveDown (health corrige).
 // GET /api/chat/active NUNCA responde 503 (site-DB-first) e nunca se usa o
-// list[0] do serve. Falha (502/rede) => marca offline (health corrige depois;
-// banner offline cobre o contexto — padrão do antigo loadSessions). O modo
-// read-only NÃO é tocado (R15 — vista efêmera; F5/reabertura voltam ao ponteiro).
+// list[0] do serve. O modo read-only NÃO é tocado (R15).
 async function loadActive() {
   if (!agentId || closed || roView) return;
   const g = gen;
-  let activeSid = null;
+  let j = null;
   try {
     const r = await fetch('/api/chat/active?agent=' + encodeURIComponent(agentId));
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json();
+    if (!r.ok) {
+      const body = await r.json().catch(() => null);
+      const err = new Error((body && typeof body.error === 'string' && body.error) || ('HTTP ' + r.status));
+      err.status = r.status;
+      throw err;
+    }
+    j = await r.json();
+  } catch (e) {
     if (closed || gen !== g || roView) return;
-    activeSid = (j && typeof j.sessionId === 'string' && j.sessionId) ? j.sessionId : null;
-  } catch {
-    if (closed || gen !== g || roView) return;
-    markServeDown(); // 502/erro => serviço fora; health corrige depois
+    const st = (e && e.status) || 0;
+    if (st === 400) { markUnknownAgent(); return; }              // B9/AC-13
+    if (st === 502) {                                           // B12: leitura falhou
+      hydrated = false;
+      showHydrateError();
+      refreshControls();
+      announce(TXT_HYDRATE_ERR);
+      return;
+    }
+    markServeDown(); // rede/5xx inesperado => serviço fora; health corrige depois
     return;
   }
-  sid = activeSid;
+  const prevSid = sid;
+  const nextSid = (j && typeof j.sessionId === 'string' && j.sessionId) ? j.sessionId : null;
+  const nextSource = (j && (j.source === 'real' || j.source === 'chat')) ? j.source : null;
+  if (nextSid !== prevSid) {
+    real404Tried = false;
+    activeInsertBefore = null;
+    // A sessão que deixou de ser ativa volta ao feed como segmento antigo (o BE
+    // não devolve itens já renderizados de propósito): refaz a página mais
+    // recente de old-sessions — dedupe por sessionId cobre o restante.
+    if (prevSid) { oldStarted = false; oldNextBefore = null; oldHasMore = true; }
+  }
+  const activeChanged = !!prevSid && prevSid !== nextSid;
+  unknownAgent = false;
+  sid = nextSid;
+  activeSource = nextSource;
+  activeRunning = !!(j && j.running);
+  activeEndedAt = (j && j.endedAt != null) ? j.endedAt : null;
+  activeHasMore = false;      // paginação da sessão ativa reinicia na hidratação
+  activeNextBefore = null;
+  activeLoadingPrev = false;
+  sendBusy409 = false;        // nova avaliação do active limpa o aviso A.4 (AC-18)
+  pruneActiveFromFeed();      // a sessão ativa é renderizada à parte (nunca no feed)
+  if (activeChanged) loadOldSessionsPage(); // devolve a antiga ativa ao feed
   if (sid) {
-    // Enriquecimento DISPLAY-ONLY do título (C8 — preserva o ".drawer-title"
-    // atual): /api/chat/sessions permanece no contrato (§2.4) mas não é mais o
-    // seletor inicial (R6) — aqui é só busca do título pelo sid já decidido.
-    // Título vazio/falha NÃO apaga o título corrente (semântica antiga do
-    // loadSessions: `if (list[0].title) sessTitle = ...`).
-    const t = await loadSessionTitle(sid);
-    if (closed || gen !== g || roView) return;
-    if (t) sessTitle = t;
+    if (typeof j.title === 'string' && j.title) sessTitle = j.title;
+    // Enriquecimento DISPLAY-ONLY do título (C8) — só no fluxo chat (a lista
+    // /api/chat/sessions não contém sessões do DB principal).
+    // Título vazio/falha NÃO apaga o título corrente.
+    if (activeSource === 'chat') {
+      const t = await loadSessionTitle(sid);
+      if (closed || gen !== g || roView) return;
+      if (t) sessTitle = t;
+    }
     updateTitle();
-    hydrate(sid);
+    hydrate(sid, activeSource);
   } else {
     // sem sessão ainda: estado vazio, input habilitado (AC-20; R20: frio => A.8)
-    sid = null;
     sessTitle = ''; // re-hidratação: sessão sumiu => título volta ao default
     hydrated = true;
     hideHydrateError();
@@ -1691,6 +1847,35 @@ async function loadActive() {
     updateChip();
     syncControls();
   }
+  syncRealPoll();
+}
+
+// 400 `agente desconhecido` (B9/AC-13): estado específico "agente sem chat".
+// NUNCA marca serveDown, NUNCA ativa o banner offline e NUNCA deixa o input
+// travado — o campo segue habilitado e um eventual envio mostra o erro do
+// próprio POST (visível, não silencioso).
+function markUnknownAgent() {
+  unknownAgent = true;
+  activeSource = null;
+  activeRunning = false;
+  activeEndedAt = null;
+  activeHasMore = false;
+  activeNextBefore = null;
+  activeLoadingPrev = false;
+  sid = null;
+  sessTitle = '';
+  hydrated = true; // input habilitado — 400 não desabilita o campo (AC-13)
+  busy = false;
+  retryInfo = null;
+  sendBusy409 = false;
+  clearMessages();
+  showHydrateError(TXT_UNKNOWN_AGENT);
+  refreshControls();
+  updateTitle();
+  updateChip();
+  syncControls();
+  syncRealPoll();
+  announce(TXT_UNKNOWN_AGENT);
 }
 
 // Título da sessão ativa via /api/chat/sessions (busca por id — NÃO seleção,
@@ -1758,6 +1943,428 @@ function onHistChange() {
   if (!enterReadOnly(item)) revert();
 }
 
+// ============================================================================
+// Feed contínuo de sessões (demanda chat-sessao-real — Decisão 1=A do usuário)
+// ============================================================================
+// .chat-old-feed (segmentos antigos, topo) + .chat-active-feed (sessão ativa,
+// base; input logo abaixo). Divisória literal D7 por sessão antiga:
+// `Sessão antiga — <dd/mm/yyyy hh:mm>`. Sessão antiga é exibição PURA — o
+// input SEMPRE endereça a sessão ativa (não há seleção/roView no feed).
+// Paginação em DOIS níveis, server-side com cursor (AC-9/AC-11/B7):
+//   1. entre sessões: GET /api/chat/old-sessions?before=<nextBefore>
+//   2. dentro da sessão ativa (source:'real'): GET /api/chat/real-history?before=
+
+function pruneActiveFromFeed() {
+  if (!sid || !oldItems.length) return;
+  const keep = [];
+  for (const it of oldItems) {
+    if (it.sessionId === sid) { // a ativa é renderizada à parte — nunca no feed
+      if (it.segEl && it.segEl.parentNode) it.segEl.remove();
+      continue;
+    }
+    keep.push(it);
+  }
+  oldItems = keep;
+}
+
+// Cursor `before` (epoch ms opaco — o BE pode devolver número ou string;
+// contrato §2/§3). Qualquer outro valor => null (próxima página começa do topo).
+function cursorOf(j) {
+  const v = j && j.nextBefore;
+  if (typeof v === 'number' && isFinite(v)) return v;
+  if (typeof v === 'string' && v) return v;
+  return null;
+}
+
+// 1ª página no open(); demais páginas só no scroll até o topo. `hasMore:false`
+// => nenhuma requisição nova (AC-9/B7); dedupe por sessionId (colisão de cursor).
+async function loadOldSessionsPage() {
+  if (!agentId || closed || roView) return;
+  if (oldLoading) return;
+  if (oldStarted && !oldHasMore) return;
+  oldLoading = true;
+  const g = gen;
+  try {
+    let url = '/api/chat/old-sessions?agent=' + encodeURIComponent(agentId) + '&limit=' + FEED_PAGE;
+    if (oldNextBefore) url += '&before=' + encodeURIComponent(oldNextBefore);
+    const r = await fetch(url);
+    if (!r.ok) {
+      const err = new Error('HTTP ' + r.status);
+      err.status = r.status;
+      throw err;
+    }
+    const j = await r.json();
+    if (closed || gen !== g || roView) return;
+    oldStarted = true;
+    oldHasMore = !!(j && j.hasMore);
+    oldNextBefore = cursorOf(j);
+    const list = (j && Array.isArray(j.sessions)) ? j.sessions : [];
+    const seen = new Set(oldItems.map((x) => x.sessionId));
+    const fresh = [];
+    for (const s of list) {
+      if (!s || typeof s.sessionId !== 'string' || !s.sessionId) continue;
+      if (s.sessionId === sid) continue;
+      if (seen.has(s.sessionId)) continue;
+      seen.add(s.sessionId);
+      fresh.push(s);
+    }
+    if (fresh.length) appendOldPage(fresh);
+    // corrida com o loadActive do open(): se a sessão ativa chegou aqui antes
+    // do ponteiro ser resolvido, ela sai do feed (é renderizada à parte).
+    pruneActiveFromFeed();
+  } catch (e) {
+    if (closed || gen !== g) return;
+    if ((e && e.status) === 400) { oldStarted = true; oldHasMore = false; } // agente desconhecido
+    // 502/rede: degradação silenciosa — o feed não avança (sem spinner eterno)
+  } finally {
+    if (!closed && gen === g) {
+      oldLoading = false;
+      // cooldown mesmo sem itens novos (página só de duplicados): evita que a
+      // chamada encadeada do maybeLoadMore re-fetch em loop no mesmo frame.
+      prevLoadAt = Date.now();
+    }
+  }
+  if (!closed && gen === g) maybeLoadMore();
+}
+
+// Páginas chegam em createdAt DESC (D8); o topo do feed é o mais antigo =>
+// bloco invertido e inserido no topo do oldWrap (página nova = mais antiga).
+function appendOldPage(items) {
+  if (!els.oldWrap || !items.length) return;
+  const frag = document.createDocumentFragment();
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    it.state = 'idle';
+    it.segEl = buildOldSegment(it);
+    oldItems.unshift(it); // oldItems permanece em DESC (índice 0 = mais recente)
+    frag.appendChild(it.segEl);
+  }
+  prevLoadAt = Date.now(); // cooldown: o scroll programático não re-dispara
+  withAnchoredScroll(() => { els.oldWrap.insertBefore(frag, els.oldWrap.firstChild); });
+}
+
+function buildOldSegment(item) {
+  const seg = el('div', 'chat-old-seg');
+  seg.appendChild(el('div', 'chat-old-divider', oldDividerLabel(item)));
+  const bodyEl = el('div', 'chat-old-body');
+  seg.appendChild(bodyEl);
+  item.bodyEl = bodyEl;
+  item.state = 'idle';
+  return seg;
+}
+
+// Mais recente primeiro (base do feed) — carrega um segmento por vez; os
+// demais entram no viewport conforme o conteúdo cresce.
+function nextPendingOldSegment() {
+  for (const it of oldItems) if (it.state === 'idle') return it;
+  return null;
+}
+
+// Conteúdo da sessão antiga, lazy (fronteira do scroll). `source:'real'` =>
+// real-history; `source:'chat'` => /api/chat/history vigente. Erro => placeholder
+// NO segmento (o feed nunca quebra — B12/isolamento de fontes).
+async function loadOldSegment(item) {
+  if (!item || item.state !== 'idle' || closed || !item.bodyEl) return;
+  item.state = 'loading';
+  const g = gen;
+  const segSid = item.sessionId;
+  item.bodyEl.textContent = '';
+  item.bodyEl.appendChild(el('div', 'chat-old-loading', TXT_OLD_LOADING));
+  const isReal = item.source === 'real';
+  const base = isReal ? '/api/chat/real-history?sessionId=' : '/api/chat/history?sessionId=';
+  // real: teto do contrato (500). chat: 200 = mesmo limite já medido no
+  // hydrate vigente (o history não documenta teto maior; sem paginação aqui).
+  const limit = isReal ? FEED_LIMIT : 200;
+  const url = base + encodeURIComponent(segSid) + '&limit=' + limit;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) {
+      const err = new Error('HTTP ' + r.status);
+      err.status = r.status;
+      throw err;
+    }
+    const j = await r.json();
+    if (closed || gen !== g) return;
+    item.state = 'done';
+    item.bodyEl.textContent = '';
+    const list = (j && Array.isArray(j.messages)) ? j.messages : [];
+    if (!list.length) item.bodyEl.appendChild(el('div', 'chat-old-empty', TXT_NO_MSGS));
+    else renderStaticMessages(item.bodyEl, list, segSid);
+  } catch (e) {
+    if (closed || gen !== g) return;
+    item.state = 'error';
+    item.bodyEl.textContent = '';
+    const wrap = el('div', 'chat-old-error');
+    wrap.appendChild(el('span', null, (e && e.status === 404) ? TXT_SESSION_NOT_FOUND : TXT_HYDRATE_ERR));
+    const btn = el('button', 'chat-retry-btn', 'Tentar novamente');
+    btn.type = 'button';
+    btn.addEventListener('click', () => { if (closed || !item) return; item.state = 'idle'; loadOldSegment(item); });
+    wrap.appendChild(btn);
+    item.bodyEl.appendChild(wrap);
+  }
+  if (!closed && gen === g) maybeLoadMore();
+}
+
+// Gatilho único das cargas do feed (chamado no scroll, via rAF, e após cada
+// carga). 1) segmento antigo visível; 2) página anterior da sessão ativa
+// (real); 3) próxima página de sessões antigas — as 2 últimas exigem o usuário
+// fora do fim (B7) e respeitam cooldown anti-encadeamento.
+function maybeLoadMore() {
+  if (closed || roView || !els.body) return;
+  const box = els.body.getBoundingClientRect();
+  const seg = nextPendingOldSegment();
+  if (seg && seg.segEl) {
+    const st = seg.segEl.getBoundingClientRect().top - box.top;
+    const h = seg.segEl.offsetHeight || 40;
+    if (st < box.height && st + h > 0) { loadOldSegment(seg); return; }
+  }
+  if (followEnd) return; // no fim do feed: rolar não dispara nada (B7)
+  if (Date.now() - prevLoadAt < LOAD_COOLDOWN_MS) return;
+  if (activeSource === 'real' && activeHasMore && !activeLoadingPrev && els.activeWrap && els.activeWrap.firstChild) {
+    const at = els.activeWrap.getBoundingClientRect().top - box.top;
+    if (at >= 0 && at <= LOAD_MORE_GAP) { loadActivePrevPage(); return; }
+  }
+  if (oldHasMore && !oldLoading && els.oldWrap) {
+    const ot = els.oldWrap.getBoundingClientRect().top - box.top;
+    if (ot >= 0 && ot <= LOAD_MORE_GAP) loadOldSessionsPage();
+  }
+}
+
+// Página mais antiga da sessão ativa (AC-11): cursor `before` do real-history.
+async function loadActivePrevPage() {
+  if (closed || activeLoadingPrev || !sid || activeSource !== 'real' || !activeNextBefore) return;
+  activeLoadingPrev = true;
+  prevLoadAt = Date.now();
+  const g = gen;
+  const mySid = sid;
+  try {
+    const r = await fetch('/api/chat/real-history?sessionId=' + encodeURIComponent(mySid) +
+      '&limit=' + ACTIVE_PAGE + '&before=' + encodeURIComponent(activeNextBefore));
+    if (!r.ok) {
+      const err = new Error('HTTP ' + r.status);
+      err.status = r.status;
+      throw err;
+    }
+    const j = await r.json();
+    if (closed || gen !== g || sid !== mySid || roView) return;
+    activeHasMore = !!(j && j.hasMore);
+    activeNextBefore = cursorOf(j);
+    prependActiveMessages((j && Array.isArray(j.messages)) ? j.messages : []);
+  } catch {
+    if (closed || gen !== g) return;
+    activeHasMore = false; // falha => interrompe a paginação retroativa (sem loop)
+  } finally {
+    if (!closed && gen === g) activeLoadingPrev = false;
+  }
+  if (!closed && gen === g) maybeLoadMore();
+}
+
+// Insere a página (ASC, mais antiga que tudo) no TOPO da sessão ativa, com
+// âncora de scroll e reordenação do `order[]` (cronologia preservada).
+function prependActiveMessages(list) {
+  if (!list.length || !els.activeWrap) return;
+  const anchor = els.activeWrap.firstChild;
+  const newMids = [];
+  prepending = true;
+  activeInsertBefore = anchor;
+  try {
+    withAnchoredScroll(() => {
+      for (const msg of list) {
+        const info = (msg && msg.info) || {};
+        const m = ensureMsg(info.id, info.role, info);
+        if (!m) continue;
+        for (const part of msg.parts || []) upsertPart(m.mid, part);
+        if (m.role === 'user' && m.parts.some((p) => p.type === 'text')) renderUserText(m);
+        if (m.role === 'assistant') {
+          if (info.error) applyMessageError(m, info.error);
+          updateTurnTokens(m);
+        }
+        newMids.push(m.mid);
+      }
+    });
+  } finally {
+    activeInsertBefore = null;
+    prepending = false;
+  }
+  if (newMids.length) {
+    const set = new Set(newMids);
+    order = [...newMids, ...order.filter((x) => !set.has(x))];
+  }
+}
+
+// ---------- render ESTÁTICO de sessão antiga (exibição pura) ----------
+// Não toca em msgs/order do fluxo ativo; reusa markdown/tool com chave escopada
+// por sessão (openParts persiste o estado expandido sem colisão).
+function renderStaticMessages(container, list, scope) {
+  for (const msg of list) {
+    if (!msg || typeof msg !== 'object') continue;
+    const info = msg.info || {};
+    const role = info.role === 'user' ? 'user' : 'assistant';
+    const row = el('div', 'chat-msg chat-msg-' + role);
+    if (info.time && info.time.created) row.title = hora(info.time.created);
+    if (role === 'user') {
+      let txt = '';
+      for (const p of msg.parts || []) if (p && p.type === 'text' && typeof p.text === 'string') txt += p.text;
+      if (!txt && typeof info.text === 'string') txt = info.text;
+      row.appendChild(el('div', 'chat-user-text', txt));
+      container.appendChild(row);
+      continue;
+    }
+    const body = el('div', 'chat-msg-parts');
+    row.appendChild(body);
+    for (const part of msg.parts || []) {
+      const node = staticPartEl(part, scope + '|' + (info.id || ''));
+      if (node) body.appendChild(node);
+    }
+    if (info.error) {
+      const foot = el('div', 'chat-msg-foot');
+      const name = info.error && typeof info.error.name === 'string' ? info.error.name : '';
+      const dmsg = (info.error && typeof info.error.message === 'string' && info.error.message) || name || 'erro';
+      foot.appendChild(el('span', 'chat-chip-error', '⚠ ' + trunc(dmsg, 200)));
+      row.appendChild(foot);
+    }
+    container.appendChild(row);
+  }
+}
+
+function staticPartEl(part, key) {
+  if (!part || typeof part.type !== 'string' || !RENDERABLE_PARTS.has(part.type)) return null;
+  switch (part.type) {
+    case 'text': {
+      if (typeof part.text !== 'string' || !part.text) return null;
+      const md = el('div', 'chat-md');
+      renderMarkdown(md, part.text);
+      return md;
+    }
+    case 'reasoning': {
+      const block = el('div', 'chat-reasoning');
+      const btn = el('button', 'chat-reasoning-toggle drawer-toggle');
+      btn.type = 'button';
+      const bodyEl = el('div', 'drawer-think');
+      const ck = key + '|' + part.id;
+      bodyEl.hidden = !openParts.has(ck);
+      btn.addEventListener('click', () => {
+        bodyEl.hidden = !bodyEl.hidden;
+        if (bodyEl.hidden) openParts.delete(ck); else openParts.add(ck);
+      });
+      const start = part.time && part.time.start;
+      const end = part.time && part.time.end;
+      const label = (start && end)
+        ? '+ Thought: ' + Math.max(0, Math.round((end - start) / 1000)) + 's'
+        : '+ Pensando…';
+      btn.textContent = label;
+      btn.title = label;
+      bodyEl.textContent = typeof part.text === 'string' ? part.text : '';
+      block.appendChild(btn);
+      block.appendChild(bodyEl);
+      return block;
+    }
+    case 'tool': {
+      const entry = createToolEl({ mid: key }, part); // stub: createToolEl só usa m.mid
+      try { entry.render(part); } catch { /* defensivo */ }
+      return entry.el;
+    }
+    case 'file': {
+      const f = el('div', 'chat-file');
+      const name = part.filename || (part.url ? String(part.url).split('/').pop() : '') || 'arquivo';
+      f.textContent = '📎 ' + name;
+      return f;
+    }
+    default: return null;
+  }
+}
+
+// ---------- polling da sessão real (D6: ≤10 s enquanto running:true) ----------
+function stopRealPoll() {
+  if (realPollTimer) { clearTimeout(realPollTimer); realPollTimer = null; }
+}
+
+function syncRealPoll() {
+  if (closed) { stopRealPoll(); return; }
+  const want = !roView && activeSource === 'real' && !!sid && activeRunning;
+  if (want) {
+    if (!realPollTimer) realPollTimer = setTimeout(realPollTick, REAL_POLL_MS);
+  } else {
+    stopRealPoll();
+  }
+}
+
+// Poll imediato após envio aceito (a resposta chega por polling — AC-17).
+function nudgeRealPoll(delayMs) {
+  if (closed || activeSource !== 'real') return;
+  stopRealPoll();
+  realPollTimer = setTimeout(realPollTick, delayMs || 2000);
+}
+
+async function realPollTick() {
+  realPollTimer = null;
+  if (closed || !agentId) return;
+  const g = gen;
+  try {
+    const r = await fetch('/api/chat/active?agent=' + encodeURIComponent(agentId));
+    if (closed || gen !== g || roView) return;
+    if (r.ok) {
+      const j = await r.json();
+      const newSid = (j && typeof j.sessionId === 'string' && j.sessionId) || null;
+      const newSource = (j && (j.source === 'real' || j.source === 'chat')) ? j.source : null;
+      if (newSid !== sid || newSource !== activeSource) {
+        await loadActive(); // troca de sessão/fonte => recarrega (syncRealPoll no fim)
+        return;
+      }
+      const wasRunning = activeRunning;
+      activeRunning = !!(j && j.running);
+      activeEndedAt = (j && j.endedAt != null) ? j.endedAt : null;
+      if (typeof j.title === 'string' && j.title && j.title !== sessTitle) {
+        sessTitle = j.title;
+        updateTitle();
+      }
+      if (!activeRunning) sendBusy409 = false; // turno terminou => aviso A.4 some
+      if (wasRunning !== activeRunning) syncControls();
+      updateChip();
+    }
+    if (sid && activeSource === 'real') await pollRealHistory(g);
+  } catch {
+    /* rotas reais são isentas de 503; falha de rede => próximo tick tenta de novo */
+  } finally {
+    if (!closed && gen === g) syncRealPoll();
+  }
+}
+
+async function pollRealHistory(g) {
+  const mySid = sid;
+  try {
+    const r = await fetch('/api/chat/real-history?sessionId=' + encodeURIComponent(mySid) + '&limit=' + ACTIVE_PAGE);
+    if (!r.ok) return;
+    const j = await r.json();
+    if (closed || gen !== g || roView || sid !== mySid) return;
+    mergeRealMessages((j && Array.isArray(j.messages)) ? j.messages : []);
+  } catch { /* defensivo */ }
+}
+
+// Merge ASC por id: mensagens novas entram no FIM do feed (append preserva a
+// ordem); mensagens já renderizadas são atualizadas no lugar (sem duplicar).
+function mergeRealMessages(list) {
+  if (!list.length) return;
+  let added = false;
+  for (const msg of list) {
+    if (!msg || typeof msg !== 'object') continue;
+    const info = msg.info || {};
+    if (!info.id) continue;
+    const existed = msgs.has(info.id);
+    const m = ensureMsg(info.id, info.role, info);
+    if (!m) continue;
+    for (const part of msg.parts || []) upsertPart(m.mid, part);
+    if (m.role === 'user' && m.parts.some((p) => p.type === 'text')) renderUserText(m);
+    if (m.role === 'assistant') {
+      if (info.error) applyMessageError(m, info.error);
+      updateTurnTokens(m);
+    }
+    if (!existed) added = true;
+  }
+  if (followEnd) scrollToEnd();
+  else if (added) markNew();
+}
+
 function clearMessages() {
   for (const m of msgs.values()) if (m.row && m.row.parentNode) m.row.remove();
   msgs.clear();
@@ -1767,7 +2374,14 @@ function clearMessages() {
   ensureThinkTimer();
   delegs.clear();
   delegOrder = [];
-  if (els.list) els.list.textContent = '';
+  // Feed contínuo: esvazia só a SESSÃO ATIVA (mensagens + asks no activeWrap);
+  // segmentos de sessões antigas (oldWrap) permanecem — são exibição pura.
+  if (els.activeWrap) els.activeWrap.textContent = '';
+  if (els.list) {
+    for (const n of Array.from(els.list.childNodes)) {
+      if (n !== els.oldWrap && n !== els.activeWrap) n.remove();
+    }
+  }
   // read-only: vazio permanece oculto (decidido no fim da hidratação — 'ro')
   if (els.emptyEl) els.emptyEl.hidden = roView ? true : msgs.size > 0;
   queuedMids.clear();
@@ -1780,8 +2394,13 @@ function clearMessages() {
   updateChip();
 }
 
-async function hydrate(sessionId) {
+// `source` decide a fonte do conteúdo (chat-sessao-real §1/§2): 'real' =>
+// GET /api/chat/real-history (DB principal, sem pending/status — isento de
+// 503 e sem dependência do :4096); demais => /api/chat/history vigente.
+async function hydrate(sessionId, source) {
   if (closed || !sessionId) return;
+  const src = source || activeSource;
+  const isRealSrc = src === 'real';
   // Sobreposição (demanda chat-sqlite-historico): hidratação mais nova (entrada/
   // saída do read-only, re-hidratação rápida) prevalece sobre a em voo — a
   // anterior vira zumbi e sai calada na checagem de seq abaixo (sem pisar na
@@ -1793,12 +2412,28 @@ async function hydrate(sessionId) {
   hydrateBuf = [];
   hideHydrateError();
   try {
-    const r = await fetch('/api/chat/history?sessionId=' + encodeURIComponent(sessionId) + '&limit=200');
-    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const url = isRealSrc
+      ? '/api/chat/real-history?sessionId=' + encodeURIComponent(sessionId) + '&limit=' + ACTIVE_PAGE
+      : '/api/chat/history?sessionId=' + encodeURIComponent(sessionId) + '&limit=200';
+    const r = await fetch(url);
+    if (!r.ok) {
+      const err = new Error('HTTP ' + r.status);
+      err.status = r.status;
+      throw err;
+    }
     const j = await r.json();
     if (closed || gen !== g || seq !== hydrateSeq) return; // staleness/sobreposição
     if (sid !== sessionId) { hydrating = false; return; }
     clearMessages();
+    // Paginação retroativa (AC-11): só o real-history devolve cursor. A
+    // primeira chamada é a página mais recente — `nextBefore` aponta pra ela.
+    if (isRealSrc) {
+      activeHasMore = !!(j && j.hasMore);
+    activeNextBefore = cursorOf(j);
+    } else {
+      activeHasMore = false;
+      activeNextBefore = null;
+    }
     let lastAssistant = null;
     for (const msg of (j.messages || [])) {
       const info = msg.info || {};
@@ -1821,12 +2456,16 @@ async function hydrate(sessionId) {
     // Sessão ATIVA apenas: asks pendentes + status + repõe otimista. No
     // read-only (R17): pending de arquivada NUNCA renderiza (defesa em
     // profundidade), sem fetchStatus e sem lastSend (input ausente no modo).
-    if (!roView) {
+    // Sessão REAL (chat-sessao-real): `pending` não existe (contrato §2) e o
+    // status vem do `running` do active via polling — sem fetchStatus.
+    if (!roView && !isRealSrc) {
       const pending = j.pending || {};
       for (const p of pending.permissions || []) buildPermAsk(p);
       for (const q of pending.questions || []) buildQuestionAsk(q);
       // status atual (busy/retry) — eventos SSE continuam a partir daqui
       fetchStatus(sessionId).catch(() => {});
+    }
+    if (!roView) {
       // mensagem otimista ainda ausente do histórico (corrida de corrida) => repõe
       if (lastSend && !msgs.has(lastSend.messageID)) {
         const m = ensureMsg(lastSend.messageID, 'user', { role: 'user', time: { created: Date.now() } });
@@ -1847,8 +2486,17 @@ async function hydrate(sessionId) {
     if (closed || gen !== g || seq !== hydrateSeq) return;
     hydrating = false;
     hydrated = false;
-    showHydrateError(e && e.message);
-    announce('Não foi possível carregar a conversa.');
+    const st = (e && e.status) || 0;
+    // 404 (R5/B11): sid inexistente na fonte => 1ª tentativa reavalia o active
+    // (a sessão pode ter mudado); persistindo => texto específico + retry.
+    if (st === 404 && isRealSrc && !real404Tried) {
+      real404Tried = true;
+      loadActive();
+      return;
+    }
+    const msg = st === 404 ? TXT_SESSION_NOT_FOUND : TXT_HYDRATE_ERR;
+    showHydrateError(msg);
+    announce(msg);
   }
 }
 
@@ -1891,40 +2539,57 @@ function refreshControls() {
     els.cancelBtn.hidden = true;
     if (els.sendError) els.sendError.hidden = true;
     if (els.resendBtn) els.resendBtn.hidden = true;
+    if (els.realWarn) els.realWarn.hidden = true;
     syncControls();
     return;
   }
   if (els.inputArea) els.inputArea.hidden = false;
   els.ta.hidden = false;
   els.sendBtn.hidden = false;
+  const real = activeSource === 'real';
   const offline = serveDown;
-  const ready = hydrated && !offline;
+  // D5/AC-14: serve `:4096` down NÃO bloqueia leitura/escrita da sessão real
+  // (fontes independentes) — o bloqueio por offline vale só no fluxo chat.
+  const ready = hydrated && (!offline || real);
   els.ta.disabled = !ready;
-  els.sendBtn.disabled = !ready || sendInFlight;
-  els.cancelBtn.hidden = !busy;
+  els.sendBtn.disabled = !ready || sendInFlight || realWriteBlocked;
+  // cancel não existe no ramo real (contrato §4 — sem rota equivalente)
+  els.cancelBtn.hidden = !busy || real;
   els.cancelBtn.disabled = offline || cancelInFlight;
   els.sendError.hidden = !(sendFailed || cancelFailed);
-  if (ready && !sendInFlight) els.ta.focus({ preventScroll: true });
+  // A.10 (AC-14): título do envio bloqueado por offline — só no fluxo chat
+  if (!ready && offline && !real) els.sendBtn.title = TXT_OFFLINE_TITLE;
+  else els.sendBtn.title = '';
+  // AC-19: aviso de escrita indisponível em sessão real (visível, explícito)
+  if (els.realWarn) els.realWarn.hidden = !realWriteBlocked;
+  if (ready && !sendInFlight && !realWriteBlocked) els.ta.focus({ preventScroll: true });
   syncControls(); // busy/estado muda aqui -> linha de controles reavalia botão/histórico (R8/E3/E8)
 }
 
 // ---------- rotação + read-only (demanda chat-sqlite-historico, contrato §3) ----------
 
 // Linha de controles (R11/R18/R8/E3/E8):
-// - "Nova sessão" visível só com sessão ativa (R11; some no read-only e sem sid);
-//   disabled com title quando bloqueado: serveDown => A.10; agente em execução =>
-//   A.4 (o aviso A.10 também aparece como banner offline — o title é a forma
+// - "Nova sessão" visível só com sessão ativa do FLUXO CHAT (R11) e OCULTO
+//   quando source:'real' (D4 — não existe "arquivar sessão real" nesta entrega);
+//   disabled com title quando bloqueado: serveDown => A.10; agente em execução
+//   => A.4 (o aviso A.10 também aparece como banner offline — o title é a forma
 //   específica do botão);
 // - aviso estático de bloqueio/falha A.4/A.9 no DOM (E3/C6 — não só tooltip);
-// - seletor "Histórico" visível só com ≥1 arquivada (R18) — também em read-only:
-//   a seleção reflete o item em vista e a troca entre arquivadas segue disponível
-//   (onHistChange => enterReadOnly do novo item).
+//   no envio, 409 {error:'busy'} também alimenta A.4 via sendBusy409 (AC-18);
+// - seletor "Histórico" (A.2) OCULTO: substituído pelas divisórias do feed
+//   contínuo (Decisão 1=A / §7.2 do contrato) — sem seleção/roView no feed.
 function syncControls() {
   if (!els.controls) return;
+  const real = activeSource === 'real';
   const blocked = busy || !!retryInfo;
-  const showNew = !!sid && !roView;                 // R11: sem sessão ativa, some
-  const showHist = archiveItems.length > 0;         // R18: só se há arquivadas (visível também em read-only — troca de item via seletor segue disponível)
-  const warnText = roView ? '' : ((blocked || rotateBusy409) ? TXT_BUSY_WARN : rotateError); // E3/E8: A.4 em execução, A.9 em falha
+  const showNew = !!sid && !roView && !real;         // R11 + D4 (oculto em source:'real')
+  const showHist = false;                            // Decisão 1=A: sem seletor/dropdown (§7.2)
+  let warnText = '';
+  if (!roView) {
+    if (real) warnText = sendBusy409 ? TXT_BUSY_WARN : '';             // AC-18: A.4 só após 409
+    else if (blocked || rotateBusy409 || sendBusy409) warnText = TXT_BUSY_WARN; // E3/E8
+    else warnText = rotateError;                                        // A.9 em falha
+  }
   els.controls.hidden = !(showNew || showHist || warnText);
   if (els.newBtn) {
     els.newBtn.hidden = !showNew;
@@ -2024,7 +2689,8 @@ function enterReadOnly(item) {
   renderBanner(); // guard roView: delegação/offline some (robar é o feedback do modo)
   syncRoBar();
   updateChip();
-  hydrate(sid);
+  stopRealPoll(); // roView assume a tela: polling da ativa pausa (reativa na saída)
+  hydrate(sid, 'chat'); // arquivada sempre lê /api/chat/history (§1)
   announce(TXT_RO_BAND);
   return true;
 }
@@ -2066,6 +2732,7 @@ function exitReadOnly(toActive) {
     updateChip();
     announce(TXT_EMPTY_RESET);
   }
+  syncRealPoll(); // saída do read-only: retoma/para o polling conforme o estado
   syncControls();
 }
 
@@ -2092,7 +2759,12 @@ function syncRoBar() {
 // messageID do cliente (D4): aceito = POST 200 OU prompt.admitted/prompted do
 // mesmo messageID (o primeiro que chegar). Textarea só limpa no ACEITE.
 function sendMessage() {
-  if (closed || !agentId || serveDown || !hydrated || roView) return; // roView: conversa arquivada é estática (R5)
+  // roView: conversa arquivada é estática (R5). realWriteBlocked: escrita em
+  // sessão real indisponível (AC-19 — aviso visível no input, campo não morto).
+  if (closed || !agentId || !hydrated || roView || realWriteBlocked) return;
+  // D5/AC-14: serve `:4096` down NÃO bloqueia o envio na sessão real — o
+  // offline (A.10) vale só para o fluxo do chat do site.
+  if (serveDown && activeSource !== 'real') return;
   const text = (els.ta.value || '').trim();
   if (!text) return;
   const g = gen;
@@ -2122,9 +2794,18 @@ function sendMessage() {
       creatingSession = false;
       if (j && typeof j.sessionId === 'string' && j.sessionId && j.sessionId !== sid) {
         sid = j.sessionId; // primeira mensagem da sessão nova (AC-20)
-        hydrate(sid);
+        hydrate(sid, activeSource);
       }
       ackMessage(mid);
+      if (activeSource === 'real') {
+        // Sessão real: aceite do envio => turno ativo + a resposta chega por
+        // polling (AC-17) — 1º poll rápido, depois a cadência de 10 s (D6).
+        sendBusy409 = false;
+        activeRunning = true;
+        updateChip();
+        syncControls();
+        nudgeRealPoll(2000);
+      }
     })
     .catch((e) => {
       if (closed || gen !== g) return;
@@ -2138,8 +2819,23 @@ function sendMessage() {
       msgs.delete(mid);
       const i = order.indexOf(mid);
       if (i >= 0) order.splice(i, 1);
-      // o campo NUNCA foi limpo durante o envio: o texto preservado já está lá
-      showSendError((e && e.message) || 'falha ao enviar');
+      const msg = (e && e.message) || 'falha ao enviar';
+      // AC-19: escrita em sessão real indisponível => aviso EXPLÍCITO no input
+      // (nunca silencioso, nunca "offline"); o campo continua visível/editável
+      // e o envio fica bloqueado até "Tentar novamente" (ou reabrir o drawer).
+      if (e && e.status === 503 && /escrita_em_sessao_real_indisponivel/.test(msg)) {
+        realWriteBlocked = true;
+        sendFailed = false;
+        hideSendError();
+      } else if (msg === 'busy') {
+        // AC-18/B13: 409 => aviso A.4 existente na linha de controles
+        sendBusy409 = true;
+        if (activeSource === 'real') { activeRunning = true; updateChip(); nudgeRealPoll(2000); }
+        showSendError(TXT_BUSY_WARN);
+      } else {
+        // o campo NUNCA foi limpo durante o envio: o texto preservado já está lá
+        showSendError(msg);
+      }
       refreshControls();
     });
 }
@@ -2185,7 +2881,9 @@ function resendLast() {
 // ---------- cancelar (spec §6.7) ----------
 let cancelFailed = false;
 function cancelSession() {
-  if (!sid || cancelInFlight || serveDown || roView) return; // roView: botão oculto (defesa em profundidade)
+  // roView: botão oculto (defesa em profundidade). Sessão real: não existe
+  // rota de cancel no contrato (§4) — botão também fica oculto.
+  if (!sid || cancelInFlight || serveDown || roView || activeSource === 'real') return;
   const g = gen;
   cancelInFlight = true;
   cancelFailed = false;
@@ -2216,6 +2914,7 @@ function afterIdle() {
   busy = false;
   retryInfo = null;
   rotateBusy409 = false; // E3/E8: agente liberou => aviso A.4 some e botão habilita
+  sendBusy409 = false;   // AC-18: turno liberado => aviso A.4 do envio some
   // selos "Na fila" pertencem à mensagem admitida; idle => fila drenada
   for (const mid of Array.from(queuedMids)) unmarkQueued(mid);
   closeAllDelegations(false);
@@ -2310,6 +3009,10 @@ function handleEnvelope(envelope) {
   // read-only (R15/E5): a vista é ESTÁTICA — eventos SSE são ignorados. O
   // estado do agente ativo é re-sincronizado na saída (loadActive/fetchStatus).
   if (roView) return;
+  // Sessão real (chat-sessao-real): o fio SSE pertence ao serve do chat e não
+  // alcança a sessão do DB principal — a atualização real vem do polling ≤10 s
+  // (AC-17). Sem este guard, um status sem sessionID poluiria o feed ativo.
+  if (activeSource === 'real') return;
   const envSid = typeof envelope.sessionID === 'string' ? envelope.sessionID : null;
   const ev = envelope.data;
   if (!ev || typeof ev !== 'object' || typeof ev.type !== 'string') return;
@@ -2643,6 +3346,29 @@ function resetState() {
   rotateInFlight = false;
   rotateBusy409 = false;
   rotateError = '';
+  // chat-sessao-real: feed/paginação/polling/estado de escrita voltam ao
+  // default a cada abertura (troca de agente ou reabrir o drawer) — nunca
+  // arrastar segmentos antigos ou bloqueios para outra sessão.
+  activeSource = null;
+  activeRunning = false;
+  activeEndedAt = null;
+  activeHasMore = false;
+  activeNextBefore = null;
+  activeLoadingPrev = false;
+  activeInsertBefore = null;
+  prepending = false;
+  prevLoadAt = 0;
+  real404Tried = false;
+  unknownAgent = false;
+  realWriteBlocked = false;
+  sendBusy409 = false;
+  oldItems = [];
+  oldStarted = false;
+  oldHasMore = false;
+  oldNextBefore = null;
+  oldLoading = false;
+  stopRealPoll();
+  if (loadMoreRaf) { cancelAnimationFrame(loadMoreRaf); loadMoreRaf = 0; }
   hydrateSeq = 0;
   if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null; }
   dirtyRenders.clear();
@@ -2661,6 +3387,10 @@ function open(drawer, agentIn, optsIn) {
   refreshControls(); // input desabilitado até hidratar (ou serviço voltar)
   loadActive();      // ponteiro decide a sessão exibida (contrato §3.1 — nunca list[0])
   loadArchive();     // seletor de arquivadas (R18: SQLite do site; independente do serve)
+  // chat-sessao-real: 1ª página das sessões antigas (exibição pura no feed) e
+  // arranque do polling do real (nada a ler ainda ⇒ para em seguida — AC-17).
+  loadOldSessionsPage();
+  syncRealPoll();
   startHealth();
 }
 
