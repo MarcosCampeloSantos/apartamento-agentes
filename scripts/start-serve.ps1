@@ -25,6 +25,12 @@
 #      (2) migra de <repo>\.opencode-site\data\opencode\auth.json; (3) copia do
 #      perfil global (transitorio, warning); (4) ausente => warning (providers
 #      remotos falham; basalt local nao exige segredo - S2b). Segredos NUNCA em repo.
+#   3-bis. reaplicacao dos overrides de config (demanda config-agentes-modelos,
+#      contrato sec. 5): data\agent-overrides.json por CIMA do que o item 3 copiou
+#      - globalModel + agent.<id>.model no jsonc da instancia e corpo do prompt
+#      nos agents\<id>.md (frontmatter byte-intacto). No-op silencioso sem arquivo
+#      (ou inocuso); corrompido/falha => warning alto + start SEGUE; conteudo
+#      jamais impresso. NAO toca AGENTS.md/settings.json.
 #   4. spawn oculto via WMI Win32_Process.Create embrulhado em wscript.exe //B +
 #      WScript.Shell.Run(cmd, 0, True) (padrao AGENTS.md - nunca deixar
 #      Start-Process aberto entre chamadas). A arvore e:
@@ -383,6 +389,204 @@ function Sync-Config {
   $script:SyncOk = $true
 }
 
+# ---------- reaplicacao de overrides (demanda config-agentes-modelos, contrato sec. 5) ----------
+# Passo IRMAO do Sync-Config: reapplica data\agent-overrides.json POR CIMA do que
+# o Sync acabou de copiar de config-site\ (runtime so le config no spawn do .cmd,
+# por isso a chamada em Invoke-Start e ANTES da montagem/spawn). Resolve o arquivo
+# pela MESMA env/default do BE: AGENTS_OVERRIDES_FILE (trim) ou
+# <repo>\data\agent-overrides.json.
+#   (a) globalModel + agents.<id>.model (somente STRINGS nao-vazias) no jsonc da
+#       instancia - logica cirurgica: chave ausente NO ARQUIVO = SEM override => o
+#       valor versionado (recem-copiado pelo Sync) PERMANECE. globalModel:null no
+#       data e ambiguo por shape ("nunca definido" vs "limpo no PUT") e o BE
+#       (loadAgentOverrides) trata nao-string como ausencia (EB14) - por isso null
+#       NAO apaga o model versionado no start.
+#   (b) agents.<id>.prompt (string; "" vale = corpo vazio) no corpo de
+#       agents\<id>.md - frontmatter VERBATIM (espelho do frontmatterRaw de
+#       agent-defs.js: 1a linha '---', 2o '---' fecha; fmRaw vai ate o FIM DA
+#       LINHA do fechador, inclui \r de CRLF; corpo resultante = fmRaw + '\n' +
+#       prompt verbatim - o BE ja grava o prompt normalizado em data\). Cadeia de
+#       fonte do frontmatter: [alvo da instancia, config-site\agents\<id>.md] -
+#       apos o Sync o alvo e a copia limpa do versionado.
+# No-op limpo: arquivo AUSENTE => silencio total; presente mas inocuso (nenhuma
+# entrada efetiva) => zero escrita, zero ruido. Corrompido/falha parcial =>
+# WARNING alto e o start SEGUE (SyncOk inalterado - nunca bloqueia o spawn; vale o
+# estado versionado recem-sincronizado). Conteudo (prompt/modelo) JAMAIS impresso
+# - apenas ids/caminhos/motivos. Escreve via .tmp + Move (mesmo padrao do BE) em
+# UTF8 SEM BOM.
+function Get-AgentFmRaw([string]$Txt) {
+  # Espelho PS 5.1 do frontmatterRaw (agent-defs.js): fmRaw = substring do inicio
+  # ate o FIM DA LINHA do '---' fechador (SEM o EOL; inclui \r de CRLF). Malformado
+  # (1a linha != '---' ou sem par) => $null. O Trim() do .NET remove tambem o BOM
+  # (\uFEFF) da 1a linha - mesmo efeito do trim() do JS (probe empirico PS 5.1).
+  $lines = [regex]::Split($Txt, "\r?\n")
+  if ($lines.Count -lt 1 -or $lines[0].Trim() -ne '---') { return $null }
+  $end = -1
+  for ($i = 1; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Trim() -eq '---') { $end = $i; break }
+  }
+  if ($end -lt 0) { return $null }
+  $off = 0
+  for ($i = 0; $i -lt $end; $i++) {
+    $off += $lines[$i].Length
+    $nl = $Txt.IndexOf("`n", $off)
+    if ($nl -lt 0) { $off = $Txt.Length } else { $off = $nl + 1 }
+  }
+  $lineEnd = $Txt.IndexOf("`n", $off)
+  if ($lineEnd -lt 0) { $lineEnd = $Txt.Length }
+  return $Txt.Substring(0, $lineEnd)
+}
+
+function Apply-Agent-Overrides {
+  $ovFile = ([string]$env:AGENTS_OVERRIDES_FILE).Trim()
+  if (-not $ovFile) { $ovFile = Join-Path $RepoDir 'data\agent-overrides.json' }
+  if (-not (Test-Path -LiteralPath $ovFile)) { return } # ausente == zero overrides (silencio)
+
+  # Leitura + parse. Corrompido => WARNING alto e retorno (start SEGUE - contrato
+  # sec. 5). O conteudo do arquivo NUNCA e impresso (apenas o caminho + motivo).
+  $ov = $null
+  try {
+    $raw = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($ovFile))
+    $ov = $raw | ConvertFrom-Json
+  } catch {
+    Write-Warning ('WARNING: agent-overrides.json CORROMPIDO (' + $ovFile + ') - overrides IGNORADOS; start segue com o estado versionado de config-site\. Motivo: ' + $_.Exception.Message)
+    return
+  }
+  if (-not $ov -or $ov -isnot [System.Management.Automation.PSCustomObject]) {
+    Write-Warning ('WARNING: agent-overrides.json com shape inesperado (' + $ovFile + ') - overrides IGNORADOS; start segue.')
+    return
+  }
+
+  # Estado efetivo (mesma tolerancia do loadAgentOverrides do BE: espelha valores
+  # do disco, nao rejeita; globalModel nao-string = SEM override - EB14).
+  $gm = $null
+  if ($ov.PSObject.Properties['globalModel'] -and $ov.globalModel -is [string] -and $ov.globalModel.Length -gt 0) { $gm = $ov.globalModel }
+  $agents = @{}
+  if ($ov.PSObject.Properties['agents'] -and $ov.agents -is [System.Management.Automation.PSCustomObject]) {
+    foreach ($p in @($ov.agents.PSObject.Properties)) {
+      $entry = $p.Value
+      if (-not $entry -or $entry -isnot [System.Management.Automation.PSCustomObject]) { continue }
+      $model = $null; $prompt = $null
+      if ($entry.PSObject.Properties['model'] -and $entry.model -is [string] -and $entry.model.Length -gt 0) { $model = $entry.model }
+      if ($entry.PSObject.Properties['prompt'] -and $entry.prompt -is [string]) { $prompt = $entry.prompt } # "" vale (corpo vazio)
+      if ($null -ne $model -or $null -ne $prompt) { $agents[[string]$p.Name] = @{ Model = $model; Prompt = $prompt } }
+    }
+  }
+  if (-not $gm -and $agents.Count -eq 0) { return } # inocuso: zero escrita, zero ruido
+
+  # Guarda anti-travessia de ids (o arquivo e escrito pelo BE sob a whitelist do
+  # scanDefs, mas o start nao depende disso para path-safety).
+  $idOk = '^[a-z0-9-]+$'
+
+  # (a) jsonc da instancia: globalModel (top-level model) + agent.<id>.model.
+  $needJsonc = [bool]$gm
+  foreach ($k in $agents.Keys) { if ($agents[$k].Model) { $needJsonc = $true; break } }
+  if ($needJsonc) {
+    $jsonFile = Join-Path $cfgDir 'opencode.jsonc'
+    $json = $null
+    if (-not (Test-Path -LiteralPath $jsonFile)) {
+      Write-Warning ('WARNING: opencode.jsonc da instancia ausente (' + $jsonFile + ') - modelos NAO reaplicados; start segue.')
+    } else {
+      try {
+        $jtxt = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($jsonFile))
+        if ($jtxt.Length -gt 0 -and $jtxt[0] -eq [char]0xFEFF) { $jtxt = $jtxt.Substring(1) }
+        $json = $jtxt | ConvertFrom-Json
+        if (-not $json -or $json -isnot [System.Management.Automation.PSCustomObject]) {
+          $json = $null
+          throw 'shape inesperado (nao-objeto)'
+        }
+      } catch {
+        $json = $null
+        Write-Warning ('WARNING: opencode.jsonc da instancia ILEGIVEL (' + $jsonFile + ') - modelos NAO reaplicados; start segue com o estado versionado. Motivo: ' + $_.Exception.Message)
+      }
+    }
+    if ($json) {
+      # Snapshot das chaves top-level FORA do escopo (assercao de integridade -
+      # mirror BE: chaves intocadas permanecem identicas apos a gravacao).
+      $outScope = @($json.PSObject.Properties.Name | Where-Object { $_ -ne 'model' -and $_ -ne 'agent' })
+      $tmp = $null
+      try {
+        if ($gm) { $json | Add-Member -NotePropertyName 'model' -NotePropertyValue $gm -Force }
+        foreach ($id in (@($agents.Keys) | Sort-Object)) {
+          $m = $agents[$id].Model
+          if (-not $m) { continue }
+          if ($id -notmatch $idOk) {
+            Write-Warning ('WARNING: id de override fora do padrao [a-z0-9-] - modelo de "' + $id + '" NAO reaplicado no jsonc; start segue.')
+            continue
+          }
+          if (-not $json.PSObject.Properties['agent']) {
+            $json | Add-Member -NotePropertyName 'agent' -NotePropertyValue ([pscustomobject]@{}) -Force
+          }
+          if (-not $json.agent.PSObject.Properties[$id]) {
+            $json.agent | Add-Member -NotePropertyName $id -NotePropertyValue ([pscustomobject]@{}) -Force
+          }
+          $agentObj = $json.agent.PSObject.Properties[$id].Value
+          if (-not $agentObj -or $agentObj -isnot [System.Management.Automation.PSCustomObject]) {
+            $agentObj = [pscustomobject]@{}
+            $json.agent | Add-Member -NotePropertyName $id -NotePropertyValue $agentObj -Force
+          }
+          $agentObj | Add-Member -NotePropertyName 'model' -NotePropertyValue $m -Force
+        }
+        $ser = $json | ConvertTo-Json -Depth 32
+        # Assercoes ANTES de gravar (mirror BE): re-parse + fora do escopo intacto.
+        $chk = $ser | ConvertFrom-Json
+        $lost = @($outScope | Where-Object { -not $chk.PSObject.Properties[$_] })
+        if ($lost.Count -gt 0) { throw ('chaves fora do escopo sumiram no re-parse: ' + ($lost -join ', ')) }
+        if ($gm -and -not ($chk.PSObject.Properties['model'] -and $chk.model -ceq $gm)) { throw 'globalModel nao refletido no re-parse' }
+        $tmp = $jsonFile + '.tmp'
+        [System.IO.File]::WriteAllText($tmp, ($ser + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $jsonFile -Force
+        $tmp = $null
+        Write-Warning ('reaplicado(s) override(s) de MODELO no jsonc da instancia (' + $cfgDir + ')')
+      } catch {
+        Write-Warning ('WARNING: jsonc da instancia NAO regravado com os overrides de modelo (' + $_.Exception.Message + ') - start segue com o estado versionado.')
+        if ($tmp -and (Test-Path -LiteralPath $tmp)) { try { Remove-Item -LiteralPath $tmp -Force } catch { } }
+      }
+    }
+  }
+
+  # (b) md dos agentes: corpo do prompt substituido, frontmatter VERBATIM (D4).
+  foreach ($id in (@($agents.Keys) | Sort-Object)) {
+    $prompt = $agents[$id].Prompt
+    if ($null -eq $prompt) { continue } # sem prompt de override => md intocado
+    if ($id -notmatch $idOk) {
+      Write-Warning ('WARNING: id de override fora do padrao [a-z0-9-] - prompt de "' + $id + '" NAO reaplicado; start segue.')
+      continue
+    }
+    $agentsDir = Join-Path $cfgDir 'agents'
+    $target = Join-Path $agentsDir ($id + '.md')
+    $csFile = Join-Path (Join-Path $RepoDir 'config-site\agents') ($id + '.md')
+    $fm = $null
+    foreach ($cand in @($target, $csFile)) {
+      if (-not (Test-Path -LiteralPath $cand)) { continue }
+      try {
+        $txt = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($cand))
+        $fm = Get-AgentFmRaw $txt
+        if ($fm) { break }
+      } catch { $fm = $null }
+    }
+    if (-not $fm) {
+      Write-Warning ('WARNING: frontmatter de ' + $id + '.md indisponivel (alvo/config-site) - prompt NAO reaplicado; start segue.')
+      continue
+    }
+    # Espelho do normalizePromptBody do BE: CRLF->LF; UM UNICO \n no final (corpo
+    # vazio => SEM \n). O data\ escrito pelo BE ja vem normalizado - repetir e
+    # idempotente (paridade estrita tambem p/ dados gravados a mao).
+    $p = $prompt.Replace("`r`n", "`n")
+    while ($p.EndsWith("`n")) { $p = $p.Substring(0, $p.Length - 1) }
+    if ($p.Length -gt 0) { $p = $p + "`n" }
+    $tmp = $target + '.tmp'
+    try {
+      if (-not (Test-Path -LiteralPath $agentsDir)) { New-Item -ItemType Directory -Path $agentsDir -Force | Out-Null }
+      [System.IO.File]::WriteAllText($tmp, ($fm + "`n" + $p), (New-Object System.Text.UTF8Encoding($false)))
+      Move-Item -LiteralPath $tmp -Destination $target -Force
+    } catch {
+      Write-Warning ('WARNING: prompt de ' + $id + ' NAO reaplicado no md (' + $_.Exception.Message + ') - original preservado; start segue.')
+      try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch { }
+    }
+  }
+}
+
 # ---------- readiness ----------
 function Wait-ServeReady([int]$TimeoutSec = 15) {
   $url = 'http://127.0.0.1:' + $PortNum + '/global/health'
@@ -451,6 +655,12 @@ function Invoke-Start {
   # de 'if (-not (Sync-Config))' o output seria capturado como valor da condicao.
   Sync-Config
   if (-not $script:SyncOk) { exit 1 }
+
+  # CHAMADA COMO INSTRUCAO ISOLADA (convencao das tres funcoes acima): reapplica
+  # data\agent-overrides.json POR CIMA do que o Sync copiou (contrato sec. 5 -
+  # demanda config-agentes-modelos). NUNCA bloqueia o start: corrompido/falha =>
+  # warning alto e SEGUE (SyncOk ja checado; o estado versionado vale).
+  Apply-Agent-Overrides
 
   # .cmd: cd no repo + envs XDG isoladas + serve com logs ao lado do runtime.
   $lines = @(

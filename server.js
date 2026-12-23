@@ -7,7 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
 const { spawn } = require('child_process');
-const { scanDefs, nameFor, emojiFor } = require('./agent-defs');
+const { scanDefs, nameFor, emojiFor, readAgentFile, readAgentRaw, frontmatterRaw } = require('./agent-defs');
 // SQLite nativo do node (precedente bridge.js:3) — projeto zero-dep; o
 // ExperimentalWarning do node:sqlite é aceito (mesmo precedente do bridge).
 const { DatabaseSync } = require('node:sqlite');
@@ -1304,11 +1304,18 @@ let configWriteLock = false;
 
 // Merge cirúrgico sobre clone profundo do jsonc atual (§3/B3): SOMENTE
 // agent.<id>.model (set/delete) + remoção de agent.<id> que ficou vazio
-// (+ container agent vazio). Nunca reescreve $schema/provider/mcp/model
-// global/outras chaves/objetos de outros agentes. extras do agente-alvo
-// permanecem (campo a campo — C17).
-function surgicalModelMerge(base, entries) {
+// (+ container agent vazio). Nunca reescreve $schema/provider/mcp/outras
+// chaves/objetos de outros agentes. extras do agente-alvo permanecem
+// (campo a campo — C17). EXTENSÃO (demanda config-agentes-modelos §3.5 4a):
+// `globalModel` undefined (default — rota ANTIGA) = escopo global NÃO tocado;
+// string = define a chave top-level `model`; null = remove a chave (apenas
+// quando o patch tocou globalModel —PUT /api/settings/agents).
+function surgicalModelMerge(base, entries, globalModel) {
   const next = JSON.parse(JSON.stringify(base)); // jsonc é JSON puro — clone estável
+  if (globalModel !== undefined) {
+    if (globalModel === null) delete next.model; // limpa o global (patch tocou)
+    else next.model = globalModel; // define o global (patch tocou)
+  }
   for (const e of entries) {
     if (e.value === null) {
       const cur = next.agent && typeof next.agent === 'object' && !Array.isArray(next.agent)
@@ -1338,17 +1345,32 @@ function surgicalModelMerge(base, entries) {
 // não-tocados intactos; cada id tocado no estado esperado (null => chave model
 // ausente; objeto que só tinha model => removido; valor => aplicado). Qualquer
 // divergência lança — o chamador aborta e preserva o original.
-function assertSurgicalMerge(orig, serialized, next, entries) {
+// EXTENSÃO (demanda config-agentes-modelos §3.5 4a): `globalModel`
+// undefined (default — rota ANTIGA) = escopo global NÃO tocado (a chave
+// top-level `model` tem de sair idêntica); string = estado esperado aplicado;
+// null = chave `model` removida (criar chave nova é legítimo nesse escopo).
+function assertSurgicalMerge(orig, serialized, next, entries, globalModel) {
   const reparsed = JSON.parse(serialized);
   if (JSON.stringify(reparsed) !== JSON.stringify(next)) throw new Error('re-serialize divergente');
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   for (const k of Object.keys(orig)) {
     if (k === 'agent') continue;
+    if (k === 'model' && globalModel !== undefined) continue; // escopo tocado
     if (!(k in next)) throw new Error(`chave perdida: ${k}`);
     if (!same(orig[k], next[k])) throw new Error(`chave alterada: ${k}`);
   }
   for (const k of Object.keys(next)) {
-    if (k !== 'agent' && !(k in orig)) throw new Error(`chave inesperada: ${k}`);
+    if (k === 'agent') continue;
+    if (k === 'model' && globalModel !== undefined) continue; // escopo tocado (chave nova legítima)
+    if (!(k in orig)) throw new Error(`chave inesperada: ${k}`);
+  }
+  // Escopo do model global — só quando o patch tocou (extensão §3.5 4a).
+  if (globalModel !== undefined) {
+    if (globalModel === null) {
+      if ('model' in next) throw new Error('global model não removido');
+    } else if (next.model !== globalModel) {
+      throw new Error('global model não aplicado');
+    }
   }
   const oAgent = orig.agent && typeof orig.agent === 'object' && !Array.isArray(orig.agent) ? orig.agent : {};
   const nAgent = next.agent && typeof next.agent === 'object' && !Array.isArray(next.agent) ? next.agent : {};
@@ -1384,14 +1406,16 @@ function assertSurgicalMerge(orig, serialized, next, entries) {
 // via <file>.tmp + rename (mesmo volume => troca quase atômica no Windows).
 // Qualquer falha (backup/leitura/parse/validação/gravação) => 500 PT-BR com
 // o ORIGINAL preservado (tmp removido). Nunca reinicia opencode/engine (§3).
-function writeConfigSafely(file, orig, entries) {
+// `globalModel` opcional (undefined = escopo global intocado — rota ANTIGA;
+// extensão config-agentes-modelos §3.5 4a).
+function writeConfigSafely(file, orig, entries, globalModel) {
   const fail = (err) => modelConfigWriteErr(err);
   let next;
   let serialized;
   try {
-    next = surgicalModelMerge(orig, entries);
+    next = surgicalModelMerge(orig, entries, globalModel);
     serialized = JSON.stringify(next, null, 2) + '\n';
-    assertSurgicalMerge(orig, serialized, next, entries);
+    assertSurgicalMerge(orig, serialized, next, entries, globalModel);
   } catch (err) {
     return fail(err);
   }
@@ -1464,10 +1488,19 @@ async function modelConfigPut(body) {
         return { status: 400, body: { error: `modelo indisponível: ${value}` } }; // C18: o MODELO, não o id
       }
     }
+    // Convergência no helper único (D2-A — demanda config-agentes-modelos
+    // §3.5): o override de modelo também é persistido em data\agent-overrides.json
+    // (prompt das entradas tocadas fica intocado — mergeAgentOverridesPatch).
+    // data\ é gravado ANTES da instância ("persistence-first" — §3.5): falha =>
+    // 500 com literal congelado, nada aplicado na instância.
+    const ovPatch = { agents: {} };
+    for (const e of entries) ovPatch.agents[e.id] = { model: e.value };
+    const savedOv = saveAgentOverrides(mergeAgentOverridesPatch(loadAgentOverrides(), ovPatch));
+    if (!savedOv.ok) return modelConfigWriteErr(savedOv.err);
     // Config fresco no momento da escrita (fonte única — sem eco do GET).
     const cfg = readOpenCodeConfig();
     if (cfg.error) return modelConfigWriteErr(new Error(cfg.error));
-    return writeConfigSafely(cfg.file, cfg.json, entries);
+    return writeConfigSafely(cfg.file, cfg.json, entries); // globalModel intocado (rota ANTIGA)
   } finally {
     configWriteLock = false;
   }
@@ -1477,6 +1510,471 @@ async function modelConfigPut(body) {
 // pathname, como o resto da API). Segurança (contrato §2): rotas SEM
 // parâmetros de request, sem corpo e sem shell com input externo — respostas
 // são shapes estáticos do contrato.
+
+// ---------- Configurações -> Agentes (demanda config-agentes-modelos) ----------
+// Overrides de modelo/prompt por agente (tela Configurações — Entrega 2).
+// Contrato congelado: docs/contrato-api.md — seção "Demanda
+// config-agentes-modelos" (v2.0, 2026-12-23). Helper ÚNICO de escrita
+// (trava D2-A): a rota ANTIGA (PUT /api/model-config — shape/status 100%
+// congelado) e as rotas novas (GET|PUT /api/settings/agents + DELETE
+// /api/settings/agents/<agent_id>) convergem na MESMA persistência:
+//   (1) data\agent-overrides.json — fonte de sobrevivência entre restarts do
+//       serve; o passo irmão Apply-Agent-Overrides (scripts\start-serve.ps1)
+//       a reaplica por cima da cópia limpa do Sync-Config no start (no-op
+//       silencioso quando ausente);
+//   (2) instância (efeito imediato — D2-A): opencode.jsonc (merge cirúrgico
+//       estendido — surgicalModelMerge/writeConfigSafely) +
+//       agents\<agent_id>.md (SOMENTE o corpo; frontmatter byte-intacto —
+//       trava D4; nunca re-serializa YAML; protege permissions multi-line).
+// Alvos de escrita FECHADOS (trava estrutural — precedente config-obsidian):
+// data\agent-overrides.json (+env AGENTS_OVERRIDES_FILE), o jsonc resolvido
+// por opencodeConfigFile() e <instanceConfigDir()>\agents\<id-validado>.md
+// (id da whitelist scanDefs — caminho NUNCA composto de input). Escrita em
+// global ~\.config\opencode\**, config-site\ (FONTE DE LEITURA p/
+// restauração/Sync), .opencode-site\, vault, DB global e bridge.js é
+// IMPOSSÍVEL por construção. Lock ÚNICO = configWriteLock (compartilhado
+// com o PUT antigo — §3.4; yield setImmediate após readBody — precedente
+// settingsObsidianPut); settingsWriteLock (Obsidian) continua SEPARADO
+// (outro artefato). GETs são read-only (SEM lock) e espelham o disco —
+// jamais rejeitam valor "estranho" (EB7); data\ corrompido na leitura
+// degrada em silêncio p/ "sem override" campo a campo (EB14 — precedente
+// loadSettings). Nunca gravar segredos; jsonc (apiKey) jamais é ecoado.
+
+// Arquivo de overrides — env AGENTS_OVERRIDES_FILE (QA ⇒ temp 100% isolado;
+// trim — mesmo padrão de opencodeConfigFile/SETTINGS_DATA_FILE). Resolvido no
+// boot (padrão DATA_FILE/SETTINGS_FILE/CHAT_DB_FILE). Default:
+// <repo>\data\agent-overrides.json (gitignored via data/ — .gitignore).
+const AGENTS_OVERRIDES_FILE =
+  String(process.env.AGENTS_OVERRIDES_FILE || '').trim() ||
+  path.join(ROOT, 'data', 'agent-overrides.json');
+
+// Teto do prompt (§2.3/§3.2 — CONGELADO; o literal do 400 leva o número).
+const PROMPT_MAX_CHARS = 200000;
+
+// Literais CONGELADOS das rotas novas (contrato §3 — não parameterizar).
+const AGENTS_BODY_INVALID = 'corpo inválido — envie { "globalModel": "<modelo>"|null, "agents": { "<id>": { "model": "<modelo>"|null, "prompt": "<texto>"|null } } }';
+const AGENTS_PROMPT_INVALID = 'prompt inválido — envie uma string de até 200000 caracteres';
+// Note de sucesso do PUT novo (paralelo ao OBS_SAVE_NOTE da Entrega 1):
+const AGENTS_SAVE_NOTE = 'Configuração salva. As mudanças de modelo e de prompt valem após reiniciar o serve do site (scripts\\start-serve.ps1) — o site não reinicia o opencode automaticamente.';
+
+// ---- data\agent-overrides.json (fonte de sobrevivência — §2.0) ----
+
+// Leitura -> { globalModel: string|null, agents: { id: { model?, prompt? } } }.
+// Ausente/corrompido/ilegível => degrada campo a campo p/ "sem override" EM
+// SILÊNCIO (EB14 — precedente loadSettings); nunca lança. Tolerante: valores
+// "estranhos" no disco são espelhados, nunca rejeitados (EB7 — a leitura não
+// valida nem reescreve). shape: { globalModel, agents: { <id>: { model, prompt } } }
+// — campos null/ausentes são a própria limpeza.
+function loadAgentOverrides() {
+  let json = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(AGENTS_OVERRIDES_FILE, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed;
+  } catch {
+    json = null; // ausente/corrompido — zero overrides (silêncio; EB14)
+  }
+  const out = { globalModel: null, agents: {} };
+  if (!json) return out;
+  if (typeof json.globalModel === 'string') out.globalModel = json.globalModel;
+  const ag = json.agents && typeof json.agents === 'object' && !Array.isArray(json.agents) ? json.agents : {};
+  for (const [id, entry] of Object.entries(ag)) {
+    if (!id || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const e = {};
+    if (typeof entry.model === 'string') e.model = entry.model;
+    if (typeof entry.prompt === 'string') e.prompt = entry.prompt; // "" é válido (corpo vazio)
+    if (e.model !== undefined || e.prompt !== undefined) out.agents[id] = e;
+  }
+  return out;
+}
+
+// Merge do patch do PUT sobre o estado atual (§2.0): campos NÃO-tocados
+// permanecem; null limpa a chave correspondente (model => herda o global;
+// prompt => volta ao corpo versionado). patch = { globalModel?: string|null,
+// agents?: { id: { model?: string|null, prompt?: string|null } } }. A rota
+// ANTIGA monta o mesmo patch com { model: value } por id (prompt intocado —
+// convergência D2-A). Auto-limpeza: entrada sem chaves efetivas é removida.
+function mergeAgentOverridesPatch(state, patch) {
+  const next = { globalModel: state.globalModel, agents: {} };
+  for (const [id, e] of Object.entries(state.agents)) next.agents[id] = { ...e };
+  if (patch.globalModel !== undefined) {
+    next.globalModel = typeof patch.globalModel === 'string' && patch.globalModel ? patch.globalModel : null;
+  }
+  if (patch.agents) {
+    for (const [id, pe] of Object.entries(patch.agents)) {
+      if (!pe || typeof pe !== 'object') continue;
+      const cur = next.agents[id] || {};
+      if (pe.model !== undefined) {
+        if (typeof pe.model === 'string' && pe.model) cur.model = pe.model;
+        else delete cur.model; // null => limpa override do agente (herda o global)
+      }
+      if (pe.prompt !== undefined) {
+        if (typeof pe.prompt === 'string') cur.prompt = pe.prompt;
+        else delete cur.prompt; // null => limpa corpo (restaura de config-site\)
+      }
+      if (cur.model === undefined && cur.prompt === undefined) delete next.agents[id];
+      else next.agents[id] = cur;
+    }
+  }
+  return next;
+}
+
+// Escrita do data\ (§2.0): overwrite TOTAL (patch já mesclado pelo chamador),
+// indent 2 + \n final (precedente settings — overwrite total SEM debounce).
+// Auto-limpeza (CONGELADO §1.4/§2.0): campos null/ausentes somem; entrada sem
+// chaves efetivas => removida; estado no-op (globalModel null + agents
+// vazio) => ARQUIVO REMOVIDO ("ausente == zero overrides" — torna o no-op do
+// start trivialmente testável). Retorna { ok:true, removed } | { ok:false, err }.
+function saveAgentOverrides(state) {
+  const agents = {};
+  for (const [id, entry] of Object.entries(state.agents || {})) {
+    if (!id) continue;
+    const e = {};
+    if (typeof entry.model === 'string' && entry.model) e.model = entry.model;
+    if (typeof entry.prompt === 'string') e.prompt = entry.prompt;
+    if (e.model !== undefined || e.prompt !== undefined) agents[id] = e;
+  }
+  const globalModel = typeof state.globalModel === 'string' && state.globalModel ? state.globalModel : null;
+  if (globalModel === null && Object.keys(agents).length === 0) {
+    try { fs.rmSync(AGENTS_OVERRIDES_FILE, { force: true }); } catch { /* já ausente */ }
+    return { ok: true, removed: true };
+  }
+  try {
+    fs.mkdirSync(path.dirname(AGENTS_OVERRIDES_FILE), { recursive: true });
+    fs.writeFileSync(AGENTS_OVERRIDES_FILE, JSON.stringify({ globalModel, agents }, null, 2) + '\n', 'utf8');
+  } catch (err) {
+    return { ok: false, err };
+  }
+  return { ok: true, removed: false };
+}
+
+// ---- md do agente na instância (trava D4 — frontmatter byte-intacto) ----
+
+// Leitura crua de um texto de md de agente; null se ausente/ilegível (sem
+// validação de frontmatter — a chamada decide o que fazer com malformado).
+function readAgentMdAny(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// Normalização do corpo do prompt (§3.3/EB17 — CONGELADO): CRLF -> LF; UM
+// ÚNICO \n no final (prompt sem conteúdo => corpo vazio, SEM \n). O round-
+// trip de prompt legítimo (LF, \n final único) é byte-idêntico (AC-5.10).
+function normalizePromptBody(p) {
+  let s = String(p).replace(/\r\n/g, '\n');
+  s = s.replace(/\n+$/, '');
+  return s ? s + '\n' : '';
+}
+
+// Escrita do md do agente (4b — §3.3): frontmatter VERBATIM (frontmatterRaw
+// de agent-defs — byte a byte, inclui \r de CRLF; NUNCA re-serializa YAML;
+// protege permissions multi-line — D4) + corpo normalizado.
+//  mode 'prompt'  => substitui o corpo; fonte de frontmatter: [alvo da
+//                    instância — preserva edições manuais legítimas,
+//                    config-site\, defsDir() resolvido]. Alvo ausente =>
+//                    mkdir recursivo (precedente settings) + seeding pela
+//                    mesma cadeia (§2.3 — o id já passou pela whitelist
+//                    scanDefs, então a cadeia SEMPRE tem fonte legível).
+//  mode 'restore' => cópia INTEGRAL (byte a byte) da 1ª fonte legível
+//                    [config-site\, defsDir()] — DELETE (§2.4) e prompt:null
+//                    (§2.3): devolve frontmatter+corpo ao estado
+//                    versionado. O alvo sujo fica DE FORA da cadeia de
+//                    restore (o estado versionado É a cópia limpa); G3
+//                    transitório = defsDir() resolve o que existir.
+// Falha => { ok:false, err } (tmp removido; original preservado) — o
+// chamador mapeia p/ 500 com o literal cabível (PUT md => "aplicar o prompt
+// do agente"; DELETE => "gravar a configuração"); data\ já gravado
+// permanece (retry idempotente; sem rollback — padrão settings :1875-1883).
+function applyAgentMdFile(id, mode, promptText) {
+  const target = path.join(instanceConfigDir(), 'agents', id + '.md');
+  const csText = readAgentMdAny(path.join(ROOT, 'config-site', 'agents', id + '.md'));
+  let defsText = null;
+  try { defsText = readAgentRaw(id); } catch { defsText = null; }
+  const sources = mode === 'restore' ? [csText, defsText] : [readAgentMdAny(target), csText, defsText];
+  let content;
+  if (mode === 'restore') {
+    content = sources.find((t) => t !== null && t !== undefined);
+    if (content === undefined) return { ok: false, err: new Error('fonte de restauração indisponível') };
+  } else {
+    let fmRaw = null;
+    for (const t of sources) {
+      if (t === null || t === undefined) continue;
+      let raw;
+      try { raw = frontmatterRaw(t); } catch { raw = null; }
+      if (raw) { fmRaw = raw.fmRaw; break; }
+    }
+    if (fmRaw === null) return { ok: false, err: new Error('frontmatter de origem indisponível') };
+    content = fmRaw + '\n' + normalizePromptBody(promptText);
+  }
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = target + '.tmp';
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, target); // troca sobre o alvo (precedente writeConfigSafely)
+  } catch (err) {
+    try { fs.rmSync(target + '.tmp', { force: true }); } catch { /* nada a limpar */ }
+    return { ok: false, err };
+  }
+  return { ok: true };
+}
+
+// ---- rotas novas: GET|PUT /api/settings/agents + DELETE .../<agent_id> ----
+
+// GET /api/settings/agents (§2.1) — read-only, SEM lock. 200 {agents:[...]}
+// com os itens alfabéticos (fonte scanDefs() — sem hardcode; scanDefs já
+// filtra .md malformado/ilegível em silêncio — agente AUSENTE é o contrato).
+// model EFETIVO = agent.<agent_id>.model do config resolvido via
+// opencodeConfigFile() (MESMA resolução do GET /api/model-config —
+// string|null); overridden = boolean (qualquer override local em data\ —
+// model e/ou prompt); permissions = linhas VERBATIM do bloco (ausente =>
+// []); prompt = corpo EFETIVO verbatim (override de data\ tem precedência
+// sobre o md da instância — EB6); modelInFrontmatter = D1-A (chave top-level
+// model: no cabeçalho => aviso EXPLÍCITO na UI). Erros: config
+// ilegível/malformado => 500 MESMO literal do GET atual (cfg.error). A
+// lista de modelos e o globalModel NÃO são duplicados aqui (fonte única:
+// GET /api/model-config — §2.2).
+function buildAgentsList() {
+  const cfg = readOpenCodeConfig();
+  if (cfg.error) return { status: 500, body: { error: cfg.error } };
+  let defs = [];
+  try {
+    defs = scanDefs();
+  } catch {
+    defs = []; // defensivo — scanDefs nunca lança
+  }
+  const agentSection =
+    cfg.json.agent && typeof cfg.json.agent === 'object' && !Array.isArray(cfg.json.agent) ? cfg.json.agent : {};
+  const ov = loadAgentOverrides();
+  const agents = [];
+  for (const d of defs) {
+    let detail = null;
+    try {
+      detail = readAgentFile(d.id);
+    } catch {
+      detail = null;
+    }
+    if (!detail) continue; // ilegível/malformado entre scanDefs e aqui — silêncio (EB2)
+    const a = agentSection[d.id];
+    const ovr = ov.agents[d.id] || {};
+    agents.push({
+      id: d.id,
+      name: nameFor(d.id),
+      model: a && typeof a === 'object' && typeof a.model === 'string' ? a.model : null,
+      overridden: ovr.model !== undefined || ovr.prompt !== undefined,
+      description: d.description || '',
+      mode: d.mode || '',
+      color: d.color || '',
+      permissions: Array.isArray(detail.permissions) ? detail.permissions : [],
+      prompt: ovr.prompt !== undefined ? ovr.prompt : detail.prompt,
+      modelInFrontmatter: !!detail.modelInFrontmatter,
+    });
+  }
+  return { status: 200, body: { agents } };
+}
+
+// PUT /api/settings/agents (§2.3/§3.5 — ordem CONGELADA): lock (antes do
+// primeiro await) -> readBody (yield setImmediate — mesmo raciocínio do
+// settingsObsidianPut: alcançabilidade determinística do 409) -> FASE A
+// estrutural (tipos dos campos conhecidos; chaves desconhecidas IGNORADAS —
+// leniente) -> FASE B por id ALFABÉTICO (id -> model do id; model global por
+// último; whitelist preguiçosa — limpar/clear não depende da lista) ->
+// (3) data\ (persistence-first) -> (4a) jsonc (merge cirúrgico estendido;
+// globalModel só quando o patch tocou; pulado quando nenhuma ação toca o
+// jsonc) -> (4b) md (prompt por agente; frontmatter VERBATIM; prompt:null
+// restaura o estado versionado; alvo ausente => nada a limpar) -> 200
+// {ok:true, note}. Sem ação efetiva (nenhum campo enviado) => 200 {ok:true}
+// SEM note e SEM tocar arquivo (precedente modelConfigPut). 500 mapping:
+// data\/jsonc => literal "gravar a configuração"; md (e só md) => "aplicar o
+// prompt do agente" (data\ já gravado PERMANECE — retry idempotente; sem
+// rollback automático — padrão settings).
+async function agentsSettingsPut(req) {
+  if (configWriteLock) {
+    return { status: 409, body: { error: 'operação de configuração em andamento — aguarde' } };
+  }
+  configWriteLock = true; // lock da operação inteira (validação + escrita — §3)
+  try {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return { status: 400, body: { error: err.message } }; // JSON inválido/payload muito grande
+    }
+    // Ceder o event loop UMA vez com o lock já adquirido (precedente
+    // settingsObsidianPut — PUT concorrente alcanza a checagem do lock).
+    await new Promise((r) => setImmediate(r));
+    // ---- FASE A: estrutural (tudo-ou-nada; literais CONGELADOS) ----
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { status: 400, body: { error: AGENTS_BODY_INVALID } };
+    }
+    const hasGlobal = body.globalModel !== undefined;
+    if (hasGlobal && body.globalModel !== null && typeof body.globalModel !== 'string') {
+      return { status: 400, body: { error: AGENTS_BODY_INVALID } };
+    }
+    const hasAgents = body.agents !== undefined;
+    if (hasAgents && (!body.agents || typeof body.agents !== 'object' || Array.isArray(body.agents))) {
+      return { status: 400, body: { error: AGENTS_BODY_INVALID } };
+    }
+    // Entradas canônicas { id, model?, prompt? } — tipos dos campos
+    // conhecidos rejeitados; chaves desconhecadas ignoradas (leniente).
+    const entries = [];
+    if (hasAgents) {
+      for (const [id, pe] of Object.entries(body.agents)) {
+        if (!pe || typeof pe !== 'object' || Array.isArray(pe)) {
+          return { status: 400, body: { error: AGENTS_BODY_INVALID } };
+        }
+        if (pe.model !== undefined && pe.model !== null && typeof pe.model !== 'string') {
+          return { status: 400, body: { error: AGENTS_BODY_INVALID } };
+        }
+        if (pe.prompt !== undefined) {
+          if (pe.prompt !== null && typeof pe.prompt !== 'string') {
+            return { status: 400, body: { error: AGENTS_BODY_INVALID } };
+          }
+          if (typeof pe.prompt === 'string' && pe.prompt.length > PROMPT_MAX_CHARS) {
+            return { status: 400, body: { error: AGENTS_PROMPT_INVALID } };
+          }
+        }
+        entries.push({ id, model: pe.model, prompt: pe.prompt });
+      }
+    }
+    entries.sort((a, b) => a.id.localeCompare(b.id)); // ordem determinística (§3/EB11)
+    // No-op estrutural: nenhum campo com ação => 200 SEM note e SEM tocar
+    // arquivo (precedente modelConfigPut "nada a fazer"; §2.3).
+    const hasAction = hasGlobal || entries.some((e) => e.model !== undefined || e.prompt !== undefined);
+    if (!hasAction) return { status: 200, body: { ok: true } };
+    // ---- FASE B: semântica por id ALFABÉTICO (id -> model; depois global) ----
+    let defs = [];
+    try {
+      defs = scanDefs();
+    } catch {
+      defs = [];
+    }
+    const knownIds = new Set(defs.map((d) => d.id));
+    let whitelist = null;
+    let whitelistLoaded = false;
+    const checkModel = async (value) => {
+      if (value === null || value === undefined) return null; // limpar/intocado não depende da lista
+      if (typeof value !== 'string' || !MODEL_ID_RE.test(value)) {
+        return { status: 400, body: { error: `modelo indisponível: ${value}` } }; // C18: o MODELO, não o id
+      }
+      if (!whitelistLoaded) {
+        const list = await listOpenCodeModels(false);
+        whitelist = Array.isArray(list.items) ? list.items : null;
+        whitelistLoaded = true;
+      }
+      if (whitelist === null) {
+        return { status: 503, body: { error: 'lista de modelos indisponível — tente novamente.' } };
+      }
+      if (!whitelist.includes(value)) {
+        return { status: 400, body: { error: `modelo indisponível: ${value}` } };
+      }
+      return null;
+    };
+    for (const e of entries) {
+      if (!knownIds.has(e.id)) return { status: 400, body: { error: `agente desconhecido: ${e.id}` } };
+      const bad = await checkModel(e.model); // prompt não toca whitelist (só teto de tamanho — fase A)
+      if (bad) return bad;
+    }
+    if (hasGlobal) {
+      const bad = await checkModel(body.globalModel);
+      if (bad) return bad;
+    }
+    // ---- (3) data\agent-overrides.json — persistence-first (§3.5) ----
+    const ovPatch = { globalModel: hasGlobal ? body.globalModel : undefined, agents: {} };
+    for (const e of entries) {
+      if (e.model === undefined && e.prompt === undefined) continue; // entrada sem ação — ignorada
+      ovPatch.agents[e.id] = {
+        model: e.model,
+        // prompt NORMALIZADO na origem (§3.3/EB17 — CRLF->LF + \n único final):
+        // data\ e md recebem o MESMO corpo => GET reflete o corpo efetivo e o
+        // round-trip de prompt legítimo é byte-idêntico (AC-5.10). null (limpar)
+        // e undefined (intocado) passam intactos.
+        prompt: typeof e.prompt === 'string' ? normalizePromptBody(e.prompt) : e.prompt,
+      };
+    }
+    const savedOv = saveAgentOverrides(mergeAgentOverridesPatch(loadAgentOverrides(), ovPatch));
+    if (!savedOv.ok) return modelConfigWriteErr(savedOv.err);
+    // ---- (4a) jsonc da instância — merge cirúrgico estendido ----
+    const jsoncEntries = entries.filter((e) => e.model !== undefined).map((e) => ({ id: e.id, value: e.model }));
+    if (jsoncEntries.length || hasGlobal) {
+      const cfg = readOpenCodeConfig();
+      if (cfg.error) return modelConfigWriteErr(new Error(cfg.error));
+      const wr = writeConfigSafely(cfg.file, cfg.json, jsoncEntries, hasGlobal ? body.globalModel : undefined);
+      if (wr.status !== 200) return wr; // 500 já mapeado dentro (literal congelado)
+    }
+    // ---- (4b) md do agente — SOMENTE corpo (frontmatter VERBATIM — D4) ----
+    for (const e of entries) {
+      if (e.prompt === undefined) continue; // prompt ausente não toca o md
+      const mdRes = e.prompt === null
+        ? applyAgentMdFile(e.id, 'restore') // limpar corpo => restaura o estado versionado
+        : applyAgentMdFile(e.id, 'prompt', e.prompt);
+      if (!mdRes.ok) {
+        return { status: 500, body: { error: `não foi possível aplicar o prompt do agente: ${modelShortReason(mdRes.err)}` } };
+      }
+    }
+    return { status: 200, body: { ok: true, note: AGENTS_SAVE_NOTE } }; // SEM echo — FE refaz GET
+  } finally {
+    configWriteLock = false;
+  }
+}
+
+// DELETE /api/settings/agents/<agent_id> (§2.4 — ordem CONGELADA): lock ->
+// whitelist scanDefs (inválido => 400 `agente desconhecido: <id>` — o
+// segmento NUNCA compõe caminho; só ids da whitelist chegam ao path.join) ->
+// (1) data\ (remove as duas chaves do id + auto-limpeza; arquivo removido se
+// ficar no-op) -> (2) restaura o md da instância a partir da cópia limpa
+// config-site\agents\<agent_id>.md (frontmatter+corpo byte-a-byte ao estado
+// versionado; G3 fallback = resolução defsDir(); alvo ausente => nada a
+// restaurar — skip) -> (3) merge cirúrgico remove agent.<agent_id>.model do
+// jsonc SOMENTE se existir (objeto/container vazios removidos — lógica
+// writeConfigSafely; globalModel NÃO tocado) -> 200 {ok:true} SEM echo e SEM
+// note. Sem override => 200 idempotente (as 3 etapas rodam sempre; cada uma
+// é no-op quando não há o que fazer). Falhas de escrita => 500 literal
+// "gravar a configuração" (data\ pode já ter gravado — retry idempotente;
+// sem rollback automático).
+async function agentsSettingsDelete(agentId) {
+  if (configWriteLock) {
+    return { status: 409, body: { error: 'operação de configuração em andamento — aguarde' } };
+  }
+  configWriteLock = true;
+  try {
+    let defs = [];
+    try {
+      defs = scanDefs();
+    } catch {
+      defs = [];
+    }
+    const knownIds = new Set(defs.map((d) => d.id));
+    if (!knownIds.has(agentId)) return { status: 400, body: { error: `agente desconhecido: ${agentId}` } };
+    // (1) data\ — remove model+prompt do id (auto-limpeza; arquivo removido
+    // se o estado ficar no-op).
+    const savedOv = saveAgentOverrides(
+      mergeAgentOverridesPatch(loadAgentOverrides(), { agents: { [agentId]: { model: null, prompt: null } } })
+    );
+    if (!savedOv.ok) return modelConfigWriteErr(savedOv.err);
+    // (2) md da instância — restaura o estado versionado (alvo ausente => skip).
+    const target = path.join(instanceConfigDir(), 'agents', agentId + '.md');
+    if (fs.existsSync(target)) {
+      const mdRes = applyAgentMdFile(agentId, 'restore');
+      if (!mdRes.ok) return modelConfigWriteErr(mdRes.err);
+    }
+    // (3) jsonc — remove agent.<agent_id>.model SOMENTE se existir.
+    const cfg = readOpenCodeConfig();
+    if (cfg.error) return modelConfigWriteErr(new Error(cfg.error));
+    const a =
+      cfg.json.agent && typeof cfg.json.agent === 'object' && !Array.isArray(cfg.json.agent)
+        ? cfg.json.agent[agentId]
+        : undefined;
+    if (a && typeof a === 'object' && !Array.isArray(a) && Object.prototype.hasOwnProperty.call(a, 'model')) {
+      const wr = writeConfigSafely(cfg.file, cfg.json, [{ id: agentId, value: null }]); // globalModel intocado
+      if (wr.status !== 200) return wr;
+    }
+    return { status: 200, body: { ok: true } }; // SEM echo — FE refaz GET
+  } finally {
+    configWriteLock = false;
+  }
+}
 
 // ---------- configurações do site (demanda config-obsidian) ----------
 // Configuração de Obsidian/Memória durável da INSTÂNCIA do site: persistência
@@ -1893,6 +2391,10 @@ async function settingsObsidianPut(req) {
 //   GET  /api/settings                -> settingsGet
 //   POST /api/settings/obsidian/test  -> settingsObsidianTest
 //   PUT  /api/settings/obsidian       -> settingsObsidianPut
+//   GET|PUT /api/settings/agents      -> buildAgentsList | agentsSettingsPut
+//   DELETE /api/settings/agents/<id>  -> agentsSettingsDelete (id = segmento
+//     cru — fora da whitelist scanDefs => 400; nunca compõe caminho)
+//   partes >= 5 (travessias com / literal) => 404 do rodapé.
 // Padrões do repo: 405 'método não permitido'; 404 'rota não encontrada';
 // 400 via readBody ('JSON inválido'/'payload muito grande'). SEM 503.
 async function handleSettingsApi(req, res, parts) {
@@ -1915,6 +2417,16 @@ async function handleSettingsApi(req, res, parts) {
       return sendJson(res, 400, { error: err.message });
     }
     const r = settingsObsidianTest(body);
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 3 && parts[2] === 'agents') { // GET|PUT /api/settings/agents
+    if (req.method !== 'GET' && req.method !== 'PUT') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = req.method === 'GET' ? buildAgentsList() : await agentsSettingsPut(req);
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 4 && parts[2] === 'agents') { // DELETE /api/settings/agents/<agent_id>
+    if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = await agentsSettingsDelete(parts[3]); // segmento cru — whitelist decide
     return sendJson(res, r.status, r.body);
   }
   return sendJson(res, 404, { error: 'rota não encontrada' });
@@ -3732,6 +4244,9 @@ server.listen(PORT, () => {
   console.log(`[model] probe=${MODEL_API_BASE} porta=${MODEL_PORT || '(sem porta)'} start=${MODEL_START_CMD ? 'override (MODEL_START_CMD)' : 'default (python em ' + MODEL_DIR + ')'}`);
   // Log do modo de configuração (demanda agent-model-config) — informativo.
   console.log(`[model-config] arquivo=${opencodeConfigFile()} listagem="${String(process.env.OPENCODE_MODELS_CMD || '').trim() || 'cmd /c opencode models'}"`);
+  // Log de Configurações -> Agentes (demanda config-agentes-modelos) — informativo; só
+  // o CAMINHO do arquivo de overrides (nunca conteúdo — AC-23).
+  console.log(`[settings-agents] arquivo=${AGENTS_OVERRIDES_FILE}`);
   // Log das configurações do site (demanda config-obsidian) — informativo; só
   // CAMINHOS (jamais conteúdo/segredos — AC-23).
   console.log(`[settings] arquivo=${SETTINGS_FILE} instance=${instanceDir()} config=${instanceConfigDir()}`);

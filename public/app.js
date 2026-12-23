@@ -1027,687 +1027,28 @@ function modelClosePopover() {
 modelRenderChip('verificando');
 modelPollImmediate();
 
-// ==================== Modo de configuração dos modelos (demanda agent_model_config — Feature B) ====================
-// Entrada `#btn-model-config` (⚙️ Modelos, imediatamente depois do chip Qwen4 —
-// §3.2) abre um painel build-on-open / remove-on-close (lição F1) ancorado
-// ABAIXO da entrada, com o MESMO algoritmo de clamp/inversão do popover de
-// desligar (§3.3). Linhas de agente com <select> nativo: 1ª option
-// `(padrão — <globalModel>)` (selecionar = limpar override), optgroups por
-// provider com `basalt (local)` primeiro (§3.3). Staging local + UMA escrita
-// no "Salvar" (D5a/§4.4): PUT só com as entradas staged (contrato §3 — "FE
-// envia SOMENTE os staged; BE aceita subconjunto"); 200 {ok:true} SEM echo
-// ⇒ refaz o GET (§4.3.5/B2). Nada é cacheado no FE: cada abrir refaz o GET
-// (§4.3.7). Textos: §5.2/§5.3 (fonte única — não alterar).
-const MC_TITLE = 'Modelos dos agentes';
-const MC_RESTART_NOTE = '⚠ As alterações só valem após reiniciar o opencode — o site não reinicia o opencode.';
-const MC_STATUS_LOADING = 'Carregando configuração e modelos…';
-const MC_STATUS_SAVING = 'Salvando configuração…';
-const MC_STATUS_SUCCESS = '✓ Configuração salva. Reinicie o opencode para aplicar.';
-const MC_SAVE = 'Salvar';
-const MC_SAVING = 'Salvando…';
-const MC_CANCEL = 'Cancelar';
-const MC_RETRY = 'Tentar de novo';
-const MC_BAR_TEXT = 'Descartar as alterações não salvas?';
-const MC_KEEP = 'Manter';
-const MC_DISCARD = 'Descartar';
-const MC_ERR_LIST_WITH = '⚠ Não foi possível listar os modelos do opencode — ';
-const MC_ERR_LIST_GENERIC = '⚠ Não foi possível listar os modelos do opencode.';
-const MC_ERR_CONFIG_WITH = '⚠ Não foi possível ler a configuração de modelos — ';
-const MC_ERR_CONFIG_GENERIC = '⚠ Não foi possível ler a configuração de modelos.';
-const MC_ERR_SAVE_WITH = '⚠ Falha ao salvar — ';
-const MC_ERR_SAVE_GENERIC = '⚠ Falha ao salvar — tente novamente.';
-const MC_DEFAULT_PREFIX = '(padrão — ';
-// Mesmo shape do BE (server.js MODEL_ID_RE): provider/model em minúsculas.
-const MC_MODEL_ID_RE = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
-const MC_GET_TIMEOUT_MS = 12000; // pior caso BE ~8-10 s (contrato §2) + margem
-const MC_PUT_TIMEOUT_MS = 15000; // §2.2 B2 — o FE espera até ~15 s o PUT
-
-// ---- estado ----
-let mcPanel = null;         // referências do painel aberto, ou null (fechado)
-let mcState = 'carregando'; // carregando | pronto | erro-lista | erro-config
-let mcSaving = false;       // PUT em voo (§4.3.4)
-let mcGetRefresh = false;   // retry da próxima carga usa ?refresh=1 (só erro-lista — contrato §6/D7a)
-let mcGetErrorMessage = ''; // message do BE do estado de erro vigente ('' = genérico)
-let mcGlobalModel = '';     // "model" global do jsonc (compõe a 1ª option)
-let mcRows = [];            // [{ id, select }] na ordem do GET (já alfabética por defIds)
-let mcBaseline = new Map(); // id → valor EFETIVO persistido (null ou id completo)
-let mcStaged = new Map();   // id → seleção atual da UI (local até o "Salvar")
-let mcGetSeq = 0;           // descarta resposta velha de GET (retry/reabertura)
-let mcSaveErrorMessage = null; // save: null sem falha; '' genérica; string = message do BE
-let mcSaveSuccess = false;     // ✓ Configuração salva — até o próximo change/reabertura
-
-const mcEntryBtn = document.getElementById('btn-model-config');
-
-// Nome de exibição/emoji: mesma fonte dos cards (agent-defs.js NAME_OVERRIDES/
-// EMOJIS aplicados pelo BE nos auto-agentes — server.js syncAutoAgents). O
-// match usa `defId` PRIMEIRO: o card auto tem `id` gerado (UUID) e `defId` =
-// id da def; `id` só casa como fallback. Ausente na lista ⇒ prettify do id
-// (mesma regra do nameFor: palavra ≤2 letras só-letras vai para MAIÚSCULA)
-// + 🤖 genérico (defensivo — o contrato garante os 7, mas C32 exige robustez).
-function mcFindAgent(id) {
-  return list.find((a) => a && a.defId === id) || list.find((a) => a && a.id === id) || null;
-}
-function mcNameFor(id) {
-  const a = mcFindAgent(id);
-  if (a && typeof a.name === 'string' && a.name.trim()) return a.name.trim();
-  return String(id)
-    .split(/[-_]/)
-    .filter(Boolean)
-    .map((w) => (/^[a-zA-Z]{1,2}$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
-    .join(' ');
-}
-function mcEmojiFor(id) {
-  const a = mcFindAgent(id);
-  return a && typeof a.emoji === 'string' && a.emoji ? a.emoji : '🤖';
-}
-
-// Validação defensiva do payload (C32 — sem exceção não tratada): qualquer
-// campo fora do shape do contrato ⇒ falha. globalModel ausente/null/vazio ⇒
-// config malformada (a option `(padrão…)` não tem como compor o rótulo — edge
-// documentado no handoff). `model` null/ausente/vazio ⇒ override limpo (null).
-function mcParseConfig(data) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false };
-  const gm = data.globalModel;
-  if (typeof gm !== 'string' || !gm.trim()) return { ok: false };
-  if (!Array.isArray(data.agents)) return { ok: false };
-  const agents = [];
-  for (const a of data.agents) {
-    if (!a || typeof a !== 'object' || Array.isArray(a)) return { ok: false };
-    if (typeof a.id !== 'string' || !a.id) return { ok: false };
-    const m = a.model;
-    if (m !== null && m !== undefined && typeof m !== 'string') return { ok: false };
-    agents.push({ id: a.id, model: typeof m === 'string' && m.trim() ? m.trim() : null });
-  }
-  return { ok: true, globalModel: gm.trim(), agents };
-}
-// Metade "lista": items array de strings no shape do regex ⇒ ok (vazios são
-// descartados item a item — 96 options com um inválido não derrubam o painel,
-// C32); não-array ou sem nenhum válido ⇒ falha (C19 "saída vazia" também é
-// erro); message do BE quando string (§5.3 linha 1), senão genérica (C19).
-function mcParseModels(data) {
-  const models = data && data.models;
-  if (!models || typeof models !== 'object' || Array.isArray(models)) return { ok: false, message: '' };
-  if (Array.isArray(models.items)) {
-    const clean = models.items.filter((x) => typeof x === 'string' && MC_MODEL_ID_RE.test(x.trim()));
-    if (!clean.length) return { ok: false, message: '' };
-    return { ok: true, items: clean };
-  }
-  const err = typeof models.error === 'string' ? modelMsgClean(models.error) : '';
-  return { ok: false, message: err };
-}
-
-// Agrupamento por provider (§3.3): `basalt (local)` PRIMEIRO, demais em ordem
-// alfabética; dentro do grupo, a ordem da CLI. Label da option = segmento após
-// a barra; value = id completo.
-function mcBuildGroups(items) {
-  const byProvider = new Map();
-  for (const raw of items) {
-    const t = raw.trim();
-    const slash = t.indexOf('/');
-    const provider = t.slice(0, slash);
-    if (!byProvider.has(provider)) byProvider.set(provider, []);
-    byProvider.get(provider).push({ value: t, label: t.slice(slash + 1) });
-  }
-  const providers = Array.from(byProvider.keys()).sort((a, b) => {
-    if (a === 'basalt' && b !== 'basalt') return -1;
-    if (b === 'basalt' && a !== 'basalt') return 1;
-    return a.localeCompare(b);
-  });
-  return providers.map((prov) => ({ label: prov === 'basalt' ? 'basalt (local)' : prov, items: byProvider.get(prov) }));
-}
-
-// Dirty = algum staged ≠ baseline (§4.4.3). O PUT leva SOMENTE as diferenças
-// (contrato §3 "SOMENTE os staged" + C15 "contendo SOMENTE os staged"; BE
-// aceita subconjunto — merge cirúrgico por id). `null` ⇒ limpar override (§3).
-// Guard defensivo: staged vazio (0 mudanças) ⇒ PUT {} evitado no chamador.
-function mcDirty() {
-  for (const entry of mcStaged) {
-    if (entry[1] !== mcBaseline.get(entry[0])) return true;
-  }
-  return false;
-}
-function mcStagedChanges() {
-  const out = {};
-  for (const entry of mcStaged) {
-    if (entry[1] !== mcBaseline.get(entry[0])) {
-      // QA ciclo 1 (C16): a option "(padrão — …)" tem value '' no select; no
-      // corpo do PUT, '' significa LIMPAR override ⇒ converte para null
-      // (contrato §3: null apaga a chave `model` no jsonc). Dirty, baseline e
-      // re-render seguem com '' — a conversão acontece só aqui, na fronteira
-      // de rede (a UI não muda).
-      out[entry[0]] = entry[1] === '' ? null : entry[1];
-    }
-  }
-  return out;
-}
-
-// ---- construção do painel (build-on-open — lição F1) ----
-function mcBuildPanel() {
-  const root = document.createElement('div');
-  root.className = 'hud-popover hud-model-config-panel';
-  root.id = 'hud-model-config-panel'; // mira estática do aria-controls da entry
-  root.setAttribute('role', 'dialog');
-  root.setAttribute('aria-modal', 'false'); // não bloqueia o site (§3.3)
-  root.setAttribute('aria-labelledby', 'mc-panel-title');
-  root.tabIndex = -1; // foco inicial do container (§4.4.1)
-
-  const title = document.createElement('div');
-  title.className = 'hud-popover-title mc-title';
-  title.id = 'mc-panel-title';
-  title.textContent = MC_TITLE; // §5.2
-
-  const note = document.createElement('div');
-  note.className = 'mc-note';
-  note.textContent = MC_RESTART_NOTE; // §5.2 — sempre visível, tom warning
-
-  const body = document.createElement('div');
-  body.className = 'mc-body';
-  const rowsEl = document.createElement('div');
-  rowsEl.className = 'mc-rows';
-  const status = document.createElement('div');
-  status.className = 'mc-status';
-  status.setAttribute('role', 'status'); // §3.3/§4.5 — anúncio polite
-  status.setAttribute('aria-live', 'polite');
-  status.setAttribute('aria-atomic', 'true');
-  const retryWrap = document.createElement('div');
-  retryWrap.className = 'mc-retry-wrap';
-  const retryBtn = document.createElement('button');
-  retryBtn.type = 'button';
-  retryBtn.className = 'hud-popover-btn mc-retry';
-  retryBtn.textContent = MC_RETRY; // §5.2
-  retryWrap.appendChild(retryBtn);
-  retryWrap.hidden = true;
-  body.append(rowsEl, status, retryWrap);
-
-  const footer = document.createElement('div');
-  footer.className = 'hud-popover-actions mc-footer';
-  const cancelBtn = document.createElement('button');
-  cancelBtn.type = 'button';
-  cancelBtn.className = 'hud-popover-btn';
-  cancelBtn.textContent = MC_CANCEL; // §5.2
-  const saveBtn = document.createElement('button');
-  saveBtn.type = 'button';
-  saveBtn.className = 'hud-popover-btn hud-popover-btn-save';
-  saveBtn.textContent = MC_SAVE; // §5.2
-  footer.append(cancelBtn, saveBtn);
-
-  root.append(title, note, body, footer);
-  document.body.appendChild(root); // position:fixed (CSS) — fora do fluxo do chip
-
-  const mc = { root, rowsEl, status, retryWrap, retryBtn, footer, cancelBtn, saveBtn, bar: null };
-  cancelBtn.addEventListener('click', () => mcRequestClose());
-  saveBtn.addEventListener('click', () => mcDoSave());
-  retryBtn.addEventListener('click', () => {
-    // Refaz o GET (§4.3.3): erro-lista força lista fresca (?refresh=1 —
-    // contrato §6/D7a); erro-config refaz simples (a config é o que falhou).
-    mcLoad(mcGetRefresh);
-  });
-  root.addEventListener('keydown', mcOnKeydown); // trap de Tab (C27)
-  return mc;
-}
-
-// ---- render único por estado (§4.3) ----
-function mcRender() {
-  if (!mcPanel) return;
-  const p = mcPanel;
-  const loading = mcState === 'carregando';
-  const erro = mcState === 'erro-lista' || mcState === 'erro-config';
-  const saving = mcSaving;
-  const dirty = mcDirty();
-
-  // Linhas de agente: só em pronto/salvando (§4.3.1 ocultos no carregando;
-  // §4.3.3 sem linhas nos erros — sem lista não há options válidas).
-  p.rowsEl.hidden = loading || erro;
-  for (const row of mcRows) row.select.disabled = saving;
-
-  // Linha de status (role=status polite): texto único do ciclo de vida —
-  // carregando / salvando / sucesso / falha (§3.3, §4.3.4–6, §5.3). Em pronto
-  // fica vazia e oculta (não há texto de "pronto" na §5.2). Texto idêntico
-  // não é reescrito ⇒ não reanuncia (C28).
-  let statusText = '';
-  let pulse = false;
-  if (saving) statusText = MC_STATUS_SAVING;
-  else if (loading) { statusText = MC_STATUS_LOADING; pulse = true; }
-  else if (erro) {
-    statusText = mcState === 'erro-lista'
-      ? (mcGetErrorMessage ? MC_ERR_LIST_WITH + mcGetErrorMessage + '.' : MC_ERR_LIST_GENERIC)
-      : (mcGetErrorMessage ? MC_ERR_CONFIG_WITH + mcGetErrorMessage + '.' : MC_ERR_CONFIG_GENERIC);
-  }
-  else if (mcSaveErrorMessage !== null) {
-    statusText = mcSaveErrorMessage === '' ? MC_ERR_SAVE_GENERIC : MC_ERR_SAVE_WITH + mcSaveErrorMessage + '.';
-  }
-  else if (mcSaveSuccess) statusText = MC_STATUS_SUCCESS; // §4.3.5: ✓ até o próximo change/abrir
-  if (p.status.textContent !== statusText) p.status.textContent = statusText;
-  p.status.hidden = !statusText;
-  p.status.classList.toggle('mc-status-pulse', pulse);
-  // Tom de erro/sucesso na MESMA região role=status (§3.3): classes espelham o
-  // texto vigente — erro ⚠ (--error), sucesso ✓ (--working).
-  p.status.classList.toggle('mc-status-error', erro || mcSaveErrorMessage !== null);
-  p.status.classList.toggle('mc-status-success', mcSaveSuccess && !saving);
-
-  // Retry: visível apenas nos estados de erro (§4.3.3 — corpo = linha ⚠ + botão).
-  p.retryWrap.hidden = !erro;
-
-  // Rodapé: Cancelar habilitado fora de carregando/salvando; Save só com dirty
-  // e sem PUT em voo (C14; §4.3.4 "Salvando…"). Rede de segurança de foco
-  // (§4.5 — o foco nunca cai no body): elementos que o render desabilitou/
-  // escondeu ⇒ volta ao container (root é position:fixed ⇒ offsetParent null,
-  // excluído da checagem).
-  const af = document.activeElement;
-  if (af && af !== p.root && (af === document.body || !document.contains(af) || af.disabled || (p.root.contains(af) && af.offsetParent === null))) {
-    p.root.focus(); // foco no body, elemento detachmentado (rebuild de linhas)
-    // ou desabilitado/escondido pelo render ⇒ volta ao container (§4.5).
-  }
-  p.cancelBtn.disabled = loading || saving;
-  p.saveBtn.disabled = saving || !dirty;
-  p.saveBtn.textContent = saving ? MC_SAVING : MC_SAVE; // §5.2 (em voo: "Salvando…")
-  mcPositionPanel(); // altura muda por estado (linhas/rodapé/barra) — mantém a âncora
-}
-
-// Âncora ABAIXO da entrada, alinhado à esquerda; MESMO algoritmo do popover
-// (§3.3): estourando à direita alinha a borda direita a 8px da viewport; sem
-// espaço abaixo inverte para cima. position:fixed recalculada em scroll/resize
-// enquanto aberto (a entrada acompanha o layout da página).
-function mcPositionPanel() {
-  if (!mcPanel) return;
-  const root = mcPanel.root;
-  root.style.visibility = 'hidden'; // mede sem flash na posição antiga
-  const r = mcEntryBtn.getBoundingClientRect();
-  const w = root.offsetWidth;
-  const h = root.offsetHeight;
-  let left = r.left;
-  if (left + w > window.innerWidth - 8) left = window.innerWidth - 8 - w; // clamp direita
-  left = Math.max(8, left);
-  let top = r.bottom + 6;
-  if (top + h > window.innerHeight - 8) top = r.top - h - 6; // inverte para cima
-  top = Math.max(8, top);
-  root.style.left = left + 'px';
-  root.style.top = top + 'px';
-  root.style.visibility = '';
-}
-
-// ---- trap de Tab (C27): circula DENTRO do painel ----
-// Ciclo literal da spec: selects (habilitados) → Cancelar → Salvar (habilitado)
-// → wrap; Shift+Tab reverso. Sem focáveis (carregando/salvando: ocultos/
-// desabilitados) o Tab mantém o foco no container. Com a barra de descarte
-// visível: selects → Manter → Descartar. O container (tabindex -1) recebe o
-// foco inicial e o de volta após as operações — fora do ciclo. Setas/type-ahead
-// dos <select> são NATIVOS (só Tab é interceptado, §4.5).
-function mcFocusableNodes() {
-  const p = mcPanel;
-  if (!p) return [];
-  if (p.bar) {
-    const nodes = [];
-    if (!p.rowsEl.hidden) for (const row of mcRows) if (!row.select.disabled) nodes.push(row.select);
-    nodes.push(p.bar.keep, p.bar.discard);
-    return nodes;
-  }
-  if (mcState === 'pronto' && !mcSaving) {
-    const nodes = [];
-    for (const row of mcRows) if (!row.select.disabled) nodes.push(row.select);
-    nodes.push(p.cancelBtn); // no estado de erro só Cancelar continua acessível
-    if (!p.saveBtn.disabled) nodes.push(p.saveBtn); // Salvar sai do ciclo quando desabilitado (C14)
-    return nodes;
-  }
-  if (mcState === 'erro-lista' || mcState === 'erro-config') return [p.retryBtn, p.cancelBtn];
-  return []; // carregando / salvando ⇒ Tab mantém o foco no container
-}
-function mcOnKeydown(e) {
-  if (e.key !== 'Tab') return;
-  const nodes = mcFocusableNodes();
-  const idx = nodes.indexOf(document.activeElement);
-  e.preventDefault(); // o foco SEMPRE fica dentro do painel (§4.5)
-  if (idx === -1) { // container/body: entra pelo 1º focável do ciclo
-    if (nodes.length) nodes[0].focus();
-    else mcPanel.root.focus();
-    return;
-  }
-  if (!nodes.length) { mcPanel.root.focus(); return; }
-  const next = e.shiftKey ? (idx - 1 + nodes.length) % nodes.length : (idx + 1) % nodes.length;
-  nodes[next].focus();
-}
-
-// ---- barra de confirmação de descarte (§4.4 — substitui o rodapé) ----
-function mcShowDiscardBar() {
-  const p = mcPanel;
-  if (!p || p.bar) return;
-  const bar = document.createElement('div');
-  bar.className = 'hud-popover-actions mc-bar';
-  const text = document.createElement('span');
-  text.className = 'mc-bar-text';
-  text.textContent = MC_BAR_TEXT; // §5.2 literal
-  const keep = document.createElement('button');
-  keep.type = 'button';
-  keep.className = 'hud-popover-btn';
-  keep.textContent = MC_KEEP; // §5.2
-  const discard = document.createElement('button');
-  discard.type = 'button';
-  discard.className = 'hud-popover-btn hud-popover-btn-danger';
-  discard.textContent = MC_DISCARD; // §5.2
-  keep.addEventListener('click', () => mcKeepChanges());
-  discard.addEventListener('click', () => mcDiscardChanges());
-  bar.append(text, keep, discard);
-  p.root.appendChild(bar);
-  p.bar = { el: bar, keep, discard };
-  p.footer.hidden = true; // a barra SUBSTITUI o rodapé enquanto visível
-  keep.focus(); // foco em "Manter" (default seguro — Enter não descarta)
-}
-function mcHideDiscardBar() {
-  const p = mcPanel;
-  if (!p || !p.bar) return;
-  p.bar.el.remove();
-  p.bar = null;
-  p.footer.hidden = false;
-}
-// "Manter" (§4.5): barra sai, staged é PRESERVADO, foco volta ao container.
-function mcKeepChanges() {
-  if (!mcPanel || !mcPanel.bar) return;
-  mcHideDiscardBar();
-  mcPanel.root.focus();
-}
-// "Descartar" (C21): staging limpo (seleções voltam ao persistido), painel
-// fecha, foco volta à entrada; reabrir mostra os valores salvos (§4.4).
-function mcDiscardChanges() {
-  if (!mcPanel || !mcPanel.bar) return;
-  mcHideDiscardBar();
-  for (const row of mcRows) row.select.value = mcBaseline.get(row.id) === null ? '' : mcBaseline.get(row.id);
-  mcStaged.clear();
-  mcRender(); // Salvar desabilita (limpo) antes do nó sair
-  mcClosePanel(); // foco volta à entrada
-}
-
-// ---- fechar/toggle (§4.4) ----
-// Esc/outside/Cancelar com: PUT em voo ⇒ ignorado (§4.3.4, painel travado);
-// barra visível ⇒ "Manter" (§4.5 — nunca descarta sem clique explícito);
-// staged ≠ persistido ⇒ pede confirmação (barra); limpo ⇒ fecha direto.
-function mcRequestClose() {
-  if (!mcPanel) return;
-  if (mcSaving) return;
-  if (mcPanel.bar) { mcKeepChanges(); return; }
-  if (!mcDirty()) { mcClosePanel(); return; }
-  mcShowDiscardBar();
-}
-
-// Clique fora fecha (§4.4, crit. 10 — padrão do popover, C10): a entrada fica
-// EXCLUÍDA (toggle próprio); `#chip-model` NÃO é excluído: com o painel aberto
-// é "fora" (fecha com regra dirty) e o clique do chip segue a semântica dele.
-function mcPanelOutside(e) {
-  if (!mcPanel) return;
-  if (mcPanel.root.contains(e.target) || mcEntryBtn.contains(e.target)) return;
-  // C10 (ciclo 1): o default do mousedown move o foco (para o body) DEPOIS do
-  // handler; o preventDefault bloqueia isso. O click do alvo externo acontece
-  // normalmente (preventDefault no mousedown não cancela o click).
-  e.preventDefault();
-  mcRequestClose();
-}
-
-function mcOpenPanel() {
-  if (mcPanel) return; // já aberto — toggle tratado pelo clique da entrada
-  // Estado zero por abertura (§4.3.7 — cada abrir refaz o GET; nada de cache):
-  mcState = 'carregando';
-  mcSaving = false;
-  mcGetRefresh = false;
-  mcGetErrorMessage = '';
-  mcGlobalModel = '';
-  mcRows = [];
-  mcBaseline = new Map();
-  mcStaged = new Map();
-  mcGetSeq++;
-  mcPanel = mcBuildPanel();
-  mcPositionPanel();
-  mcRender(); // skeleton 'carregando' (linhas ocultas, status pulsando)
-  document.addEventListener('mousedown', mcPanelOutside);
-  window.addEventListener('resize', mcPositionPanel);
-  window.addEventListener('scroll', mcPositionPanel, true);
-  mcPanel.root.focus(); // §4.4.1: foco inicial no container (tabindex -1)
-  mcEntryBtn.setAttribute('aria-expanded', 'true');
-  mcLoad(false);
-}
-
-function mcClosePanel() {
-  if (!mcPanel) return;
-  document.removeEventListener('mousedown', mcPanelOutside);
-  window.removeEventListener('resize', mcPositionPanel);
-  window.removeEventListener('scroll', mcPositionPanel, true);
-  mcGetSeq++; // GET em voo vira órfão — resposta tardia não toca estado nenhum
-  mcPanel.root.remove(); // F1 (ciclo 1): node SAI DO DOM — nunca 2 nós/ids duplicados
-  mcPanel = null;
-  mcEntryBtn.setAttribute('aria-expanded', 'false');
-  mcEntryBtn.focus(); // por qualquer motivo, o foco volta à entry (§4.4)
-}
-
-// Toggle da entrada: com painel aberto, o clique segue a regra de fechamento
-// (dirty ⇒ barra), limpo ⇒ fecha (C21) — nunca fecha o drawer junto (C22).
-mcEntryBtn.addEventListener('click', () => {
-  if (mcPanel) mcRequestClose();
-  else mcOpenPanel();
-});
-
-// ---- carga (§4.3.1/§4.3.2) ----
-// Um GET ao abrir o painel (sem cache no FE — §4.3.7); retry refaz. Resposta
-// só é aplicada se pertencer à abertura vigente (seq) — fechamento/reabertura
-// descartam resposta órfã. Falha da metade config (ou payload malformado,
-// C32) ⇒ erro-config; falha da metade lista ⇒ erro-lista com a message do BE
-// quando houver (§5.3 linha 1), genérica senão (C19). Rede/timeout sem
-// resposta ⇒ erro-config genérico (não dá para afirmar qual metade falhou).
-function mcLoad(withRefresh) {
-  if (!mcPanel) return;
-  mcSaveErrorMessage = null; // novo ciclo de carga: status de save antigos saem
-  mcSaveSuccess = false;
-  mcState = 'carregando';
-  mcGetErrorMessage = '';
-  mcRender(); // skeleton: linhas ocultas + status "Carregando configuração e modelos…"
-  const seq = mcGetSeq;
-  const url = withRefresh ? '/api/model-config?refresh=1' : '/api/model-config';
-  fetch(url, { signal: AbortSignal.timeout(MC_GET_TIMEOUT_MS) })
-    .then(async (res) => {
-      let data = null;
-      try { data = await res.json(); } catch (e) { data = null; } // corpo inválido ⇒ malformado
-      if (!res.ok) {
-        // 500 com {error} string (§5.3 linha 4) ou sem corpo legível (linha 5).
-        const msg = res.status === 500 && data && typeof data.error === 'string' ? modelMsgClean(data.error) : '';
-        mcShowGetError('config', msg, seq);
-        return;
-      }
-      const cfg = mcParseConfig(data);
-      if (!cfg.ok) { mcShowGetError('config', '', seq); return; }
-      const models = mcParseModels(data);
-      if (!models.ok) { mcShowGetError('lista', models.message, seq); return; }
-      mcApplyLoaded(cfg, models.items, seq);
-    })
-    .catch(() => mcShowGetError('config', '', seq));
-}
-
-// Estado de erro de carga (§4.3.3): corpo = linha ⚠ + "Tentar de novo" (sem
-// linhas de agente). Retry de erro-lista re-busca lista fresca (?refresh=1 —
-// contrato §6/D7a); erro-config refaz simples. Resposta órfã (seq velho /
-// painel fechado) ⇒ no-op.
-function mcShowGetError(half, message, seq) {
-  if (!mcPanel || seq !== mcGetSeq) return;
-  mcGetErrorMessage = message || '';
-  mcGetRefresh = half === 'lista';
-  mcState = half === 'lista' ? 'erro-lista' : 'erro-config';
-  mcRows = [];
-  mcSaveErrorMessage = null;
-  mcSaveSuccess = false;
-  mcRender();
-}
-
-// Sucesso da carga (§4.3.2): preenche as linhas NA ORDEM DO GET (o BE já
-// entrega alfabética por defIds — sem reordenação no cliente) e congela o
-// baseline. 1ª option `(padrão — <globalModel>)` (value '' = limpar override);
-// optgroups `basalt (local)` primeiro, demais alfabéticas (§3.3). Valor
-// persistido fora da lista vigente ⇒ degrada para a 1ª option e o baseline
-// acompanha: nada fica phantom-dirty e o PUT cirúrgico não toca o que o
-// usuário não mexeu (edge documentado no handoff).
-function mcApplyLoaded(cfg, items, seq) {
-  if (!mcPanel || seq !== mcGetSeq) return; // resposta órfã
-  mcGlobalModel = cfg.globalModel;
-  const groups = mcBuildGroups(items);
-  const values = new Set(items.map((x) => x.trim()));
-  mcRows = [];
-  mcBaseline.clear();
-  mcStaged.clear();
-  const frag = document.createDocumentFragment();
-  for (const agent of cfg.agents) {
-    const row = document.createElement('label');
-    row.className = 'mc-row';
-    row.setAttribute('for', 'mc-sel-' + agent.id);
-    const select = document.createElement('select');
-    select.className = 'mc-select';
-    select.id = 'mc-sel-' + agent.id;
-    const def = document.createElement('option');
-    def.value = '';
-    def.textContent = MC_DEFAULT_PREFIX + cfg.globalModel + ')'; // ex.: "(padrão — basalt/qwen4)"
-    select.appendChild(def);
-    for (const g of groups) {
-      const og = document.createElement('optgroup');
-      og.label = g.label;
-      for (const it of g.items) {
-        const opt = document.createElement('option');
-        opt.value = it.value; // id completo 'provider/model'
-        opt.textContent = it.label; // só o segmento após a barra
-        og.appendChild(opt);
-      }
-      select.appendChild(og);
-    }
-    const base = agent.model !== null && values.has(agent.model) ? agent.model : '';
-    select.value = base;
-    select.addEventListener('change', () => mcOnSelectChange(agent.id, select.value));
-    const label = document.createElement('span');
-    label.className = 'mc-row-label';
-    label.textContent = mcEmojiFor(agent.id) + ' ' + mcNameFor(agent.id); // mesmo nome/emoji do card (§3.3)
-    row.append(label, select);
-    frag.appendChild(row);
-    mcRows.push({ id: agent.id, select });
-    mcBaseline.set(agent.id, base); // persistido efetivo (o que está EXIBIDO)
-    mcStaged.set(agent.id, base);
-  }
-  mcPanel.rowsEl.replaceChildren(frag); // substitui linhas sem innerHTML
-  mcState = 'pronto';
-  mcRender(); // selects habilitados; "Salvar" desabilitado enquanto limpo (C14)
-}
-
-// change no <select> = staging LOCAL (§4.4): nada sai para o servidor antes
-// do "Salvar"; "Salvar" habilita na primeira diferença (C14). Status de
-// sucesso/erro do save anterior sai (novo ciclo do usuário).
-function mcOnSelectChange(id, value) {
-  mcStaged.set(id, value);
-  mcSaveErrorMessage = null;
-  mcSaveSuccess = false;
-  mcRender();
-}
-
-// ---- "Salvar" (§4.3.4–6) ----
-// UM PUT no envelope { agents: {...} } (contrato §3 — corpo flat recebe 400
-// "corpo inválido"; QA ciclo 1/C15) com SOMENTE as entradas staged ("FE envia
-// SOMENTE os staged; BE aceita subconjunto", merge cirúrgico por id no jsonc).
-// O value '' da option "(padrão)" já chega convertido para null (C16). 200
-// {ok:true} SEM echo ⇒ refaz o GET silenciosamente para re-renderizar o
-// estado persistido (§4.3.5/B2). Falha ⇒ staged PRESERVADO (§4.3.6).
-function mcDoSave() {
-  if (!mcPanel || mcSaving) return; // PUT em voo ⇒ ignora (§4.3.4)
-  const changes = mcStagedChanges();
-  if (Object.keys(changes).length === 0) return; // guard: limpo ⇒ nunca escreve (C14)
-  mcSaving = true;
-  mcSaveErrorMessage = null;
-  mcSaveSuccess = false;
-  // O foco estava em "Salvar"/selects que agora desabilitam — move para o
-  // container ANTES do render (§4.5: o foco nunca cai no body).
-  mcPanel.root.focus();
-  mcRender(); // "Salvando configuração…" + "Salvar"="Salvando…", tudo travado
-  const seq = mcGetSeq;
-  fetch('/api/model-config', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    // QA ciclo 1 (C15): envelope { agents: {...} } exigido pelo contrato §3
-    // (BE rejeita corpo flat com 400). Dentro de `agents`, SOMENTE os staged.
-    body: JSON.stringify({ agents: changes }), // ex.: {"agents":{"tech-lead":"basalt/qwen4","qa":null}}
-    signal: AbortSignal.timeout(MC_PUT_TIMEOUT_MS),
-  })
-    .then(async (res) => {
-      let data = null;
-      try { data = await res.json(); } catch (e) { data = null; }
-      return { res, data };
-    })
-    .then(({ res, data }) => {
-      if (!mcPanel || seq !== mcGetSeq) return; // órfã (fechar durante save é ignorado — defensivo)
-      if (res.ok) {
-        // Sucesso (§4.3.5): status ✓ (mcSaveSuccess) enquanto o refetch
-        // silencioso re-renderiza o estado persistido nos selects. Estado
-        // OTIMISTA: baseline adota o que foi salvo (UI converge aos valores
-        // enviados, sem dirty); o refetch confirma/sobrescreve com o
-        // persistido real — se falhar, a UI fica coerente com o que o BE
-        // gravou (handoff item 12).
-        mcSaving = false;
-        mcSaveSuccess = true;
-        mcBaseline = new Map(mcStaged);
-        mcRender();
-        mcSilentRefresh(seq);
-        return;
-      }
-      // Falha (§4.3.6): staged preservado, selects/"Salvar" reabilitados
-      // (ainda dirty). 4xx/5xx com {error} string ⇒ message (§5.3 linha 6);
-      // corpo ilegível/malformado ⇒ genérica.
-      mcSaveError(data && typeof data.error === 'string' ? modelMsgClean(data.error) : '');
-    })
-    .catch(() => mcSaveError('')); // rede/timeout ⇒ "tente novamente" (C23)
-}
-
-// Falha ao salvar (§4.3.6/C23): painel volta ao estado operativo com status ⚠
-// (message '' ⇒ genérica — rede/timeout/corpo sem message; string ⇒ com
-// message). Staged PRESERVADO — "Salvar" segue habilitado (dirty).
-function mcSaveError(message) {
-  if (!mcPanel) return;
-  mcSaving = false;
-  mcSaveErrorMessage = message || '';
-  mcSaveSuccess = false;
-  mcRender();
-}
-
-// Refetch silencioso pós-PUT (§4.3.5/B2 — 200 sem echo): re-renderiza os
-// selects com o estado persistido devolvido pelo BE. NÃO toca o status ✓
-// (mcSaveSuccess segue) e não marca dirty (baseline/staged vêm juntos da
-// resposta). Se o usuário já avançou (dirty na chegada) ⇒ aplica-pular — não
-// sobrescreve mudança local nova. Falha: mantém o que há (painel funcional;
-// o próximo abrir recarrega) — erro silencioso por decisão de UX (§4.3.5).
-function mcSilentRefresh(seq) {
-  fetch('/api/model-config', { signal: AbortSignal.timeout(MC_GET_TIMEOUT_MS) })
-    .then(async (res) => {
-      if (!res.ok) return null;
-      try { return await res.json(); } catch (e) { return null; }
-    })
-    .then((data) => {
-      if (!mcPanel || seq !== mcGetSeq || mcDirty()) return; // órfã ou usuário avançou
-      const cfg = mcParseConfig(data);
-      const models = cfg.ok ? mcParseModels(data) : { ok: false };
-      if (!cfg.ok || !models.ok) return; // falha silenciosa: mantém o último estado conhecido
-      mcApplyLoaded(cfg, models.items, seq);
-    })
-    .catch(() => {}); // rede na ressincronização ⇒ estado atual continua valendo
-}
-
-// ==================== Configurações do site (demanda config-obsidian — Entrega 1) ====================
-// Entrada `#btn-config` (🛠️ Configurações, imediatamente depois do chip "⚙️
-// Modelos" — §3.7.1 do handoff produto) abre painel build-on-open / remove-on-close
-// (lição F1), com o MESMO algoritmo de clamp/inversão do painel de modelos
-// (precedente §4.4). Navegação interna: Obsidian/Memória ativa (única funcional
-// nesta entrega) + Agentes/Provedores como placeholders discretos "em breve"
-// (disabled — sem controles funcionais falsos, sem dados fake — AC-4.5). Seção
-// Obsidian: badge de escopo SEMPRE visível (§3.7.3/AC-4.1 — literal, nunca
-// sugere o OpenCode principal/global) + nota curta (§3.7.4/AC-4.6); form de 4
-// campos pré-preenchido via GET /api/settings (§2.1 — fonte única = servidor;
-// ZERO cache/localStorage no FE; defaults como placeholder; default vaultPath
-// "" — D3). "Testar caminho" = POST /api/settings/obsidian/test com os valores
+// ==================== Configurações do site (demandas config-obsidian + config-agentes-modelos) ====================
+// Entrada `#btn-config` (🛠️ Configurações) abre painel build-on-open / remove-
+// on-close (lição F1), com o MESMO algoritmo de clamp/inversão do popover de
+// desligar do chip Qwen4 (precedente). Navegação interna (§3.7.2/AC-1.3):
+// Obsidian/Memória e Agentes são seções FUNCIONAIS (botões com aria-current,
+// troca via cfgSwitchSection); Provedores permanece placeholder "em breve"
+// (disabled — sem controles funcionais falsos). Seção Obsidian: badge de
+// escopo SEMPRE visível (§3.7.3/AC-4.1 — literal, nunca sugere o OpenCode
+// principal/global) + nota curta (§3.7.4/AC-4.6); form de 4 campos pré-
+// preenchido via GET /api/settings (§2.1 — fonte única = servidor; ZERO
+// cache/localStorage no FE; defaults como placeholder; default vaultPath ""
+// — D3). "Testar caminho" = POST /api/settings/obsidian/test com os valores
 // ATUAIS do form (não exige save — §3.7.6); feedback POR ITEM com status+reason
 // do BE (§2.2 — o FE NÃO inventa mensagem própria). "Salvar" = PUT
 // /api/settings/obsidian único (flat, 4 campos obrigatórios — §2.3/§3.7.7):
 // loading + bloqueio de duplo clique (backstop: 409 do BE); 200 ⇒ refaz GET +
-// exibe o `note` recebido (D2); 4xx/5xx ⇒ linha inline no padrão MC_ERR_*.
+// exibe o `note` recebido (D2); 4xx/5xx ⇒ linha inline com o texto do BE.
 // GET falho ⇒ campos vazios + mensagem discreta (a tela nunca quebra —
 // §3.7.8). Sem guard 503 de serve (settings é file-based — funciona com serve
-// :4096 fora). FE implementado contra o contrato congelado v1.0 (a integração
-// real é responsabilidade do QA).
+// :4096 fora). A seção Agentes (Entrega 2 — contrato v2.0 §7) tem implementação
+// própria no bloco "Seção Agentes" abaixo. FE implementado contra o contrato
+// congelado (a integração real é responsabilidade do QA).
 const CFG_TITLE = 'Configurações';
 const CFG_NAV_OBSIDIAN = 'Obsidian / Memória';
 const CFG_NAV_AGENTS = 'Agentes';
@@ -1723,13 +1064,13 @@ const CFG_SAVE = 'Salvar';
 const CFG_SAVING = 'Salvando…';
 const CFG_CLOSE = 'Fechar';
 const CFG_TEST = 'Testar caminho';
-const CFG_ERR_LOAD_GENERIC = '⚠ Não foi possível ler as configurações.'; // padrão MC_ERR_CONFIG_GENERIC
-const CFG_ERR_SAVE_WITH = '⚠ Falha ao salvar — '; // padrão MC_ERR_SAVE_WITH
+const CFG_ERR_LOAD_GENERIC = '⚠ Não foi possível ler as configurações.';
+const CFG_ERR_SAVE_WITH = '⚠ Falha ao salvar — ';
 const CFG_ERR_SAVE_GENERIC = '⚠ Falha ao salvar — tente novamente.';
 const CFG_ERR_TEST_WITH = '⚠ Falha ao testar — ';
 const CFG_ERR_TEST_GENERIC = '⚠ Falha ao testar — tente novamente.';
 const CFG_SUCCESS_PREFIX = '✓ '; // decoração de tom antes do `note` do BE (D2)
-// Timeouts: file-based e rápidos (contrato §2); PUT com folga maior (precedente MC).
+// Timeouts: file-based e rápidos (contrato §2); PUT com folga maior.
 const CFG_GET_TIMEOUT_MS = 12000;
 const CFG_TEST_TIMEOUT_MS = 12000;
 const CFG_PUT_TIMEOUT_MS = 15000;
@@ -1764,6 +1105,7 @@ let cfgSaveErrorMessage = null;  // save: null sem falha; '' genérica; string =
 let cfgSaveNote = '';            // `note` do 200 do PUT (D2) — até o próximo input/ação
 let cfgTestError = null;         // test: null sem falha; '' genérica; string = texto do BE
 let cfgSentValues = null;        // valores enviados no último PUT (guarda do refetch silencioso)
+let cfgSection = 'obsidian';     // seção ativa do painel: 'obsidian' | 'agentes' (zera por abertura)
 
 const cfgEntryBtn = document.getElementById('btn-config');
 
@@ -1773,7 +1115,7 @@ function cfgBuildPanel() {
   root.className = 'hud-popover hud-config-panel';
   root.id = 'hud-config-panel'; // mira estática do aria-controls da entry
   root.setAttribute('role', 'dialog');
-  root.setAttribute('aria-modal', 'false'); // não bloqueia o site (precedente painel MC)
+  root.setAttribute('aria-modal', 'false'); // não bloqueia o site (precedente popover Qwen4)
   root.setAttribute('aria-labelledby', 'cfg-panel-title');
   root.tabIndex = -1; // foco inicial cai no container
 
@@ -1782,26 +1124,30 @@ function cfgBuildPanel() {
   title.id = 'cfg-panel-title';
   title.textContent = CFG_TITLE;
 
-  // Navegação interna (§3.7.2): a seção ativa é RÓTULO (span + aria-current —
-  // botão sem ação seria controle inoperante); Agentes/Provedores são
-  // placeholders `disabled` "em breve" (AC-4.5 — sem controles falsos, sem
-  // dados fake).
+  // Navegação interna (§3.7.2/AC-1.3): Obsidian e Agentes são BOTÕES
+  // funcionais (a seção ativa ganha .cfg-nav-active + aria-current — cfgRender
+  // mantém o estado); Provedores permanece placeholder `disabled` "em breve"
+  // (sem controles falsos, sem dados fake). Troca de seção = cfgSwitchSection.
   const nav = document.createElement('nav');
   nav.className = 'cfg-nav';
   nav.setAttribute('aria-label', 'Seções das configurações');
-  const navObsidian = document.createElement('span');
+  const navObsidian = document.createElement('button');
+  navObsidian.type = 'button';
   navObsidian.className = 'cfg-nav-item cfg-nav-active';
   navObsidian.setAttribute('aria-current', 'true');
   navObsidian.textContent = CFG_NAV_OBSIDIAN;
-  nav.appendChild(navObsidian);
-  for (const label of [CFG_NAV_AGENTS, CFG_NAV_PROVIDERS]) {
-    const item = document.createElement('button');
-    item.type = 'button';
-    item.className = 'cfg-nav-item cfg-nav-soon';
-    item.disabled = true;
-    item.textContent = label + ' — ' + CFG_SOON;
-    nav.appendChild(item);
-  }
+  navObsidian.addEventListener('click', () => cfgSwitchSection('obsidian'));
+  const navAgents = document.createElement('button');
+  navAgents.type = 'button';
+  navAgents.className = 'cfg-nav-item';
+  navAgents.textContent = CFG_NAV_AGENTS;
+  navAgents.addEventListener('click', () => cfgSwitchSection('agentes'));
+  const navProviders = document.createElement('button');
+  navProviders.type = 'button';
+  navProviders.className = 'cfg-nav-item cfg-nav-soon';
+  navProviders.disabled = true;
+  navProviders.textContent = CFG_NAV_PROVIDERS + ' — ' + CFG_SOON;
+  nav.append(navObsidian, navAgents, navProviders);
 
   // Seção Obsidian/Memória (§3.7.3–§3.7.8).
   const section = document.createElement('section');
@@ -1869,9 +1215,17 @@ function cfgBuildPanel() {
 
   section.append(scopeRow, note, form, status);
 
+  // Seção Agentes (Entrega 2 — contrato v2.0 §7): construção própria no bloco
+  // "Seção Agentes" (agBuildSection). Nasce OCULTA — a seção padrão da abertura
+  // é Obsidian; cfgSwitchSection alterna a visibilidade.
+  const ag = agBuildSection();
+  ag.root.hidden = true;
+
   // Rodapé (§3.7.6/§3.7.7): Fechar (esquerda — margin-right auto no CSS) +
   // Testar caminho + Salvar. Enter num campo = submit (Salvar); Testar/Fechar
-  // são type=button (nunca fazem submit).
+  // são type=button (nunca fazem submit). Na seção Agentes, Testar/Salvar do
+  // Obsidian ficam OCULTOS (cfgRender) — as ações dessa seção são as do
+  // próprio bloco ag-* (Salvar global / Salvar agente / Restaurar padrão).
   const footer = document.createElement('div');
   footer.className = 'hud-popover-actions cfg-footer';
   const closeBtn = document.createElement('button');
@@ -1888,10 +1242,11 @@ function cfgBuildPanel() {
   saveBtn.textContent = CFG_SAVE;
   footer.append(closeBtn, testBtn, saveBtn);
 
-  root.append(title, nav, section, footer);
+  root.append(title, nav, section, ag.root, footer);
   document.body.appendChild(root); // position:fixed (CSS) — fora do fluxo do chip
 
-  const cfg = { root, status, testEl, inputs, testBtn, saveBtn, closeBtn };
+  const cfg = { root, status, testEl, inputs, testBtn, saveBtn, closeBtn,
+                navObsidian, navAgents, obsidianSection: section, ag };
   closeBtn.addEventListener('click', cfgRequestClose);
   testBtn.addEventListener('click', cfgDoTest);
   saveBtn.addEventListener('click', cfgDoSave);
@@ -1915,6 +1270,20 @@ function cfgRender() {
   p.saveBtn.disabled = locked || !cfgDirty();
   p.closeBtn.disabled = loading || cfgSaving;
   p.saveBtn.textContent = cfgSaving ? CFG_SAVING : CFG_SAVE;
+
+  // Seções (Entrega 2 — §3.7.2/AC-1.3): a visibilidade das seções é controlada
+  // por cfgSwitchSection; aqui a nav reflete o estado (classe + aria-current) e
+  // o rodapé esconde Testar/Salvar do Obsidian na seção Agentes (as ações dessa
+  // seção são as do próprio bloco ag-*).
+  const obsidianActive = cfgSection === 'obsidian';
+  p.navObsidian.classList.toggle('cfg-nav-active', obsidianActive);
+  if (obsidianActive) p.navObsidian.setAttribute('aria-current', 'true');
+  else p.navObsidian.removeAttribute('aria-current');
+  p.navAgents.classList.toggle('cfg-nav-active', !obsidianActive);
+  if (!obsidianActive) p.navAgents.setAttribute('aria-current', 'true');
+  else p.navAgents.removeAttribute('aria-current');
+  p.testBtn.hidden = !obsidianActive;
+  p.saveBtn.hidden = !obsidianActive;
 
   // Linha de status única (role=status polite — §3.3/§4.5): eventos NOVOS
   // (falha de save / erro de teste / nota de sucesso) têm prioridade sobre
@@ -1955,8 +1324,8 @@ function cfgRender() {
   cfgPositionPanel(); // altura muda por estado (status/teste) — mantém a âncora
 }
 
-// Âncora ABAIXO da entrada, alinhado à esquerda; MESMO algoritmo do painel de
-// modelos (§4.4): estourando à direita alinha a borda direita a 8px da
+// Âncora ABAIXO da entrada, alinhado à esquerda; MESMO algoritmo do popover do
+// chip Qwen4: estourando à direita alinha a borda direita a 8px da
 // viewport; sem espaço abaixo inverte para cima. O painel tem max-height +
 // scroll interno (CSS) — cabe em viewport baixa sem overflow (§3.7.9/AC-4.7).
 function cfgPositionPanel() {
@@ -1977,17 +1346,22 @@ function cfgPositionPanel() {
   root.style.visibility = '';
 }
 
-// ---- trap de Tab (precedente C27): circula DENTRO do painel. O item ativo da
-// nav é rótulo (fora do ciclo); placeholders disabled nunca recebem foco. ----
+// ---- trap de Tab (precedente C27): circula DENTRO do painel, na ORDEM DO DOM
+// (nav → seção ativa → rodapé). Itens disabled/ocultos nunca recebem foco: a
+// seção inativa tem offsetParent null (container com display:none) e sai do
+// ciclo inteiro; `hidden` (Testar/Salvar do rodapé na seção Agentes) também.
+// Em voo (Obsidian carregando/salvando/testando OU qualquer operação ag em
+// voo) ⇒ ciclo vazio: Tab mantém o foco no container. ----
 function cfgFocusableNodes() {
   const p = cfgPanel;
   if (!p) return [];
-  if (cfgState === 'carregando' || cfgSaving || cfgTesting) return []; // em voo ⇒ Tab mantém o foco no container
+  if (cfgState === 'carregando' || cfgSaving || cfgTesting || agBusy()) return [];
   const nodes = [];
-  for (const f of CFG_FIELDS) if (!p.inputs[f.key].disabled) nodes.push(p.inputs[f.key]);
-  if (!p.closeBtn.disabled) nodes.push(p.closeBtn);
-  if (!p.testBtn.disabled) nodes.push(p.testBtn);
-  if (!p.saveBtn.disabled) nodes.push(p.saveBtn); // Salvar sai do ciclo quando desabilitado (C14)
+  for (const node of p.root.querySelectorAll('button, input, select, textarea')) {
+    if (node.disabled || node.hidden) continue;
+    if (node.offsetParent === null) continue; // seção inativa / oculto
+    nodes.push(node);
+  }
   return nodes;
 }
 function cfgOnKeydown(e) {
@@ -2059,6 +1433,8 @@ function cfgOpenPanel() {
   cfgSaveNote = '';
   cfgTestError = null;
   cfgSentValues = null;
+  cfgSection = 'obsidian'; // seção padrão a cada abertura (AC-5.6/AC-5.7)
+  agResetForOpen();        // estado zero da seção Agentes (nada persiste — AC-5.6)
   cfgPanel = cfgBuildPanel();
   cfgPositionPanel();
   cfgRender(); // skeleton 'carregando' (campos travados + status pulsando)
@@ -2075,27 +1451,31 @@ function cfgClosePanel() {
   document.removeEventListener('mousedown', cfgPanelOutside);
   window.removeEventListener('resize', cfgPositionPanel);
   window.removeEventListener('scroll', cfgPositionPanel, true);
-  cfgSeq++; cfgTestSeq++; // respostas em voo viram órfãs — não tocam estado
+  cfgSeq++; cfgTestSeq++; agSeq++; // respostas em voo viram órfãs — não tocam estado
   cfgPanel.root.remove(); // F1 (ciclo 1): nó SAI do DOM — nunca 2 nós/id duplicado
   cfgPanel = null;
   cfgEntryBtn.setAttribute('aria-expanded', 'false');
   cfgEntryBtn.focus(); // por qualquer motivo, o foco volta à entry (§4.4)
 }
 
-// Esc/fora/Fechar: PUT em voo ⇒ ignorado (painel travado — §3.7.7; precedente
-// §4.3.4 do painel MC). Diferente do painel de modelos NÃO há barra de
-// descarte (§3.7 não exige): edição não salva se perde ao fechar — o próximo
-// abrir refaz o GET (§3.7.5). Em teste em voo, fechar é permitido (test é
-// read-only/imutável; a resposta órfã é descartada pelo seq).
+// Esc/fora/Fechar: PUT em voo ⇒ ignorado (painel travado — §3.7.7). Não há
+// barra de descarte (§3.7 não exige): edição não salva se perde ao fechar — o
+// próximo abrir refaz o GET (§3.7.5). Em teste em voo, fechar é permitido
+// (test é read-only/imutável; a resposta órfã é descartada pelo seq).
 function cfgRequestClose() {
   if (!cfgPanel) return;
-  if (cfgSaving) return; // save em voo: painel travado
+  // Save em voo (Obsidian OU qualquer escrita da seção Agentes): painel travado —
+  // fechar no meio de um PUT/DELETE perderia o feedback do 200 (a resposta ainda
+  // seria aplicada? NÃO — cfgClosePanel incrementa agSeq e zera cfgPanel; o
+  // enviado persiste no disco e o próximo abrir recarrega — aceitável, mas o
+  // trava aqui evita o meio-caminho por engano).
+  if (cfgSaving || agBusy()) return;
   cfgClosePanel();
 }
 
 // Clique fora fecha (precedente §4.4/C10): a entrada fica EXCLUÍDA (toggle
-// próprio); o chip "Modelos" NÃO é excluído — com este painel aberto o clique
-// nele é "fora" (fecha este painel) e a semântica do outro chip segue.
+// próprio); com este painel aberto, o clique em qualquer outro lugar do HUD é
+// "fora" (fecha este painel).
 function cfgPanelOutside(e) {
   if (!cfgPanel) return;
   if (cfgPanel.root.contains(e.target) || cfgEntryBtn.contains(e.target)) return;
@@ -2107,7 +1487,7 @@ function cfgPanelOutside(e) {
 }
 
 // Toggle da entrada: com o painel aberto, o clique o fecha; nunca fecha o
-// drawer nem o painel de modelos junto (precedente C22).
+// drawer junto (precedente C22).
 cfgEntryBtn.addEventListener('click', () => {
   if (cfgPanel) cfgRequestClose();
   else cfgOpenPanel();
@@ -2286,8 +1666,8 @@ function cfgRenderTest(results) {
 // PUT ÚNICO com os 4 campos (tudo-ou-nada — sem atualização parcial). Loading
 // em voo + bloqueio de duplo clique no FE (backstop: 409 do BE). 200 ⇒ exibe o
 // `note` recebido (D2 — literal é do BE) e refaz o GET silenciosamente;
-// 4xx/5xx ⇒ texto do BE na linha de status (padrão MC_ERR_*, com modelMsgClean
-// como no save do painel de modelos). Sem PUT: rede/timeout ⇒ genérica.
+// 4xx/5xx ⇒ texto do BE na linha de status (modelMsgClean normaliza o termo
+// final — F4). Sem PUT: rede/timeout ⇒ genérica.
 function cfgDoSave() {
   if (!cfgPanel || cfgState === 'carregando' || cfgSaving || !cfgDirty()) return;
   cfgSaving = true;
@@ -2330,7 +1710,7 @@ function cfgDoSave() {
     });
 }
 
-// Refetch silencioso pós-PUT (§2.3 SEM echo — precedente §4.3.5 do painel MC):
+// Refetch silencioso pós-PUT (§2.3 SEM echo):
 // re-aplica baseline/valores/placeholders do GET fresco. Se o usuário já
 // avançou (inputs divergem do snapshot enviado — impossível durante o PUT
 // travado, possível se o painel reagiu a outro evento), NÃO sobrescreve:
@@ -2361,6 +1741,1007 @@ function cfgSilentRefresh() {
       cfgRender();
     })
     .catch(() => {}); // rede na ressincronização ⇒ estado atual continua valendo
+}
+
+// ==================== Seção Agentes (demanda config-agentes-modelos — contrato v2.0 §7) ====================
+// A seção vive DENTRO do painel Configurações: construída uma vez por abertura
+// (agBuildSection, chamada por cfgBuildPanel) e nasce OCULTA — a troca com a
+// seção Obsidian é cfgSwitchSection (nav funcional — AC-1.3). Dados (fonte
+// única = servidor, zero cache no FE — AC-5.6): GET /api/model-config INTACTA
+// (globalModel + models.items — D2-A: o consumidor chat.js não sabe desta UI) +
+// GET /api/settings/agents (agentes na ordem do BE — alfabética via scanDefs();
+// o FE NÃO reordena nem hardcode). Escritas: PUT /api/settings/agents (campos
+// opcionais; null limpa; ausente não toca) + DELETE /api/settings/agents/<id>
+// (restauração por agente, SEMPRE oferecida — §7; sem override o BE responde
+// 200 idempotente). Cargas: lazy na 1ª visita por abertura, retries
+// independentes (linhas próprias com "Tentar de novo"); pós-200 refetch
+// silencioso (PUT/DELETE sem echo — D2). TRAVAS visuais: D4 (resumo read-only
+// VERBATIM — sem truncagem; edição SOMENTE do corpo do prompt) e D1-A (aviso
+// EXPLÍCITO quando modelInFrontmatter=true — nunca divergir em silêncio). Hint
+// de restart persistente obrigatório (literal reaproveitado do bloco MC
+// removido — contrato §7). FE implementado contra o contrato congelado (a
+// integração real é responsabilidade do QA).
+const AG_RESTART_NOTE = '⚠ As alterações só valem após reiniciar o opencode — o site não reinicia o opencode.';
+// Mesmo shape do BE (server.js MODEL_ID_RE) — validação defensiva da lista:
+const AG_MODEL_ID_RE = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
+const AG_INHERIT = 'Herdar o padrão global'; // option '' ⇒ model null no corpo (precedente C16)
+const AG_GLOBAL_NONE = 'Nenhum modelo padrão definido'; // EB4 — estado discreto (globalModel null)
+const AG_GLOBAL_CLEAR = 'Limpar override (voltar ao padrão do config)'; // option '' ⇒ globalModel null
+const AG_SAVE = CFG_SAVE; // 'Salvar' — mesmo vocabulário da seção Obsidian
+const AG_SAVING = CFG_SAVING; // 'Salvando…'
+const AG_RESTORE = 'Restaurar padrão';
+const AG_RETRY = 'Tentar de novo';
+const AG_CONFIRM_TEXT = 'Isto limpa os overrides do agente e restaura o conteúdo versionado. Continuar?';
+const AG_CONFIRM_KEEP = 'Cancelar';
+const AG_CONFIRM_DO = 'Restaurar';
+const AG_RESTORE_DONE = '✓ Agente restaurado para o padrão.';
+const AG_ERR_SAVE_WITH = '⚠ Falha ao salvar — ';
+const AG_ERR_SAVE_GENERIC = '⚠ Falha ao salvar — tente novamente.';
+const AG_ERR_RESTORE_WITH = '⚠ Falha ao restaurar — ';
+const AG_ERR_RESTORE_GENERIC = '⚠ Falha ao restaurar — tente novamente.';
+const AG_ERR_MODELS_WITH = '⚠ Não foi possível carregar os modelos — ';
+const AG_ERR_MODELS_GENERIC = '⚠ Não foi possível carregar os modelos.';
+const AG_ERR_AGENTS_WITH = '⚠ Não foi possível carregar os agentes — ';
+const AG_ERR_AGENTS_GENERIC = '⚠ Não foi possível carregar os agentes.';
+const AG_BADGE_DEFAULT = 'Padrão';     // §2.2/§7: model null (herda o efetivo global)
+const AG_BADGE_CUSTOM = 'Customizado'; // §2.2/§7: model string
+const AG_BADGE_DIRTY = 'não salvo';    // edição local ainda não enviada
+const AG_EMPTY = 'Nenhum agente retornado.';
+const AG_OVERRIDDEN_NOTE = 'Há alteração local neste agente (override em data\).'; // §2.2
+const AG_LABEL_GLOBAL = 'Modelo padrão global';
+const AG_LABEL_MODEL = 'Modelo';
+const AG_LABEL_SUMMARY = 'Resumo (somente leitura)';
+const AG_LABEL_PROMPT = 'Corpo do prompt';
+const AG_PROMPT_HINT = 'Somente o corpo é editável — o frontmatter é protegido (verbatim).';
+const AG_PERMS_LABEL = 'permissions (verbatim)'; // D4 — linhas VERBATIM, sem truncagem
+const AG_NO_PERMS = '(sem permissões declaradas)';
+const AG_GET_TIMEOUT_MS = CFG_GET_TIMEOUT_MS; // 12 s (precedente §2)
+const AG_PUT_TIMEOUT_MS = CFG_PUT_TIMEOUT_MS; // 15 s (precedente §2.3/§4.3)
+
+// D1-A/EB13/AC-5.9 — aviso EXPLÍCITO quando modelInFrontmatter=true (redação do
+// exemplo do handoff §2.2, com o id interpolado):
+function agFrontmatterWarn(id) {
+  return '⚠ O frontmatter de ' + id + '.md contém `model:` — o site usa apenas `agent.' + id + '.model` do JSON; o runtime prioriza o frontmatter — divergência possível.';
+}
+
+// ---- estado (zero por abertura — agResetForOpen; nada persiste — AC-5.6) ----
+let agLoaded = false;           // as duas cargas concluíram ≥1 vez nesta abertura
+let agModelsState = 'idle';     // idle | carregando | pronto | erro
+let agModelsItems = [];         // items limpos da GET model-config (strings trimadas)
+let agModelsErrorMessage = '';  // texto do BE da carga de modelos ('' = genérico)
+let agAgentsState = 'idle';     // idle | carregando | pronto | erro
+let agAgents = [];              // agents[] do GET (ordem do BE = alfabética)
+let agAgentsErrorMessage = '';
+let agSeq = 0;                  // descarta respostas órfãs (fechar/reabrir/refresh)
+let agGlobalShown = null;       // globalModel EFETIVO exibido (string|null) — base do bloco global
+let agStagedGlobal = '';        // seleção atual do bloco global ('' = limpar ⇒ null)
+let agSelectedId = '';          // agente selecionado no detalhe ('' = nenhum)
+let agStaged = new Map();       // id → { model?, prompt? } — edições locais até o Salvar
+let agSavingGlobal = false;     // PUT em voo (global) — bloqueio de duplo clique (AC-2.6)
+let agSavingAgent = false;      // PUT em voo (agente)
+let agRestoring = false;        // DELETE em voo
+let agSaveError = null;         // null sem falha; '' genérica; string = texto do BE
+let agRestoreError = null;      // idem para o Restaurar
+let agSaveNote = '';            // `note` do 200 das rotas novas (exibido com ✓ — D2)
+let agRestoreDone = false;      // ✓ Restaurar — até o próximo ciclo do usuário
+let agConfirmOpen = false;      // barra de confirmação do Restaurar aberta
+
+// ---- helpers ----
+// Trava ÚNICA de escrita (FE): PUT/DELETE em voo ⇒ controles travam + trap de
+// Tab tem ciclo vazio (backstop: 409 do BE — lock único compartilhado §3.4).
+// Cargas NÃO travam o painel inteiro (retries independentes por carga).
+function agBusy() { return agSavingGlobal || agSavingAgent || agRestoring; }
+
+// Zero por abertura (cfgOpenPanel chama antes de construir): nada sobrevive a
+// fechar/reabrir/F5 — cada abrir refaz as cargas na 1ª visita (AC-5.6).
+function agResetForOpen() {
+  agLoaded = false;
+  agModelsState = 'idle';
+  agModelsItems = [];
+  agModelsErrorMessage = '';
+  agAgentsState = 'idle';
+  agAgents = [];
+  agAgentsErrorMessage = '';
+  agGlobalShown = null;
+  agStagedGlobal = '';
+  agSelectedId = '';
+  agStaged = new Map();
+  agSavingGlobal = false;
+  agSavingAgent = false;
+  agRestoring = false;
+  agSaveError = null;
+  agRestoreError = null;
+  agSaveNote = '';
+  agRestoreDone = false;
+  agConfirmOpen = false;
+}
+
+// Nome/emoji: mesma fonte dos cards (`list` — auto-agentes do BE). O match usa
+// `defId` PRIMEIRO (card auto tem id gerado; defId = id da def); `id` só casa
+// como fallback. Ausente ⇒ prettify do id (mesma regra do nameFor: palavra ≤2
+// letras só-letras vai para MAIÚSCULA) + 🤖 genérico (defensivo — o contrato
+// garante os 7; C32 exige robustez). Nome de exibição vem do BE (`agent.name`);
+// o prettify é só rede de segurança.
+function agFindCard(id) {
+  return list.find((a) => a && a.defId === id) || list.find((a) => a && a.id === id) || null;
+}
+function agPrettifyId(id) {
+  return String(id)
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((w) => (/^[a-zA-Z]{1,2}$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(' ');
+}
+function agNameFor(agent) {
+  if (agent && typeof agent.name === 'string' && agent.name.trim()) return agent.name.trim();
+  return agent ? agPrettifyId(agent.id) : '';
+}
+function agEmojiFor(agent) {
+  const card = agent ? agFindCard(agent.id) : null;
+  return card && typeof card.emoji === 'string' && card.emoji ? card.emoji : '🤖';
+}
+
+// Agrupamento por provider: `basalt (local)` PRIMEIRO, demais em ordem
+// alfabética; dentro do grupo, a ordem da CLI (lógica idêntica ao mcBuildGroups
+// removido — o shape dos items é o mesmo: 'provider/model' completo).
+function agBuildGroups(items) {
+  const byProvider = new Map();
+  for (const raw of items) {
+    const t = raw.trim();
+    const slash = t.indexOf('/');
+    const provider = t.slice(0, slash);
+    if (!byProvider.has(provider)) byProvider.set(provider, []);
+    byProvider.get(provider).push({ value: t, label: t.slice(slash + 1) });
+  }
+  const providers = Array.from(byProvider.keys()).sort((a, b) => {
+    if (a === 'basalt' && b !== 'basalt') return -1;
+    if (b === 'basalt' && a !== 'basalt') return 1;
+    return a.localeCompare(b);
+  });
+  return providers.map((prov) => ({ label: prov === 'basalt' ? 'basalt (local)' : prov, items: byProvider.get(prov) }));
+}
+
+// Options de um <select> de modelo: 1ª option de herança/limpeza (value '' — a
+// conversão '' ⇒ null acontece só na fronteira de rede, precedente C16) +
+// optgroups dos items + option SINTÉTICA para valor efetivo fora da lista
+// vigente (EB7 — exibe o que está no disco em vez de degradar em silêncio; a
+// option sintética só existe com a lista PRONTA — com lista falhou, EB16, o
+// select fica EM BRANCO (valor não representável) e Herdar/Clear segue
+// selecionável; a linha de erro com retry explica — nada fica phantom-dirty).
+// Retorna o conjunto de values representáveis.
+function agAppendModelOptions(select, inheritLabel, effective) {
+  const inherit = document.createElement('option');
+  inherit.value = '';
+  inherit.textContent = inheritLabel;
+  select.appendChild(inherit);
+  const values = new Set(['']);
+  for (const g of agBuildGroups(agModelsItems)) {
+    const og = document.createElement('optgroup');
+    og.label = g.label;
+    for (const it of g.items) {
+      const opt = document.createElement('option');
+      opt.value = it.value; // id completo 'provider/model'
+      opt.textContent = it.label; // só o segmento após a barra
+      og.appendChild(opt);
+      values.add(it.value);
+    }
+    select.appendChild(og);
+  }
+  if (agModelsState === 'pronto' && typeof effective === 'string' && effective && !values.has(effective)) {
+    const opt = document.createElement('option');
+    opt.value = effective;
+    opt.textContent = effective; // fora da lista: exibe o id completo (EB7)
+    select.appendChild(opt);
+    values.add(effective);
+  }
+  return values;
+}
+
+// ---- troca de seção (nav — AC-1.3) ----
+// Alterna a visibilidade Obsidian↔Agentes; a nav reflete o estado no cfgRender
+// (classe + aria-current) e o rodapé esconde Testar/Salvar do Obsidian. A carga
+// da seção Agentes é lazy: dispara na 1ª visita por abertura (agEnter).
+function cfgSwitchSection(which) {
+  if (!cfgPanel) return;
+  const next = which === 'agentes' ? 'agentes' : 'obsidian';
+  if (cfgSection === next) return;
+  cfgSection = next;
+  const obsidianActive = next === 'obsidian';
+  cfgPanel.obsidianSection.hidden = !obsidianActive;
+  cfgPanel.ag.root.hidden = obsidianActive;
+  cfgRender();
+  if (!obsidianActive) agEnter();
+}
+
+// Entrada na seção: 1ª visita por abertura dispara as DUAS cargas (independentes,
+// cada uma com retry próprio); visitas seguintes só re-renderizam com o estado
+// vigente (o refetch silencioso pós-200 o mantém fresco; reabrir o painel refaz
+// tudo — agResetForOpen na abertura).
+function agEnter() {
+  if (!cfgPanel) return;
+  if (!agLoaded && agModelsState === 'idle' && agAgentsState === 'idle' && !agBusy()) {
+    agModelsState = 'carregando';
+    agAgentsState = 'carregando';
+    agRender(); // skeleton das duas cargas
+    agLoadModels();
+    agLoadAgents();
+    return;
+  }
+  agRender();
+}
+
+// As duas cargas concluíram (pronto ou erro) ⇒ a visita seguinte não recarrega
+// automaticamente; retries são sempre explícitos (botão nas linhas de erro).
+function agMaybeLoaded() {
+  const done = (s) => s === 'pronto' || s === 'erro';
+  if (done(agModelsState) && done(agAgentsState)) agLoaded = true;
+}
+
+// ---- construção do DOM (uma vez por abertura — cfgBuildPanel chama) ----
+// Linha de erro de CARGA com retry próprio (oculta até o erro vigente; texto do
+// BE quando presente, genérico quando ausente — C32: shape defensivo). Retries
+// são sempre EXPLÍCITOS (botão) — carga automática só na 1ª visita por abertura.
+function agBuildErrorRow() {
+  const el = document.createElement('div');
+  el.className = 'ag-err-row';
+  el.hidden = true;
+  const text = document.createElement('span');
+  text.className = 'ag-err-text';
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'hud-popover-btn';
+  retry.textContent = AG_RETRY;
+  el.append(text, retry);
+  return { el, text, retry };
+}
+
+// Detalhe do agente selecionado: cabeçalho (emoji+nome, id, indicador
+// Padrão/Customizado), aviso de override local (§2.2), aviso D1-A
+// (modelInFrontmatter — AC-5.9), seletor de Modelo (Herdar o padrão global),
+// resumo read-only (description/mode/color + permissions VERBATIM — D4, sem
+// truncagem), editor do corpo do prompt (D4 — só o corpo), ações (Salvar +
+// Restaurar padrão) e a barra de confirmação inline do Restaurar (AC-4.3).
+function agBuildDetail() {
+  const root = document.createElement('div');
+  root.className = 'ag-detail';
+  root.hidden = true;
+
+  const head = document.createElement('div');
+  head.className = 'ag-detail-head';
+  const headName = document.createElement('span');
+  headName.className = 'ag-detail-name';
+  const headId = document.createElement('span');
+  headId.className = 'ag-detail-id';
+  const headBadge = document.createElement('span');
+  headBadge.className = 'ag-badge';
+  head.append(headName, headId, headBadge);
+
+  const overriddenEl = document.createElement('div');
+  overriddenEl.className = 'ag-overridden';
+  overriddenEl.textContent = AG_OVERRIDDEN_NOTE;
+  overriddenEl.hidden = true;
+
+  const warnEl = document.createElement('div');
+  warnEl.className = 'ag-warn'; // D1-A — aviso EXPLÍCITO (AC-5.9)
+  warnEl.hidden = true;
+
+  const modelField = document.createElement('div');
+  modelField.className = 'ag-field';
+  const modelLabel = document.createElement('label');
+  modelLabel.className = 'cfg-label';
+  modelLabel.setAttribute('for', 'ag-detail-select');
+  modelLabel.appendChild(document.createTextNode(AG_LABEL_MODEL));
+  const modelSel = document.createElement('select');
+  modelSel.className = 'ag-select';
+  modelSel.id = 'ag-detail-select';
+  modelField.append(modelLabel, modelSel);
+
+  const summary = document.createElement('div');
+  summary.className = 'ag-summary';
+  const summaryHead = document.createElement('div');
+  summaryHead.className = 'ag-summary-head';
+  summaryHead.textContent = AG_LABEL_SUMMARY;
+  const summaryBody = document.createElement('div');
+  summaryBody.className = 'ag-summary-body';
+  summary.append(summaryHead, summaryBody);
+
+  const promptField = document.createElement('div');
+  promptField.className = 'ag-field';
+  const promptLabel = document.createElement('label');
+  promptLabel.className = 'cfg-label';
+  promptLabel.setAttribute('for', 'ag-detail-prompt');
+  promptLabel.appendChild(document.createTextNode(AG_LABEL_PROMPT));
+  const promptHint = document.createElement('div');
+  promptHint.className = 'cfg-hint';
+  promptHint.textContent = AG_PROMPT_HINT;
+  const promptTa = document.createElement('textarea');
+  promptTa.className = 'ag-textarea';
+  promptTa.id = 'ag-detail-prompt';
+  promptTa.rows = 12;
+  promptTa.spellcheck = false;
+  promptField.append(promptLabel, promptHint, promptTa);
+
+  const actions = document.createElement('div');
+  actions.className = 'ag-actions';
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'hud-popover-btn hud-popover-btn-save';
+  saveBtn.textContent = AG_SAVE;
+  const restoreBtn = document.createElement('button');
+  restoreBtn.type = 'button';
+  restoreBtn.className = 'hud-popover-btn hud-popover-btn-danger';
+  restoreBtn.textContent = AG_RESTORE;
+  actions.append(saveBtn, restoreBtn);
+
+  // Barra de confirmação inline (AC-4.3): confirmação SIMPLES, sem
+  // window.confirm. Cancelar ⇒ nada acontece (estado intacto). Restaurar ⇒
+  // DELETE idempotente (§7 — sempre oferecido; sem override o BE responde 200).
+  const confirm = document.createElement('div');
+  confirm.className = 'ag-confirm';
+  confirm.hidden = true;
+  const confirmText = document.createElement('span');
+  confirmText.className = 'ag-confirm-text';
+  confirmText.textContent = AG_CONFIRM_TEXT;
+  const confirmKeep = document.createElement('button');
+  confirmKeep.type = 'button';
+  confirmKeep.className = 'hud-popover-btn';
+  confirmKeep.textContent = AG_CONFIRM_KEEP;
+  const confirmDo = document.createElement('button');
+  confirmDo.type = 'button';
+  confirmDo.className = 'hud-popover-btn hud-popover-btn-danger';
+  confirmDo.textContent = AG_CONFIRM_DO;
+  confirm.append(confirmText, confirmKeep, confirmDo);
+
+  root.append(head, overriddenEl, warnEl, modelField, summary, promptField, actions, confirm);
+  return { root, headName, headId, headBadge, overriddenEl, warnEl, modelSel, summaryBody, promptTa, saveBtn, restoreBtn, confirm, confirmKeep, confirmDo };
+}
+
+// Seção Agentes completa (contrato v2.0 §7): badge de escopo + bloco do modelo
+// padrão global + linha ÚNICA de status (role=status polite) + lista de agentes
+// (ordem do BE — alfabética via scanDefs(); o FE NÃO reordena nem hardcode) +
+// detalhe + hint de restart PERSISTENTE (obrigatório — AC-2.6; literal
+// reaproveitado do bloco MC removido — a seção não reinicia o opencode).
+function agBuildSection() {
+  const root = document.createElement('div');
+  root.className = 'cfg-section ag-section';
+  root.id = 'cfg-section-agentes';
+
+  // Badge de escopo: as escritas desta seção também miram a instância do site
+  // (data\ + .instance\) — mesma pílula discreta da seção Obsidian (§3.7.3).
+  const scopeRow = document.createElement('div');
+  scopeRow.className = 'cfg-scope-row';
+  const badge = document.createElement('span');
+  badge.className = 'cfg-badge';
+  badge.textContent = CFG_SCOPE_BADGE;
+  scopeRow.appendChild(badge);
+
+  // Bloco do modelo padrão global (AC-1.5): select com os models.items da GET
+  // model-config INTACTA + option de limpeza ('' ⇒ globalModel null). EB4: sem
+  // globalModel, a option '' vira o placeholder "Nenhum modelo padrão definido"
+  // (desabilitada enquanto nada está staged — não é uma escolha recaindo nela).
+  const globalBlock = document.createElement('div');
+  globalBlock.className = 'ag-global';
+  const globalLabel = document.createElement('label');
+  globalLabel.className = 'cfg-label';
+  globalLabel.setAttribute('for', 'ag-global-select');
+  globalLabel.appendChild(document.createTextNode(AG_LABEL_GLOBAL));
+  const globalControls = document.createElement('div');
+  globalControls.className = 'ag-global-controls';
+  const globalSelect = document.createElement('select');
+  globalSelect.className = 'ag-select';
+  globalSelect.id = 'ag-global-select';
+  const globalSave = document.createElement('button');
+  globalSave.type = 'button';
+  globalSave.className = 'hud-popover-btn hud-popover-btn-save';
+  globalSave.textContent = AG_SAVE;
+  globalSave.setAttribute('aria-label', AG_SAVE + ' — ' + AG_LABEL_GLOBAL);
+  globalControls.append(globalSelect, globalSave);
+  const modelsErr = agBuildErrorRow();
+  globalBlock.append(globalLabel, globalControls, modelsErr.el);
+
+  // Linha ÚNICA de ciclo de vida/feedback (precedente §3.3/§4.5): carregando,
+  // ✓ note do BE, ⚠ texto do BE. Erros de CARGA têm linhas próprias (retry) —
+  // não duplicam aqui. Texto idêntico não é reescrito (C28 — não reanuncia).
+  const status = document.createElement('div');
+  status.className = 'ag-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.setAttribute('aria-atomic', 'true');
+
+  // Lista dos agentes: cabeçalho + linhas (construídas no agRenderList) + linha
+  // de erro de carga (retry próprio) + vazio ("Nenhum agente retornado." — só
+  // com carga PRONTA e lista vazia; falha NÃO mostra vazio, mostra o retry).
+  const listHead = document.createElement('div');
+  listHead.className = 'ag-list-head';
+  listHead.textContent = CFG_NAV_AGENTS;
+  const listWrap = document.createElement('div');
+  listWrap.className = 'ag-list';
+  const agentsErr = agBuildErrorRow();
+  const emptyEl = document.createElement('div');
+  emptyEl.className = 'ag-empty';
+  emptyEl.textContent = AG_EMPTY;
+  emptyEl.hidden = true;
+
+  const detail = agBuildDetail();
+
+  // Hint de restart persistente (AC-2.6/contrato §7): o custo de saber que o
+  // site não reinicia o opencode — fica sempre visível na seção.
+  const hint = document.createElement('div');
+  hint.className = 'ag-hint';
+  hint.textContent = AG_RESTART_NOTE;
+
+  root.append(scopeRow, globalBlock, status, listHead, listWrap, agentsErr.el, emptyEl, detail.root, hint);
+
+  // Fios: conteúdo dinâmico (linhas do lista) é construído nos renders; os
+  // controles PERMANENTES ficam presos aqui (uma vez por abertura).
+  globalSelect.addEventListener('change', () => agOnGlobalSelectChange(globalSelect.value));
+  globalSave.addEventListener('click', agDoSaveGlobal);
+  modelsErr.retry.addEventListener('click', agRetryModels);
+  agentsErr.retry.addEventListener('click', agRetryAgents);
+  detail.modelSel.addEventListener('change', () => agOnAgentModelChange(detail.modelSel.value));
+  detail.promptTa.addEventListener('input', () => agOnPromptInput(detail.promptTa.value));
+  detail.saveBtn.addEventListener('click', agDoSaveAgent);
+  detail.restoreBtn.addEventListener('click', () => { agConfirmOpen = true; agRender(); });
+  detail.confirmKeep.addEventListener('click', () => {
+    agConfirmOpen = false; // cancelar ⇒ NADA (AC-4.3); foco de volta ao gatilho
+    agRender();
+    detail.restoreBtn.focus();
+  });
+  detail.confirmDo.addEventListener('click', agDoRestore);
+
+  return {
+    root, status,
+    global: { select: globalSelect, saveBtn: globalSave, err: modelsErr },
+    list: listWrap, err: agentsErr, emptyEl,
+    detail,
+  };
+}
+
+// ---- render ----
+const AG_STATUS_LOADING = 'Carregando…';
+const AG_STATUS_RESTORING = 'Restaurando…';
+
+// Render geral da seção. O textarea NÃO é reconstruído (agRenderDetail só
+// escreve value quando ele muda — caret preservado); options de <select> são
+// reconstruídas (seguras — select não tem caret). Rede de segurança de foco
+// espelha o cfgRender: elemento focado que ficou oculto/disabled/removido ⇒
+// foco volta ao container do painel — nunca cai no body.
+function agRender() {
+  if (!cfgPanel) return;
+  agRenderGlobal();
+  agRenderList();
+  agRenderDetail();
+  agRenderStatus();
+  agRenderConfirm();
+  const af = document.activeElement;
+  if (af && af !== cfgPanel.root && (af === document.body || !document.contains(af) || af.disabled || (cfgPanel.root.contains(af) && af.offsetParent === null))) {
+    cfgPanel.root.focus();
+  }
+  cfgPositionPanel(); // altura muda por estado (status/confirmação/detalhe) — mantém a âncora
+}
+
+// Bloco do modelo padrão global: options = Herdar/Clear ('') + optgroups dos
+// items + Option SINTÉTICA quando o efetivo não está na lista e a lista está
+// PRONTA (EB7 — exibe o que está no disco em vez de degradar em silêncio).
+// EB4: sem globalModel, a option '' é o placeholder "Nenhum modelo padrão
+// definido" — desabilitada enquanto nada está staged (não é uma escolha
+// recaindo nela; volta a valer depois de staged um modelo). Valor staged
+// não representável (EB16 — lista falhou) ⇒ select fica EM BRANCO: a linha de
+// erro com retry explica, e "Limpar override" segue a um clique.
+function agRenderGlobal() {
+  const g = cfgPanel.ag.global;
+  const locked = agBusy() || agModelsState === 'carregando';
+  g.select.disabled = locked;
+  g.saveBtn.disabled = locked || !agGlobalDirty();
+  g.saveBtn.textContent = agSavingGlobal ? AG_SAVING : AG_SAVE;
+  g.err.el.hidden = agModelsState !== 'erro';
+  if (agModelsState === 'erro') {
+    g.err.text.textContent = agModelsErrorMessage ? '⚠ ' + agModelsErrorMessage : AG_ERR_MODELS_GENERIC;
+  }
+  g.select.replaceChildren();
+  agAppendModelOptions(g.select, agGlobalShown === null ? AG_GLOBAL_NONE : AG_GLOBAL_CLEAR, agGlobalShown);
+  const first = g.select.options.length ? g.select.options[0] : null;
+  if (first && first.value === '' && agGlobalShown === null) first.disabled = agStagedGlobal === '';
+  g.select.value = agStagedGlobal;
+}
+
+// Linha ÚNICA de status (role=status — anunciado uma vez; C28: texto idêntico
+// não é reescrito ⇒ não reanuncia). Prioridade: escrita em voo > erro de save >
+// erro de restore > ✓ note do BE > ✓ restaurado > carregando. Erros de CARGA
+// NÃO vêm aqui (linhas próprias com retry) — a linha de status é só de ciclo
+// de vida/feedback de AÇÃO.
+function agRenderStatus() {
+  const el = cfgPanel.ag.status;
+  let text = '';
+  let pulse = false;
+  let tone = ''; // '' | 'error' | 'success'
+  if (agSavingGlobal || agSavingAgent) { text = AG_SAVING; pulse = true; }
+  else if (agRestoring) { text = AG_STATUS_RESTORING; pulse = true; }
+  else if (agSaveError !== null) {
+    // Texto do BE quando presente ('⚠ Falha ao salvar — ' é decoração do
+    // prefixo; modelMsgClean normaliza o termo final — precedente F4); genérica
+    // quando ausente (rede/timeout/corpo ilegível).
+    text = agSaveError === '' ? AG_ERR_SAVE_GENERIC : AG_ERR_SAVE_WITH + agSaveError + '.';
+    tone = 'error';
+  }
+  else if (agRestoreError !== null) {
+    text = agRestoreError === '' ? AG_ERR_RESTORE_GENERIC : AG_ERR_RESTORE_WITH + agRestoreError + '.';
+    tone = 'error';
+  }
+  else if (agSaveNote) { text = CFG_SUCCESS_PREFIX + agSaveNote; tone = 'success'; } // ✓ + note do BE (D2)
+  else if (agRestoreDone) { text = AG_RESTORE_DONE; tone = 'success'; }
+  else if (agModelsState === 'carregando' || agAgentsState === 'carregando') { text = AG_STATUS_LOADING; pulse = true; }
+  if (el.textContent !== text) el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle('ag-status-pulse', pulse);
+  el.classList.toggle('ag-status-error', tone === 'error');
+  el.classList.toggle('ag-status-success', tone === 'success');
+}
+
+// Barra de confirmação do Restaurar (AC-4.3): visível só com detalhe aberto e
+// confirmação disarmada. Os botões entram no ciclo do trap de Tab
+// (cfgFocusableNodes) enquanto visíveis; oculta ⇒ offsetParent null ⇒ fora.
+function agRenderConfirm() {
+  if (!cfgPanel) return;
+  const d = cfgPanel.ag.detail;
+  d.confirm.hidden = !(agConfirmOpen && !d.root.hidden);
+}
+
+// Lista dos agentes: uma linha por agente (emoji+nome, id, modelo efetivo,
+// indicador Padrão/Customizado + marca "não salvo" se há edição local). Ordem
+// = ordem do BE (alphabética via scanDefs()) — o FE NÃO reordena. O rebuild das
+// linhas remove o botão focado (clique do usuário) ⇒ se o foco estava numa
+// linha, volta para a selecionada (ou a primeira) após o rebuild.
+function agRenderList() {
+  const ag = cfgPanel.ag;
+  ag.err.el.hidden = agAgentsState !== 'erro';
+  if (agAgentsState === 'erro') {
+    ag.err.text.textContent = agAgentsErrorMessage ? '⚠ ' + agAgentsErrorMessage : AG_ERR_AGENTS_GENERIC;
+  }
+  ag.emptyEl.hidden = !(agAgentsState === 'pronto' && agAgents.length === 0);
+  const active = document.activeElement;
+  const hadRowFocus = !!active && active !== document.body && ag.list.contains(active);
+  ag.list.replaceChildren();
+  for (const a of agAgents) {
+    const selected = a.id === agSelectedId;
+    const dirty = agAgentDirty(a);
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'ag-row' + (selected ? ' ag-row-selected' : '') + (dirty ? ' ag-row-dirty' : '');
+    if (selected) row.setAttribute('aria-current', 'true');
+    const emoji = document.createElement('span');
+    emoji.className = 'ag-row-emoji';
+    emoji.textContent = agEmojiFor(a);
+    const name = document.createElement('span');
+    name.className = 'ag-row-name';
+    name.textContent = agNameFor(a);
+    const id = document.createElement('span');
+    id.className = 'ag-row-id';
+    id.textContent = a.id;
+    const model = document.createElement('span');
+    model.className = 'ag-row-model';
+    model.textContent = a.model || agGlobalShown || '—'; // efetivo: override ?? global ?? —
+    const badge = document.createElement('span');
+    badge.className = 'ag-badge';
+    badge.textContent = (a.model ? AG_BADGE_CUSTOM : AG_BADGE_DEFAULT) + (dirty ? ' · ' + AG_BADGE_DIRTY : '');
+    row.append(emoji, name, id, model, badge);
+    row.addEventListener('click', () => agSelectAgent(a.id));
+    ag.list.appendChild(row);
+  }
+  if (hadRowFocus) {
+    const target = ag.list.querySelector('.ag-row-selected') || ag.list.firstChild;
+    if (target) target.focus();
+  }
+}
+
+// Detalhe do agente selecionado. O textarea SÓ é escrito quando o valor muda
+// (caret preservado durante a digitação); o resumo é reconstruído (read-only —
+// sem foco); as options do select são reconstruídas (seguras). Baseline = dado
+// carregado do BE (agAgents); edições locais vivem em agStaged até o Salvar.
+function agRenderDetail() {
+  const d = cfgPanel.ag.detail;
+  const a = agSelectedId ? agAgents.find((x) => x.id === agSelectedId) || null : null;
+  d.root.hidden = !a;
+  if (!a) return; // sem seleção — detalhe oculto (a barra de confirmação também: agRenderConfirm)
+
+  d.headName.textContent = agEmojiFor(a) + ' ' + agNameFor(a);
+  d.headId.textContent = a.id;
+  d.headBadge.textContent = a.model ? AG_BADGE_CUSTOM : AG_BADGE_DEFAULT;
+  d.overriddenEl.hidden = !a.overridden;
+  // D1-A/AC-5.9: aviso EXPLÍCITO quando o frontmatter contém `model:` — nunca
+  // divergir em silêncio (o runtime prioriza o frontmatter; o site só lê o JSON).
+  d.warnEl.hidden = !a.modelInFrontmatter;
+  if (a.modelInFrontmatter) d.warnEl.textContent = agFrontmatterWarn(a.id);
+
+  // Modelo: options = "Herdar o padrão global" + items (+ sintética EB7). A
+  // seleção é o valor CRUDO (staged ?? a.model); não representável (EB16 —
+  // lista falhou) ⇒ o select fica em branco e "Herdar o padrão global" segue
+  // selecionável (limpa o override — EB16: PUT null funciona).
+  const staged = agStaged.get(a.id) || {};
+  d.modelSel.replaceChildren();
+  agAppendModelOptions(d.modelSel, AG_INHERIT, typeof a.model === 'string' ? a.model : '');
+  d.modelSel.value = typeof staged.model === 'string' ? staged.model : (a.model || '');
+
+  // Resumo read-only (D4): description/mode/color + permissions VERBATIM —
+  // <pre> preserva os espaços/quebras das linhas do BE (sem truncate/corromer;
+  // ausente ⇒ AG_NO_PERMS). Nada aqui é editável nem focoável.
+  d.summaryBody.replaceChildren();
+  const lines = [];
+  if (a.description) lines.push('description: ' + a.description);
+  if (a.mode) lines.push('mode: ' + a.mode);
+  if (a.color) lines.push('color: ' + a.color);
+  for (const text of lines) {
+    const div = document.createElement('div');
+    div.className = 'ag-summary-line';
+    div.textContent = text;
+    d.summaryBody.appendChild(div);
+  }
+  const permsHead = document.createElement('div');
+  permsHead.className = 'ag-summary-perms-head';
+  permsHead.textContent = AG_PERMS_LABEL;
+  const perms = document.createElement('pre');
+  perms.className = 'ag-perms';
+  perms.textContent = a.permissions.length ? a.permissions.join('\n') : AG_NO_PERMS;
+  d.summaryBody.append(permsHead, perms);
+
+  // Corpo do prompt (D4 — só o corpo; frontmatter é protegido): staged ??
+  // efetivo. Escrita no textarea SOMENTE quando o valor muda.
+  const stagedPrompt = typeof staged.prompt === 'string' ? staged.prompt : a.prompt;
+  if (d.promptTa.value !== stagedPrompt) d.promptTa.value = stagedPrompt;
+  const locked = agBusy() || agAgentsState === 'carregando';
+  d.promptTa.disabled = locked;
+
+  // Ações: Salvar só com edição local; loading + bloqueio de duplo clique
+  // (AC-2.6 — backstop: 409 do BE, lock único compartilhado §3.4).
+  d.saveBtn.disabled = locked || !agAgentDirty(a);
+  d.saveBtn.textContent = agSavingAgent ? AG_SAVING : AG_SAVE;
+  d.restoreBtn.disabled = locked;
+}
+
+// Dirty em espaço CRUDO (o que vai no corpo do PUT): baseline do model = a.model
+// (null ⇒ ''); staged '' significa limpar (null). "Não tocado" (sem staged.model)
+// ⇒ lado do model não está dirty. prompt: baseline = a.prompt (corpo VERBATIM
+// conforme carrega; o frontmatter é protegido §2.4 e nem chega aqui).
+function agAgentRawModel(a) {
+  return typeof a.model === 'string' && a.model ? a.model : '';
+}
+function agAgentDirty(a) {
+  const staged = agStaged.get(a.id);
+  if (!staged) return false;
+  if (typeof staged.model === 'string' && staged.model !== agAgentRawModel(a)) return true;
+  if (typeof staged.prompt === 'string' && staged.prompt !== a.prompt) return true;
+  return false;
+}
+function agGlobalDirty() {
+  return agStagedGlobal !== (agGlobalShown === null ? '' : agGlobalShown);
+}
+
+// Novo ciclo do usuário (troca de agente / nova edição de prompt ou modelo /
+// troca da seleção global): o feedback antigo ficou defasado — some limpo
+// (precedente cfgOnInput/MC §4.4.3), junto com a barra de confirmação aberta
+// (ela só faz sentido para o agente do ciclo corrente).
+function agClearCycle() {
+  agSaveError = null;
+  agRestoreError = null;
+  agSaveNote = '';
+  agRestoreDone = false;
+  agConfirmOpen = false;
+}
+
+// Seleção de agente (linha da lista): troca o agente selecionado ⇒ novo ciclo de
+// feedback. Clicar a linha já selecionada não faz nada (sem re-render, feedback
+// corrente preservado).
+function agSelectAgent(id) {
+  if (!cfgPanel || agSelectedId === id) return;
+  agClearCycle();
+  agSelectedId = id;
+  agRender();
+}
+
+// Snapshot do estado LOCAL (modelos staged + agente selecionado + edições por
+// agente) para o guard do refresh silencioso pós-200-sem-eco (D2): se o usuário
+// progredir além deste ponto, o refresh NÃO sobrescreve as edições em voo.
+// Entradas ordenadas por id para a serialização ser determinística.
+function agSnapshot() {
+  return JSON.stringify({
+    g: agStagedGlobal,
+    s: agSelectedId,
+    e: Array.from(agStaged.entries()).sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)),
+  });
+}
+
+// ---- cargas (§2.3/§2.6 — D2-A: contratos INTACTOS) ----
+// Wrapper mínimo com timeout (precedente §2: AbortSignal.timeout). NÃO lança em
+// 4xx/5xx — o corpo pode trazer `error` (texto do BE, exibido cru via
+// modelMsgClean). Rede/timeout/corpo ilegível ⇒ { ok:false, status:0, data:null }
+// (o chamador cai no genérico — o FE não inventa mensagem de falha de rede).
+function agFetchJSON(url, method, body, timeoutMs) {
+  const opts = { method, signal: AbortSignal.timeout(timeoutMs) };
+  if (body !== undefined) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = JSON.stringify(body);
+  }
+  return fetch(url, opts)
+    .then(async (res) => {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { ok: res.ok, status: res.status, data };
+    })
+    .catch(() => ({ ok: false, status: 0, data: null }));
+}
+
+// Falha de CARGA: estado 'erro' + mensagem ('' = genérica). Itens já carregados,
+// globalModel efetivo e seleções locais são MANTIDOS (EB16/precedente §7: a
+// seção segue funcional; o retry é EXPLÍCITO — botão na linha de erro).
+function agModelsFail(msg) {
+  agModelsState = 'erro';
+  agModelsErrorMessage = msg;
+}
+function agAgentsFail(msg) {
+  agAgentsState = 'erro';
+  agAgentsErrorMessage = msg;
+}
+
+// Apply da GET model-config — shape §2.3: { globalModel, models: { items, error,
+// cachedAt } }. Itens = ids 'provider/model' (string) — trim + filtro por
+// AG_MODEL_ID_RE (defensivo — C32). Falha PARCIAL (EB16: items null/ausente OU
+// models.error string) ⇒ estado 'erro' + retry; items JÁ CARREGADOS continuam.
+// O re-base da seleção staged só replace quando ela ainda bate com o baseline
+// anterior: escolha feita durante o estado 'erro' (retry) NÃO é pisada.
+function agApplyModels(data) {
+  if (!data || typeof data !== 'object') {
+    agModelsFail('');
+    return;
+  }
+  const m = data.models && typeof data.models === 'object' ? data.models : null;
+  const items = m && Array.isArray(m.items) ? m.items : null;
+  const prevBaseRaw = agGlobalShown === null ? '' : agGlobalShown;
+  const stagedBefore = agStagedGlobal;
+  const gm = data.globalModel;
+  agGlobalShown = typeof gm === 'string' && gm ? gm : null;
+  if (!items || (m && typeof m.error === 'string' && m.error)) {
+    agModelsState = 'erro';
+    agModelsErrorMessage = m && typeof m.error === 'string' ? modelMsgClean(m.error) : '';
+  } else {
+    agModelsState = 'pronto';
+    agModelsErrorMessage = '';
+    agModelsItems = items
+      .map((x) => (typeof x === 'string' ? x.trim() : ''))
+      .filter((x) => x && AG_MODEL_ID_RE.test(x));
+  }
+  agStagedGlobal = stagedBefore !== prevBaseRaw ? stagedBefore : (agGlobalShown === null ? '' : agGlobalShown);
+}
+
+// Apply da GET settings/agents — shape §2.6: agents[] com os 7 alfabéticos
+// (scanDefs() no BE — o FE NÃO reordena nem hardcode). Parse defensivo POR
+// ENTRADA (descarta id não-string — C32); defaults seguros nos campos opcionais
+// para o render nunca quebrar. A seleção corrente é mantida se o agente ainda
+// existir (refresh não desloca o usuário sem motivo).
+function agApplyAgents(data) {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.agents)) {
+    agAgentsFail('');
+    return;
+  }
+  const next = [];
+  for (const a of data.agents) {
+    if (!a || typeof a !== 'object' || typeof a.id !== 'string' || !a.id) continue;
+    next.push({
+      id: a.id,
+      name: typeof a.name === 'string' ? a.name : '',
+      model: typeof a.model === 'string' && a.model ? a.model : null,
+      overridden: !!a.overridden,
+      description: typeof a.description === 'string' ? a.description : '',
+      mode: typeof a.mode === 'string' ? a.mode : '',
+      color: typeof a.color === 'string' ? a.color : '',
+      permissions: Array.isArray(a.permissions) ? a.permissions.filter((p) => typeof p === 'string') : [],
+      prompt: typeof a.prompt === 'string' ? a.prompt : '',
+      modelInFrontmatter: !!a.modelInFrontmatter,
+    });
+  }
+  agAgents = next;
+  agAgentsState = 'pronto';
+  agAgentsErrorMessage = '';
+  if (agSelectedId && !next.some((x) => x.id === agSelectedId)) agSelectedId = '';
+}
+
+// Carga das duas seções (independentes — cada uma com sua linha de erro/retry).
+// Chamadas na 1ª visita por abertura (agEnter); o retry (botão) refaz a MESMA
+// carga — o seq protege contra fechamento/reabertura entre pedido e resposta.
+function agLoadModels() {
+  const seq = agSeq;
+  agModelsState = 'carregando';
+  agRender();
+  agFetchJSON('/api/model-config', 'GET', undefined, AG_GET_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || seq !== agSeq) return; // órfã (fechou/reabriu)
+    if (!r.ok) {
+      agModelsFail(r.data && typeof r.data.error === 'string' ? modelMsgClean(r.data.error) : '');
+    } else {
+      agApplyModels(r.data);
+    }
+    agMaybeLoaded();
+    agRender();
+  });
+}
+function agRetryModels() {
+  if (!cfgPanel || agBusy() || agModelsState === 'carregando') return;
+  agLoadModels();
+}
+
+function agLoadAgents() {
+  const seq = agSeq;
+  agAgentsState = 'carregando';
+  agRender();
+  agFetchJSON('/api/settings/agents', 'GET', undefined, AG_GET_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || seq !== agSeq) return;
+    if (!r.ok) {
+      agAgentsFail(r.data && typeof r.data.error === 'string' ? modelMsgClean(r.data.error) : '');
+    } else {
+      agApplyAgents(r.data);
+    }
+    agMaybeLoaded();
+    agRender();
+  });
+}
+function agRetryAgents() {
+  if (!cfgPanel || agBusy() || agAgentsState === 'carregando') return;
+  agLoadAgents();
+}
+
+// Ressincronização silenciosa pós-200 (D2 — PUT/DELETE SEM echo): as DUAS cargas
+// rodam de novo e só são aplicadas se o estado local NÃO divergiu do snapshot
+// tirado logo após o apply otimista — usuário progrediu além dele ⇒ mantém as
+// edições locais. Falha individual é silenciosa por decisão de UX (o estado
+// enviado já foi persistido; reabrir o painel recarrega tudo). Órfã ⇒ no-op.
+function agSilentRefresh(snap) {
+  const seq = agSeq;
+  Promise.all([
+    agFetchJSON('/api/model-config', 'GET', undefined, AG_GET_TIMEOUT_MS),
+    agFetchJSON('/api/settings/agents', 'GET', undefined, AG_GET_TIMEOUT_MS),
+  ]).then(([m, a]) => {
+    if (!cfgPanel || seq !== agSeq) return;
+    if (agSnapshot() !== snap) return; // usuário progrediu além do snapshot
+    if (m.ok) agApplyModels(m.data);
+    if (a.ok) agApplyAgents(a.data);
+    agRender();
+  }).catch(() => {}); // rede na ressincronização ⇒ estado atual continua valendo
+}
+
+// ---- ações ----
+// Select global: stageia a seleção ('' = limpar ⇒ null — a conversão acontece
+// SÓ na fronteira de rede, precedente C16). Novo ciclo: o feedback antigo
+// (✓/⚠ de outra operação) fica defasado e some.
+function agOnGlobalSelectChange(value) {
+  if (!cfgPanel) return;
+  agClearCycle();
+  agStagedGlobal = typeof value === 'string' ? value : '';
+  agRender();
+}
+
+// Modelo do agente: staged.model em espaço CRUDO ('' = herdar ⇒ null na fronteira).
+// Novo ciclo para o agente selecionado (feedback + barra de confirmação saem).
+function agOnAgentModelChange(value) {
+  if (!cfgPanel || !agSelectedId) return;
+  agClearCycle();
+  const staged = agStaged.get(agSelectedId) || {};
+  staged.model = typeof value === 'string' ? value : '';
+  agStaged.set(agSelectedId, staged);
+  agRender();
+}
+
+// Corpo do prompt (D4 — só o corpo; o frontmatter é protegido e nem chega
+// aqui). staged.prompt. Novo ciclo; o agRender só escreve no textarea quando o
+// valor dele muda (o caret da digitação é preservado).
+function agOnPromptInput(value) {
+  if (!cfgPanel || !agSelectedId) return;
+  agClearCycle();
+  const staged = agStaged.get(agSelectedId) || {};
+  staged.prompt = typeof value === 'string' ? value : '';
+  agStaged.set(agSelectedId, staged);
+  agRender();
+}
+
+// Salvar modelo global (AC-1.5/§7): PUT /api/settings/agents com { globalModel }
+// (corpo tudo-ou-nada — só o campo tocado; '' ⇒ null — EB4/EB16: null não
+// depende da lista de modelos). 200 = {ok:true, note} SEM echo (D2/AC-2.6):
+// apply otimista (o efetivo passa a ser o enviado ⇒ baseline limpo na hora),
+// ✓ note do BE + refresh silencioso com guard de snapshot. 4xx/5xx ⇒ texto do
+// BE na linha de status (modelMsgClean — F4); rede/timeout ⇒ genérica.
+// Loading + bloqueio de duplo clique (AC-2.6; backstop: 409 do lock BE).
+function agDoSaveGlobal() {
+  if (!cfgPanel || !agGlobalDirty() || agBusy()) return;
+  agClearCycle(); // novo ciclo: feedback de outras operações e confirmação saem
+  agSavingGlobal = true;
+  const seq = agSeq;
+  agRender();
+  const body = { globalModel: agStagedGlobal === '' ? null : agStagedGlobal };
+  agFetchJSON('/api/settings/agents', 'PUT', body, AG_PUT_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || seq !== agSeq) return; // órfã (fechou/reabriu)
+    agSavingGlobal = false;
+    if (r.ok) {
+      const value = body.globalModel; // otimista: o enviado É o persistido agora
+      agGlobalShown = value;
+      agStagedGlobal = value === null ? '' : value;
+      agSaveNote = r.data && typeof r.data.note === 'string' ? r.data.note : '';
+      const snap = agSnapshot(); // tirado DEPOIS do apply otimista
+      agSilentRefresh(snap);
+    } else {
+      agSaveError = r.data && typeof r.data.error === 'string' ? modelMsgClean(r.data.error) : '';
+    }
+    agRender();
+  });
+}
+
+// Salvar agente (AC-2.1/2.2/§7): PUT /api/settings/agents com { agents: { <id>:
+// patch } } — patch SÓ com os campos alterados (model: '' ⇒ null — herdar;
+// prompt: corpo D4; ausente ⇒ o BE não toca). Tudo-ou-nada do BE (EB11) — o FE
+// manda um agente por vez. 200 SEM echo: apply otimista (baseline assume o
+// enviado; staged do agente descartado — não fica phantom-dirty), ✓ note +
+// refresh silencioso com guard de snapshot.
+function agDoSaveAgent() {
+  if (!cfgPanel || !agSelectedId || agBusy()) return;
+  const a = agAgents.find((x) => x.id === agSelectedId);
+  if (!a || !agAgentDirty(a)) return;
+  agClearCycle();
+  agSavingAgent = true;
+  const seq = agSeq;
+  const id = agSelectedId;
+  agRender();
+  const staged = agStaged.get(id) || {};
+  const patch = {};
+  const hasModel = typeof staged.model === 'string' && staged.model !== agAgentRawModel(a);
+  const hasPrompt = typeof staged.prompt === 'string' && staged.prompt !== a.prompt;
+  if (hasModel) patch.model = staged.model === '' ? null : staged.model;
+  if (hasPrompt) patch.prompt = staged.prompt;
+  if (!hasModel && !hasPrompt) { agSavingAgent = false; agRender(); return; } // backstop (guard de dirty acima)
+  agFetchJSON('/api/settings/agents', 'PUT', { agents: { [id]: patch } }, AG_PUT_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || seq !== agSeq) return;
+    agSavingAgent = false;
+    if (r.ok) {
+      const entry = agAgents.find((x) => x.id === id);
+      if (entry) { // otimista: o enviado É o persistido agora
+        if (patch.model !== undefined) entry.model = patch.model;
+        if (patch.prompt !== undefined) entry.prompt = patch.prompt;
+      }
+      agStaged.delete(id);
+      agSaveNote = r.data && typeof r.data.note === 'string' ? r.data.note : '';
+      const snap = agSnapshot();
+      agSilentRefresh(snap);
+    } else {
+      agSaveError = r.data && typeof r.data.error === 'string' ? modelMsgClean(r.data.error) : '';
+    }
+    agRender();
+  });
+}
+
+// Restaurar padrão (AC-4.1/4.4/§7): DELETE /api/settings/agents/<id> — POR
+// agente, idempotente (sem override ⇒ 200) e NÃO toca globalModel (AC-4.4).
+// Sem echo: o staged local do agente é descartado (o restore É a intenção
+// explícita da barra de confirmação — mantê-lo criaria phantom-dirty contra o
+// baseline restaurado); otimista: override limpo (model null). ✓ + refresh
+// silencioso confirma/refina o conteúdo versionado completo (md byte-a-byte).
+// 4xx/5xx ⇒ texto do BE; rede/timeout ⇒ genérica.
+function agDoRestore() {
+  if (!cfgPanel || !agSelectedId || agBusy()) return;
+  agClearCycle(); // fecha a barra de confirmação (novo ciclo)
+  agRestoring = true;
+  const seq = agSeq;
+  const id = agSelectedId;
+  agRender();
+  agFetchJSON('/api/settings/agents/' + encodeURIComponent(id), 'DELETE', undefined, AG_PUT_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || seq !== agSeq) return;
+    agRestoring = false;
+    if (r.ok) {
+      const entry = agAgents.find((x) => x.id === id);
+      if (entry) entry.model = null; // otimista: override limpo
+      agStaged.delete(id);
+      agRestoreDone = true;
+      const snap = agSnapshot();
+      agSilentRefresh(snap);
+    } else {
+      agRestoreError = r.data && typeof r.data.error === 'string' ? modelMsgClean(r.data.error) : '';
+    }
+    agRender();
+  });
 }
 
 // ---------- stats do card (contrato §3 da demanda ux-status-agentes) ----------
@@ -2640,15 +3021,12 @@ function loop() {
 window.addEventListener('resize', resize);
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  // Prioridade de Esc (crit. 22 + §4.4/§4.5 da Feature B): com o painel de
-  // modelos aberto, Esc trata SÓ o painel — barra de descarte visível ⇒
-  // "Manter" (§4.5, nunca descarta), dirty ⇒ pede confirmação (barra),
-  // limpo ⇒ fecha SEM tocar no drawer (C22). Popover de desligar ⇒ fecha só
-  // o popover (não propaga); sem nenhum dos dois ⇒ o drawer fecha como antes.
-  // Painel de Configurações (demanda config-obsidian, §3.7): prioridade — com
-  // ele aberto, Esc fecha SÓ ele; depois segue a ordem original (C22).
+  // Prioridade de Esc: Painel de Configurações (demandas config-obsidian +
+  // config-agentes-modelos) ⇒ com ele aberto, Esc fecha SÓ ele (save em voo
+  // ⇒ ignorado — cfgRequestClose); depois o popover de desligar do chip
+  // Qwen4 (fecha só o popover — não propaga); sem nenhum dos dois ⇒ o drawer
+  // fecha como antes (C22).
   if (cfgPanel) { cfgRequestClose(); return; }
-  if (mcPanel) { mcRequestClose(); return; }
   if (modelPopover) { modelClosePopover(); return; }
   if (drawerAgentId !== null) closeDrawer();
 });

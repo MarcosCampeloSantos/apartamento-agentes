@@ -45,8 +45,31 @@ function defsDir() {
 // Frontmatter YAML simples entre as duas primeiras linhas `---` (regex, sem lib).
 // Retorna null quando o bloco não existe (arquivo malformado — sem frontmatter).
 function parseFrontmatter(text) {
-  const lines = text.split(/\r?\n/);
-  if (lines[0].trim() !== '---') return null;
+  const raw = frontmatterRaw(text);
+  if (!raw) return null;
+  // Reusa as MESMAS linhas/limites do frontmatterRaw (regra idêntica à do
+  // parser histórico: 1ª linha `---`, 2º `---` fecha; chaves single-line
+  // não-indentadas `chave: valor`). Indentadas são ignoradas em silêncio.
+  const fm = {};
+  for (let i = 1; i < raw.end; i++) {
+    const m = raw.lines[i].match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (m) fm[m[1]] = m[2];
+  }
+  return fm;
+}
+
+// Divisão RAW do arquivo: { fmRaw, lines, end, body } ou null se malformado.
+// - fmRaw: substring do início até o FIM DA LINHA do `---` fechador (byte a
+//   byte — inclui o `\r` de CRLF; NÃO re-serializa nada — TRAVA D4 da escrita
+//   de md: o server.js copia este trecho VERBATIM por cima do dado novo).
+// - lines/end: divisão por linha (end = índice da linha do fechador) — usado
+//   pelo parseFrontmatter e pela extração VERBATIM do bloco `permissions:`.
+// - body: texto após o `---` fechador (prompt efetivo; verbatim).
+// Malformado (1ª linha ≠ `---` ou sem par) => null — MESMA regra do scanDefs
+// (agente ausente em silêncio; nunca lança).
+function frontmatterRaw(text) {
+  const lines = String(text == null ? '' : text).split(/\r?\n/);
+  if (!lines.length || lines[0].trim() !== '---') return null;
   let end = -1;
   for (let i = 1; i < lines.length; i++) {
     if (lines[i].trim() === '---') {
@@ -55,12 +78,19 @@ function parseFrontmatter(text) {
     }
   }
   if (end === -1) return null;
-  const fm = {};
-  for (let i = 1; i < end; i++) {
-    const m = lines[i].match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
-    if (m) fm[m[1]] = m[2];
+  // Offset do fim da linha do fechador no texto original: soma dos
+  // comprimentos das linhas anteriores + seus EOLs reais (\r\n ou \n).
+  let off = 0;
+  const src = String(text == null ? '' : text);
+  for (let i = 0; i < end; i++) {
+    off += lines[i].length;
+    const nl = src.indexOf('\n', off);
+    off = nl === -1 ? src.length : nl + 1;
   }
-  return fm;
+  const lineEnd = src.indexOf('\n', off) === -1 ? src.length : src.indexOf('\n', off);
+  const fmRaw = src.slice(0, lineEnd); // inclui '---' + eventual \r de CRLF
+  const body = lineEnd === src.length ? '' : src.slice(src.indexOf('\n', lineEnd) + 1);
+  return { fmRaw, lines, end, body };
 }
 
 function stripQuotes(v) {
@@ -144,4 +174,82 @@ function emojiFor(id) {
   return EMOJIS[String(id == null ? '' : id).trim()] || '🤖';
 }
 
-module.exports = { scanDefs, nameFor, emojiFor };
+// Leitura RICA de um agente (demanda config-agentes-modelos — tela Gestão de
+// Agentes). Complementa scanDefs() (que segue mínimo p/ bridge.js). Regras:
+// - id deve ser base name de *.md de defsDir(); fora disto => null (nunca
+//   lança — MESMA política de silêncio do scanDefs; o server.js traduz em 404
+//   "rota não encontrada" p/ ids fora da whitelist do scanDefs).
+// - permissions: bloco top-level `permissions:` + TODAS as linhas indentadas
+//   seguintes VERBATIM (trava D4 — nunca re-serializa YAML). Ausente => [].
+// - modelInFrontmatter: true se o frontmatter declara `model:` (D1-A: modelo
+//   vive só no JSON da instância; se lido no md, o server avisa explicitamente).
+// - prompt (corpo após o `---` fechador) e frontmatterRaw (substring byte a
+//   byte até o fim da linha do fechador, inclui \r de CRLF) são usados pelo
+//   server.js para escrita fiel: copia o frontmatter VERBATIM e troca só o
+//   corpo (D4).
+function readAgentFile(id) {
+  const dir = defsDir();
+  if (!dir) return null;
+  const key = String(id == null ? '' : id);
+  if (!key || /[\/\\\0]/.test(key)) return null; // separador/NUL no id => fora
+  let text;
+  try {
+    text = fs.readFileSync(path.join(dir, key + '.md'), 'utf8');
+  } catch {
+    return null; // ausente/ilegível — silêncio
+  }
+  let raw;
+  try {
+    raw = frontmatterRaw(text);
+  } catch {
+    raw = null;
+  }
+  if (!raw) return null; // malformado — agente ausente (mesma regra do scanDefs)
+  const fm = parseFrontmatter(text) || {};
+  // Bloco permissions VERBATIM: linha `permissions:` + linhas indentadas
+  // seguintes (^\s+\S). Linha em branco interrompe o bloco (conservador —
+  // os arquivos reais do repo não têm branco dentro do bloco).
+  const permissions = [];
+  for (let i = 1; i < raw.end; i++) {
+    const m = raw.lines[i].match(/^([A-Za-z0-9_-]+)\s*:/);
+    if (m && m[1] === 'permissions') {
+      permissions.push(raw.lines[i]);
+      let j = i + 1;
+      while (j < raw.end && /^\s+\S/.test(raw.lines[j])) {
+        permissions.push(raw.lines[j]);
+        j++;
+      }
+      break; // só o 1º bloco permissions (YAML válido não repete chave)
+    }
+  }
+  return {
+    id: key,
+    file: path.join(dir, key + '.md'),
+    frontmatter: fm,
+    frontmatterRaw: raw.fmRaw,
+    permissions,
+    modelInFrontmatter: Object.prototype.hasOwnProperty.call(fm, 'model'),
+    prompt: raw.body,
+    rawText: text,
+  };
+}
+
+// Texto cru de um agente (frontmatter+corpo, byte a byte) ou null. Usado
+// pelo server.js como fonte de seeding de frontmatter quando o arquivo da
+// instância ainda não existe (cadeia: alvo > config-site > defsDir).
+function readAgentRaw(id) {
+  const dir = defsDir();
+  if (!dir) return null;
+  const key = String(id == null ? '' : id);
+  if (!key || /[\/\\\0]/.test(key)) return null;
+  try {
+    return fs.readFileSync(path.join(dir, key + '.md'), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+// frontmatterRaw exportado p/ o server.js (bloco Configurações -> Agentes):
+// escrita de md precisa copiar o frontmatter VERBATIM (TRAVA D4). bridge.js
+// consome apenas scanDefs/nameFor — adição aditiva, não quebra ninguém.
+module.exports = { scanDefs, nameFor, emojiFor, readAgentFile, readAgentRaw, frontmatterRaw };

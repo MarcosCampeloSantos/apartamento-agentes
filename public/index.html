@@ -44,16 +44,10 @@
           <span class="dot"></span>
           <span class="hud-chip-text"><span class="hud-chip-label">Qwen4</span> <span class="hud-chip-value">—</span></span>
         </button>
-        <!-- Entrada do modo de configuração de modelos (demanda agent_model_config,
-             spec §3.2): MESMO grupo do chip Qwen4, IMEDIATAMENTE depois dele.
-             O painel é criado/removido em app.js (build-on-open — lição F1). -->
-        <button class="drawer-chip hud-chip hud-chip-btn hud-model-config" id="btn-model-config" type="button"
-                aria-expanded="false" aria-controls="hud-model-config-panel"
-                aria-label="Modo de configuração dos modelos dos agentes" title="Modo de configuração dos modelos dos agentes">
-          <span class="hud-chip-text"><span aria-hidden="true">⚙️</span> Modelos</span>
-        </button>
         <!-- Entrada das configurações do site (demanda config-obsidian, handoff
-             §3.7.1): MESMO grupo do chip "⚙️ Modelos", IMEDIATAMENTE depois dele.
+             §3.7.1): após o grupo de métricas/controle. A gestão de modelos dos
+             agentes vive DENTRO deste painel (seção Agentes — demanda
+             config-agentes-modelos); o chip avulso "⚙️ Modelos" foi removido.
              O painel é criado/removido em app.js (build-on-open — lição F1). -->
         <button class="drawer-chip hud-chip hud-chip-btn hud-config" id="btn-config" type="button"
                 aria-expanded="false" aria-controls="hud-config-panel"
