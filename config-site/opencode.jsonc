@@ -1,0 +1,74 @@
+// config-site/opencode.jsonc - config do runtime isolado do site (demanda
+// portabilidade-instancia, contrato sec. 6 - repo-first). Derivado do profile
+// global do usuario em 2026-12-23 e SANITIZADO: NENHUM segredo aqui (AC5).
+//
+// - provider "basalt": baseURL local http://127.0.0.1:8080/v1 (qwen4) - nao
+//   exige segredo (S2b); "apiKey": "local" e placeholder nao-secreto.
+// - provider "ollama-colab" do profile global: EXCLUIDO (ngrok externo, fora
+//   do escopo do site - decisao registrada no spike F0).
+// - provider "opencode" (built-in, gpt-5.4-nano para title/summary/compaction):
+//   nao precisa de bloco aqui; exige auth opencode para title generation - sem
+//   ela o title fica default (nao-fatal, contrato sec. 10/achado (f)).
+// - credenciais reais: SOMENTE em .instance\data\opencode\auth.json
+//   (gitignored; provisionamento pela ordem do contrato sec. 6).
+// - MCPs: exigem npx/node no PATH (contrato sec. 10/achado (e)).
+// - agent.tech-lead.model mantido do profile global (paridade AC6).
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "playwright": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "@playwright/mcp@latest"
+      ]
+    },
+    "chrome-devtools": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "chrome-devtools-mcp@latest"
+      ]
+    },
+    "exa": {
+      "type": "remote",
+      "url": "https://mcp.exa.ai/mcp"
+    }
+  },
+  "provider": {
+    "basalt": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Basalt (Local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "qwen4": {
+          "name": "Qwen4-35B-A3B",
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "model": "basalt/qwen4",
+  "agent": {
+    "tech-lead": {
+      "model": "google/gemini-helium"
+    }
+  }
+}

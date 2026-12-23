@@ -14,8 +14,8 @@
 #      exe --version == pin (falha com mensagem clara em qualquer divergencia).
 #
 # Envs:
-#   SERVE_SITE_DIR  mesmo override do start-serve.ps1 (default F1: <repo>\.opencode-site;
-#                   a partir da F2: <repo>\.instance). -SiteDir tem preferencia.
+#   SERVE_SITE_DIR  mesmo override do start-serve.ps1 (default: <repo>\.instance -
+#                   contrato sec. 5/D5; mudou de .opencode-site na F2). -SiteDir tem preferencia.
 #
 # Requisito (contrato sec. 10): node/npx NO PATH para instalar (npm). O serve em si e
 # self-contained (binario Bun do pacote npm) - node NAO e necessario para rodar.
@@ -42,9 +42,10 @@ try { $RepoDir = [System.IO.Path]::GetFullPath($RepoDir) } catch {
   exit 1
 }
 
-# dir da instancia (mesma logica de resolucao do start-serve.ps1 - F1: .opencode-site).
+# dir da instancia (mesma logica de resolucao do start-serve.ps1 - default .instance,
+# contrato sec. 5/D5; mudou de .opencode-site na F2).
 if (-not $SiteDir) { $SiteDir = $env:SERVE_SITE_DIR }
-if (-not $SiteDir) { $SiteDir = Join-Path $RepoDir '.opencode-site' }
+if (-not $SiteDir) { $SiteDir = Join-Path $RepoDir '.instance' }
 try { $SiteDir = [System.IO.Path]::GetFullPath($SiteDir) } catch {
   Write-Output ('ERRO: SiteDir invalido: ' + $SiteDir)
   exit 1

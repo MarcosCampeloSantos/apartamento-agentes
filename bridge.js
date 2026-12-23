@@ -6,13 +6,22 @@ const path = require('path');
 const { scanDefs, nameFor } = require('./agent-defs');
 
 const API = 'http://localhost:3000';
+// DB principal (instancia TUI do usuario): permanece HARDCODED - fora de escopo
+// (contrato §5 da demanda portabilidade-instancia). Degradação graciosa se o
+// arquivo nao existir (maquina nova): o tick segue só com o DB do site (ver tick()).
 const DB = 'C:/Users/marco/.local/share/opencode/opencode.db';
 // Dual-read (demanda chat-agentes §1): DB do runtime isolado do site
 // (opencode serve da instância do site). Só é consultado quando o arquivo
 // existe; leitura readOnly com as MESMAS queries do DB principal. A união é
 // por agente: a atividade mais recente (sessão/part) entre os dois DBs vence
 // o card. A fonte 'global' (tech-lead) continua SÓ no DB principal (R1).
-const SITE_DB = path.join(__dirname, '.opencode-site', 'data', 'opencode', 'opencode.db');
+// Fonte ÚNICA do dir da instância (demanda portabilidade-instancia, contrato
+// §5/achado (g)): SERVE_SITE_DIR - a MESMA env do start-serve.ps1 - default
+// <repo>\.instance (F2; antes era .opencode-site hardcoded).
+const SITE_DIR = process.env.SERVE_SITE_DIR
+  ? path.resolve(process.env.SERVE_SITE_DIR)
+  : path.join(__dirname, '.instance');
+const SITE_DB = path.join(SITE_DIR, 'data', 'opencode', 'opencode.db');
 const LOOP_MS = 3000;
 // BRIDGE_IDLE_SECONDS: segundos sem atividade para considerar o agente ocioso
 // (default 120s). Mesmo padrão de config do server.js (Number(process.env.X) || default).
@@ -1062,7 +1071,10 @@ function latestActivity(db, agentId) {
 
 // Escolhe a fonte do card byAgent: DB com atividade mais recente vence.
 // Sem siteDb => comportamento IDÊNTICO ao anterior (só DB principal).
+// Sem mainDb (degradação §5 - máquina nova): só o DB do site; sem nenhum dos
+// dois => res null (nenhum card a publicar neste tick - o tick já ter saído).
 function pickByAgent(mainDb, siteDb, agentId) {
+  if (!mainDb) return siteDb ? { db: siteDb, res: agentState(siteDb, agentId) } : { db: null, res: null };
   if (!siteDb) return { db: mainDb, res: agentState(mainDb, agentId) };
   const tMain = latestActivity(mainDb, agentId);
   const tSite = latestActivity(siteDb, agentId);
@@ -1229,11 +1241,17 @@ async function push(name, state, insights, stats) {
 }
 
 async function tick() {
-  let db;
+  // Degradação graciosa (demanda portabilidade-instancia, contrato §5): o DB
+  // global (constante DB, hardcoded - fora de escopo) pode NÃO existir em
+  // máquina nova => db=null e o tick roda SÓ com o DB do site (cards byAgent);
+  // o card 'global' (R1: só DB principal) fica sem fonte e é pulado neste
+  // tick. Sem nenhuma das fontes => return silencioso (mesma postura do
+  // código anterior em erro de abertura do DB - nunca crash no loop).
+  let db = null;
   try {
     db = new DatabaseSync(DB, { readOnly: true });
   } catch {
-    return;
+    db = null;
   }
   // Dual-read (demanda chat-agentes §1): o DB do site só abre quando o arquivo
   // existe; ilegível => degradação silenciosa (só o principal). Abrir/fechar
@@ -1244,6 +1262,7 @@ async function tick() {
   } catch {
     siteDb = null;
   }
+  if (!db && !siteDb) return;
   try {
     const sources = buildSources();
     for (const src of sources) {
@@ -1254,7 +1273,9 @@ async function tick() {
         dbUse = picked.db;
         res = picked.res;
       } else {
-        res = globalState(db); // R1: fonte global continua SÓ no DB principal
+        // R1: fonte global continua SÓ no DB principal - sem DB principal
+        // (degradação §5) não há card a publicar neste tick (null => continue).
+        res = db ? globalState(db) : null;
       }
       if (!res) continue;
       // userEvents somente para fonte global (spec §4.5 — cards de subagente
@@ -1262,15 +1283,26 @@ async function tick() {
       // delegação, já representado pela entrada task).
       const insights = res.state && res.sessionId ? buildInsights(dbUse, res.sessionId, { userEvents: src.kind === 'global' }) : null;
       // Stats: união com o DB do site quando ele existe (soma de sessões +
-      // pico máximo); sem ele, idêntico ao comportamento anterior.
-      const stats =
-        src.kind === 'byAgent' && siteDb
-          ? mergeAgentStats(buildAgentStats(db, originAgentsOf(src)), buildAgentStats(siteDb, originAgentsOf(src)))
-          : buildAgentStats(db, originAgentsOf(src));
+      // pico máximo); sem ele, idêntico ao comportamento anterior. A
+      // semântica de mergeAgentStats é INTACTA em todos os caminhos antigos;
+      // a degradação §5 (db principal ausente por completo) fica isolada no
+      // ramo !db && siteDb: stats só do site.
+      let stats;
+      if (src.kind === 'byAgent') {
+        if (!db && siteDb) {
+          stats = buildAgentStats(siteDb, originAgentsOf(src));
+        } else {
+          stats = siteDb
+            ? mergeAgentStats(buildAgentStats(db, originAgentsOf(src)), buildAgentStats(siteDb, originAgentsOf(src)))
+            : buildAgentStats(db, originAgentsOf(src));
+        }
+      } else {
+        stats = db ? buildAgentStats(db, originAgentsOf(src)) : null;
+      }
       await push(src.site, res.state, insights, stats);
     }
   } finally {
-    db.close();
+    if (db) db.close();
     if (siteDb) {
       try {
         siteDb.close();
