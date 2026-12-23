@@ -174,6 +174,76 @@ function emojiFor(id) {
   return EMOJIS[String(id == null ? '' : id).trim()] || '🤖';
 }
 
+// ---- Roster fixo (demanda orquestracao-fixa — 2026-12-23) ----
+// Os 7 agentes padrão da orquestração são default HARDCODED no código: o
+// sync do site (server.js syncAutoAgents, via withCanonical) garante os 7
+// cards MESMO se o diretório de defs sumir/mudar (instância, config-site e
+// global). Os valores espelham o frontmatter de `config-site/agents/*.md`
+// (fonte versionada — quando o arquivo existe ele VENCE no merge; esta cópia
+// é apenas fallback). Manutenção: ao editar os defs canônicos no config-site,
+// reespelhar aqui manualmente.
+const CANONICAL_DEFS = Object.freeze([
+  Object.freeze({
+    id: 'analista',
+    description: 'Analista (Assistente Rápido) — via rápida da equipe: respostas diretas e curtas, localizar arquivos/URLs/logs, inspeções sem efeito colateral (git status, git log, git diff, buscas no código) e causas prováveis de erros; somente leitura (edição e git de escrita negados pela plataforma); demandas que exijam edição param no diagnóstico e são encaminhadas ao Tech Lead',
+    mode: 'all',
+    color: '#22d3ee',
+  }),
+  Object.freeze({
+    id: 'back-end',
+    description: 'Back-end integral da equipe — regras de negócio, APIs, banco de dados, segurança e performance no servidor; alinha contratos via Tech Lead',
+    mode: 'all',
+    color: '#a78bfa',
+  }),
+  Object.freeze({
+    id: 'devops',
+    description: 'DevOps — Git e entrega: checagem git somente leitura (sequencial, quando acionado pelo Tech Lead — nunca em paralelo ao Produto), cria a branch dedicada sob demanda do Tech Lead (antes de liberar Front-end/Back-end); após aprovação do QA liberada pelo Tech Lead revisa diff/configs, commita em Conventional Commits, faz git merge --no-ff na main, remove a branch local e limpa a pasta Temp da demanda; qualquer git push (inclusive da branch) só com autorização explícita do usuário',
+    mode: 'all',
+    color: '#fb923c',
+  }),
+  Object.freeze({
+    id: 'front-end',
+    description: 'Front-end integral da equipe — interface, usabilidade, responsividade, estilização e integração cliente; segue a especificação de UX do Produto quando acionado; alinha contratos de dados via Tech Lead',
+    mode: 'all',
+    color: '#f472b6',
+  }),
+  Object.freeze({
+    id: 'produto',
+    description: 'Produto — especificação de telas e UX: layout, hierarquia visual, estados da tela, fluxos de interação e critérios objetivamente testáveis para o QA; acionado imediatamente pelo Tech Lead em demandas relevantes de tela/UX, em modo somente leitura sobre o repositório (sem esperar branch), antes de congelar o contrato de API',
+    mode: 'all',
+    color: '#facc15',
+  }),
+  Object.freeze({
+    id: 'qa',
+    description: 'QA — valida a solução integrada contra 100% das premissas originais e, quando o Produto foi acionado, contra os critérios UX objetivamente testáveis dele; testa exclusivamente na mesma branch usada por Front-end/Back-end (informando o nome da branch no relatório de aprovação); reporta ao Tech Lead, que roteia o retrabalho ao responsável (máx. 3 ciclos) e, na aprovação, libera o DevOps (validação, git merge --no-ff na main e remoção da branch local)',
+    mode: 'all',
+    color: '#4ade80',
+  }),
+  Object.freeze({
+    id: 'tech-lead',
+    description: 'Orquestrador hub-and-spoke da equipe — ponto único de contato com o usuário e de roteamento (executivos não delegam entre si); analisa e inicia o fluxo, é o único gatilho da branch (aciona DevOps uma única vez, antes de liberar Front-end/Back-end), aciona Produto imediatamente em demandas relevantes de tela/UX (somente leitura, sem esperar branch), freezeia o contrato, Divide o trabalho, roteia retrabalho e aprovação do QA, libera o merge e consolida a entrega final; único agente que escreve fatos duráveis no Obsidian',
+    mode: 'primary',
+    color: '#60a5fa',
+  }),
+]);
+
+// Merge do scan com o roster fixo: defs escaneadas vencem por id (o arquivo
+// é a fonte mais rica — description/mode/color reais); ids canônicos ausentes
+// do scan entram com o fallback hardcoded. Ordenado por id (mesma ordem do
+// scanDefs). bridge.js NÃO usa (mantém scanDefs puro — o espelhamento deriva
+// dos defs reais do runtime; em operação normal o Sync-Config preenche os 7
+// na instância antes do spawn).
+function withCanonical(defs) {
+  const list = Array.isArray(defs) ? defs.filter((d) => d && d.id) : [];
+  const seen = new Set(list.map((d) => String(d.id)));
+  const merged = list.slice();
+  for (const c of CANONICAL_DEFS) {
+    if (!seen.has(c.id)) merged.push({ id: c.id, description: c.description, mode: c.mode, color: c.color });
+  }
+  merged.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  return merged;
+}
+
 // Leitura RICA de um agente (demanda config-agentes-modelos — tela Gestão de
 // Agentes). Complementa scanDefs() (que segue mínimo p/ bridge.js). Regras:
 // - id deve ser base name de *.md de defsDir(); fora disto => null (nunca
@@ -252,4 +322,6 @@ function readAgentRaw(id) {
 // frontmatterRaw exportado p/ o server.js (bloco Configurações -> Agentes):
 // escrita de md precisa copiar o frontmatter VERBATIM (TRAVA D4). bridge.js
 // consome apenas scanDefs/nameFor — adição aditiva, não quebra ninguém.
-module.exports = { scanDefs, nameFor, emojiFor, readAgentFile, readAgentRaw, frontmatterRaw };
+// withCanonical/CANONICAL_DEFS (roster fixo — demanda orquestracao-fixa)
+// também são aditivos: bridge.js segue com scanDefs puro.
+module.exports = { scanDefs, withCanonical, CANONICAL_DEFS, nameFor, emojiFor, readAgentFile, readAgentRaw, frontmatterRaw };

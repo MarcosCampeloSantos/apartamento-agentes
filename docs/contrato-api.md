@@ -1234,6 +1234,16 @@ vault real, DB global, `bridge.js`, chat existente, `deploy-site.ps1`.
 `git status`/`git ls-files` sem vazamento de `data/` ou `.instance/`
 (gitignore já cobre).
 
+> Update 2026-12-23 (demanda **orquestracao-fixa** — ver seção "Demanda
+> orquestracao-fixa" no fim deste documento): a trava deste §5 foi AJUSTADA —
+> o PUT passa a criar a estrutura padrão de orquestração NO VAULT (somente o
+> AUSENTE: dir `<projectDir>`, `indexFile`, `decisionsFile`,
+> `orquestracao.md`, `equipe-e-fluxo.md`); conteúdo existente do vault NUNCA é
+> sobrescrito/modificado/apagado (a proibição acima vale para escrita fora
+> dessa criação; GET e `/test` seguem read-only estritos). Além disso o
+> roster de 7 agentes virou FIXO no código (auto-registro: cards canônicos
+> nunca são removidos pelo sync).
+
 ### 6. Padrões repo (herdados — SEM mudanças)
 
 405 `método não permitido`; 404 `rota não encontrada`; 400 `JSON inválido`/
@@ -1425,3 +1435,77 @@ antiga compartilham o lock `configWriteLock` (concorrente ⇒ 409
 - `scanDefs()` sombra parcialmente quando o dir de agents da instância
   existe com só alguns `.md` (em operação normal o Sync preenche todos os
   7 antes do spawn — listagem completa).
+
+## Demanda orquestracao-fixa (2026-12-23) — seção vigente
+
+Duas entregas pedidas pelo usuário: (1) a orquestração padrão dos 7 agentes
+fica FIXA no código; (2) ao configurar o vault no `PUT
+/api/settings/obsidian`, o site cria automaticamente a estrutura padrão de
+orquestração no vault. Ajusta a seção "Demanda config-obsidian" (trava do §5
++ sequência/note do §3) e o auto-registro de agentes (README "Criando um
+agente real"). BE = `server.js` + `agent-defs.js`; FE sem mudança (o 200 do
+PUT já exibe o `note` retornado).
+
+### 1. Roster fixo de 7 agentes (código)
+
+- `agent-defs.js` ganha `CANONICAL_DEFS` (Object.freeze, 7 entradas
+  `{id, description, mode, color}` espelhando o frontmatter de
+  `config-site/agents/*.md`) e `withCanonical(defs)` — merge em que a def
+  escaneada VENCE por id (o arquivo é a fonte mais rica) e ids canônicos
+  ausentes do scan entram com o fallback hardcoded; resultado ordenado por id
+  (mesma ordem do `scanDefs`). `module.exports` aditivo (bridge.js não usa).
+- `server.js syncAutoAgents` passa a usar `withCanonical(scanDefs())`:
+  - **CRIAÇÃO**: os 7 cards canônicos existem sempre — mesmo com o diretório
+    de defs vazio/ausente/mudou (role = descrição canônica truncated;
+    emoji/nome via `nameFor`/`emojiFor`; demais campos idênticos à criação
+    atual);
+  - **REMOÇÃO**: auto-cards canônicos NUNCA são removidos (`defIds` resultante
+    sempre os contém); def removido só remove o card automático NÃO canônico
+    (comportamento anterior preservado para defs extras);
+  - Cards manuais (`POST /api/agents`) e fix R7 (adoção de defId por nome)
+    INALTERADOS; `DELETE /api/agents/<id>` de card canônico continua 200, mas
+    o próximo sync o recria (self-healing = "fixo"); rotas `/api/agents` sem
+    mudança de shape/status.
+- `bridge.js` INALTERADO (segue com `scanDefs` puro — o espelhamento deriva
+  dos defs reais do runtime).
+
+### 2. Estrutura padrão de orquestração no vault (PUT obsidian)
+
+Alvos — criados SOMENTE se AUSENTES; existentes são byte-idênticos após o
+PUT (nunca sobrescritos/modificados/apagados):
+
+1. `<vault>\<projectDir>\` (dir, `mkdir recursive`);
+2. `<vault>\<indexFile>` — template mínimo: `# Índice` + wikilinks para as 2
+   notas de orquestração (em `<projectDir>/`) e para `<decisionsFile>`;
+3. `<vault>\<decisionsFile>` — template mínimo: `# Decisões` + convenção de
+   log `AAAA-MM-DD | tópico: decisão seca`;
+4. `<vault>\<projectDir>\orquestracao.md` — template canônico: visão geral +
+   tabela dos 7 fixos + pipeline hub-and-spoke + handoffs;
+5. `<vault>\<projectDir>\equipe-e-fluxo.md` — template canônico: equipe +
+   fluxo de delegação + handoffs.
+
+- Conteúdo = constantes no código (orquestração FIXA); wikilinks derivam dos
+  campos do settings (basenames sem `.md`; caminho do projeto normalizado
+  com `/`).
+- Sequência do PUT (D2 v2): validar corpo -> gate vault -> validação dos
+  campos -> pré-validar marcadores do AGENTS.md -> mkdir dirs ->
+  **estrutura no vault** -> gravar settings.json -> gravar bloco. Falha de fs
+  na estrutura => `500` `não foi possível criar a estrutura de orquestração
+  no vault: <motivo>` SEM nenhum estado persistido (settings/AGENTS.md
+  intactos); repetir o PUT é idempotente.
+- `OBS_SAVE_NOTE` (literal do `note` do 200): texto anterior + "A estrutura
+  padrão de orquestração é criada no vault quando ausente — conteúdo
+  existente nunca é sobrescrito."
+- GET `/api/settings/obsidian` e `POST /api/settings/obsidian/test`:
+  INALTERADOS (read-only estrito).
+
+### 3. QA
+
+- Smoke isolado (porta 3199, `--no-sim`, envs isoladas `AGENTS_DATA_FILE`/
+  `SETTINGS_DATA_FILE`/`CHAT_DB_FILE`/`OPENCODE_AGENTS_DIR`=temp vazio/
+  `SERVE_SITE_DIR`=temp/`OPENCODE_SITE_PORT`=4097/`AGENT_SYNC_MS`=2000):
+  (a) 7 cards canônicos criados com defs vazio; (b) DELETE de card canônico +
+  sync ⇒ recriado; DELETE de def NÃO canônico remove o card (legado
+  preservado); (c) PUT obsidian cria a estrutura no vault temp; re-PUT após
+  edição do usuário preserva o conteúdo existente byte a byte; (d) produção
+  3000/4096 intacta antes/depois; portas de teste livres ao fim.

@@ -7,7 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
 const { spawn } = require('child_process');
-const { scanDefs, nameFor, emojiFor, readAgentFile, readAgentRaw, frontmatterRaw } = require('./agent-defs');
+const { scanDefs, withCanonical, nameFor, emojiFor, readAgentFile, readAgentRaw, frontmatterRaw } = require('./agent-defs');
 // SQLite nativo do node (precedente bridge.js:3) — projeto zero-dep; o
 // ExperimentalWarning do node:sqlite é aceito (mesmo precedente do bridge).
 const { DatabaseSync } = require('node:sqlite');
@@ -1980,14 +1980,21 @@ async function agentsSettingsDelete(agentId) {
 // Configuração de Obsidian/Memória durável da INSTÂNCIA do site: persistência
 // local + bloco delimitado no AGENTS.md da instância + diagnóstico read-only.
 // Contrato congelado: docs/contrato-api.md — seção "Demanda config-obsidian"
-// (v1.0, 2026-12-23). TRAVA ESTRUTURAL de escrita (contrato §"Trava de
-// escrita"): alvos permitidos e NADA MAIS —
+// (v1.0, 2026-12-23) + ajuste da demanda orquestracao-fixa (2026-12-23).
+// TRAVA ESTRUTURAL de escrita (contrato §"Trava de escrita"): alvos
+// permitidos e NADA MAIS —
 //   (1) <repo>\data\settings.json (+ env SETTINGS_DATA_FILE override p/ QA);
 //   (2) <instanceConfigDir()>\AGENTS.md — CONSTANTE; nenhum input do usuário
 //       compõe caminho de escrita (campos do corpo são DADOS; travessia/
-//       absoluto/`..` rejeitados na validação — defesa em profundidade).
-// Escrita em ~\.config\opencode\** (global), config-site\, .opencode-site\,
-// vault do usuário e DB global é IMPOSSÍVEL por construção nessas rotas.
+//       absoluto/`..` rejeitados na validação — defesa em profundidade);
+//   (3) estrutura padrão de orquestração NO VAULT (demanda
+//       orquestracao-fixa): SOMENTE criação do que está AUSENTE (dir
+//       <projectDir>, indexFile, decisionsFile, orquestracao.md,
+//       equipe-e-fluxo.md) — conteúdo existente NUNCA é
+//       sobrescrito/modificado/apagado; GET e /test seguem read-only
+//       estritos.
+// Escrita em ~\.config\opencode\** (global), config-site\, .opencode-site\ e
+// DB global é IMPOSSÍVEL por construção nessas rotas.
 // SEM guard 503 serve_down (file-based — funciona com serve :4096 fora do ar).
 // Envs novas (docs/contrato-api.md): SETTINGS_DATA_FILE, OBSIDIAN_VAULT_PATH.
 
@@ -2012,8 +2019,9 @@ const OBS_DEFAULTS = Object.freeze({
 });
 const OBS_FIELDS = ['vaultPath', 'indexFile', 'decisionsFile', 'projectDir'];
 
-// Literal do note do 200 do PUT (contrato D2 — texto aprovado pelo usuário).
-const OBS_SAVE_NOTE = 'Configuração salva na instância do site. Os agentes passam a usar esses caminhos a partir das próximas sessões — se não tiverem efeito, reinicie o serve do site (start-serve.ps1).';
+// Literal do note do 200 do PUT (contrato D2 v2 — demanda orquestracao-fixa;
+// texto anterior + frase da estrutura de orquestração, aprovado pelo usuário).
+const OBS_SAVE_NOTE = 'Configuração salva na instância do site. Os agentes passam a usar esses caminhos a partir das próximas sessões — se não tiverem efeito, reinicie o serve do site (start-serve.ps1). A estrutura padrão de orquestração é criada no vault quando ausente — conteúdo existente nunca é sobrescrito.';
 
 // Lock ÚNICO do PUT de settings (precedente configWriteLock do model-config;
 // variável dedicada para não acoplar as rotas). Cobre validação + escrita
@@ -2066,8 +2074,11 @@ function settingsShortReason(err) {
 
 // Gate do vault (§2.2 — ordem FIXA, reporta a PRIMEIRA falha):
 // vazio -> não absoluto -> não existe -> não é diretório -> sem leitura -> sem
-// escrita. READ-ONLY estrito: só stat/access — NUNCA criar/modificar/apagar no
-// vault (QA verifica hash/mtime antes/depois — AC-2.7). Returns reason|null.
+// escrita. O gate em si só faz stat/access; a escrita no vault (só no PUT)
+// limita-se à criação da estrutura padrão AUSENTE (demanda orquestracao-fixa
+// — nunca sobrescreve/modifica/apaga existente; QA verifica hash/mtime dos
+// arquivos pré-existentes). GET e /test seguem read-only estritos.
+// Returns reason|null.
 function checkVaultPath(raw) {
   const s = String(raw == null ? '' : raw).trim();
   if (!s) return 'caminho vazio — informe o caminho do vault';
@@ -2284,11 +2295,122 @@ function obsBuildAgentsMd(mode, orig, lines) {
   return orig.slice(0, sIdx) + lines.join(eol) + eol + orig.slice(suffixStart);
 }
 
+// ---- estrutura padrão de orquestração no vault (demanda orquestracao-fixa)
+// Criada pelo PUT APÓS passar o gate: dir <projectDir>, indexFile,
+// decisionsFile, orquestracao.md e equipe-e-fluxo.md — CRIAÇÃO SOMENTE do que
+// está AUSENTE (arquivo existente é byte-idêntico após o PUT: nunca
+// sobrescreve/modifica/apaga). Conteúdo = template canônico da orquestração
+// FIXA (roster 7 + pipeline hub-and-spoke); wikilinks usam os campos do
+// settings (basename sem .md; caminho do projeto normalizado com `/`).
+const OBS_ORCH_BASE = 'orquestracao';
+const OBS_EQUIPE_BASE = 'equipe-e-fluxo';
+
+function obsWikiBase(file) {
+  return String(file == null ? '' : file).trim().replace(/\.md$/i, '');
+}
+
+function obsProjNorm(projectDir) {
+  return String(projectDir == null ? '' : projectDir).split(/[\\/]+/).filter(Boolean).join('/');
+}
+
+function obsIndexLines(o) {
+  const proj = obsProjNorm(o.projectDir);
+  return [
+    '# Índice',
+    '',
+    `- [[${proj}/${OBS_ORCH_BASE}|Orquestração dos agentes]] · [[${proj}/${OBS_EQUIPE_BASE}|Equipe e fluxo]] · [[${obsWikiBase(o.decisionsFile)}|Decisões]]`,
+  ];
+}
+
+function obsDecisionsLines() {
+  return [
+    '# Decisões',
+    '',
+    'Log de decisões — 1 linha por fato: `AAAA-MM-DD | tópico: decisão seca`.',
+  ];
+}
+
+function obsOrchLines(o) {
+  const dec = obsWikiBase(o.decisionsFile);
+  const idx = obsWikiBase(o.indexFile);
+  return [
+    '# Apartamento de Agentes — Orquestração',
+    '',
+    `Equipe: [[${OBS_EQUIPE_BASE}|Equipe e fluxo]] · Índice: [[${idx}|Índice]] · Decisões: [[${dec}|Decisões]]`,
+    '',
+    'Orquestração hub-and-spoke FIXA: todo roteamento passa pelo Tech Lead; executivos não delegam entre si. Equipe padrão de 7 agentes — roster fixo garantido pelo site (`agent-defs.js`/`server.js`).',
+    '',
+    '## Equipe (7 agentes fixos)',
+    '',
+    '| Agente | ID | Papel |',
+    '|---|---|---|',
+    '| **Tech Lead** | `tech-lead` | Orquestrador: analisa a demanda, congela o contrato, roteia retrabalho/aprovação do QA, libera o merge e consolida a entrega; único gatilho da branch |',
+    '| **Produto** | `produto` | Regra de negócio e critérios de aceite binários — acionado imediatamente em modo somente leitura (sem esperar branch); UI/UX não é com ele |',
+    '| **Front-end** | `front-end` | UI/UX + implementação na branch (hierarquia, estados, acessibilidade, responsividade) |',
+    '| **Back-end** | `back-end` | Regras de negócio/API/DB/segurança na branch; contrato alinhado via TL |',
+    '| **QA** | `qa` | Valida na MESMA branch; 100% das premissas + critérios UX testáveis; reporta ao TL |',
+    '| **DevOps** | `devops` | Cria a branch sob demanda do TL; commita; merge --no-ff na main + branch -d; push só com autorização |',
+    '| **Analista** | `analista` | Via rápida (fora da esteira): respostas curtas, localizar arquivos/URLs/logs, inspeções somente leitura |',
+    '',
+    '## Pipeline padrão',
+    '',
+    '```',
+    'Usuário ➔ Tech Lead (hub — todo roteamento passa por ele)',
+    '   ├─ regra de negócio nova/ambígua? ➔ Produto IMEDIATAMENTE somente leitura (sem branch)',
+    '   ├─ TL congela o contrato de API (fonte única de verdade)',
+    '   ➔ DevOps cria a branch ➔ Front-end/Back-end executam APENAS na branch (alinhamento via TL)',
+    '   ➔ QA valida na MESMA branch e responde ao TL',
+    '   │    reprovado ➔ TL roteia o retrabalho (máx. 3 ciclos ➔ TL escala ao usuário)',
+    '   ➔ aprovado: TL libera DevOps ➔ revisão de diff/configs ➔ Conventional Commit ➔ merge --no-ff na main + branch -d',
+    '   ➔ TL consolida e entrega (após OK do QA + hash do merge) ➔ Usuário',
+    '```',
+    '',
+    '- TL pula Produto em ajustes visuais e tarefas técnicas triviais (UI/UX é atribuição do Front-end).',
+    '- Via rápida (Analista) fora da esteira; demanda que exija edição para no diagnóstico e encaminha ao TL.',
+    '- Handoffs: FE/BE➔QA (arquivos, implementação, cenários); QA➔TL (esperado vs atual); DevOps➔TL (início/fim da branch).',
+  ];
+}
+
+function obsEquipeLines(o) {
+  const dec = obsWikiBase(o.decisionsFile);
+  return [
+    '# Apartamento de Agentes — Equipe e fluxo de delegação',
+    '',
+    `Visão consolidada: [[${OBS_ORCH_BASE}|Orquestração]] · Decisões: [[${dec}|Decisões]]`,
+    '',
+    '- Equipe real de 7 agentes FIXOS: **Tech Lead** (hub — sessão primária ao vivo do opencode), **Produto**, **Front-end**, **Back-end**, **QA**, **DevOps** e **Analista** (Assistente Rápido, fora da esteira).',
+    '- Fluxo: Usuário ➔ TL ➔ [Produto somente leitura em regra de negócio nova/ambígua] ➔ TL congela o contrato ➔ DevOps cria a branch ➔ FE/BE na branch (contrato é a fonte única; alinhamento via TL) ➔ QA na MESMA branch ➔ reprovação: TL roteia (máx. 3 ciclos, depois escala ao usuário) ➔ aprovação: TL libera DevOps (merge --no-ff na main + branch -d; push só com autorização explícita) ➔ TL consolida e entrega.',
+    '- Hub-and-spoke: nenhum agente executivo delega a outro — tudo roteia pelo TL.',
+    '- Governança: decisão técnica é autônoma (resume no final); ambiguidade de regra de negócio escala ao TL ➔ lista única de dúvidas ao usuário (com opção recomendada).',
+    '- Handoffs: FE/BE➔QA (arquivos, implementação, cenários de teste); QA➔TL (esperado vs atual — aprovação também passa pelo TL); DevOps➔TL no início (branch nova, conflitos) e no fim (commits, hash do merge, configs, status de push).',
+    '- Fluxo de delegação obrigatório mesmo para trabalhos pequenos de engenharia; dúvidas puramente informativas ficam com o TL direto ou o Analista.',
+  ];
+}
+
+// Cria a estrutura AUSENTE no vault. Lança em qualquer falha de fs (o PUT
+// traduz em 500 sem estado persistido). Idempotente: só cria o que falta.
+function ensureObsVaultStructure(o) {
+  const projDir = path.join(o.vaultPath, o.projectDir);
+  fs.mkdirSync(projDir, { recursive: true });
+  const targets = [
+    [path.join(o.vaultPath, o.indexFile), obsIndexLines(o)],
+    [path.join(o.vaultPath, o.decisionsFile), obsDecisionsLines(o)],
+    [path.join(projDir, OBS_ORCH_BASE + '.md'), obsOrchLines(o)],
+    [path.join(projDir, OBS_EQUIPE_BASE + '.md'), obsEquipeLines(o)],
+  ];
+  for (const [file, lines] of targets) {
+    if (fs.existsSync(file)) continue; // existente NUNCA é tocado
+    fs.writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+  }
+}
+
 // PUT /api/settings/obsidian — §2.3 (contrato): corpo flat 4 campos
 // OBRIGATÓRIOS (tudo-ou-nada). Sequência sob lock único: validar corpo ->
 // gate vault (400) -> validação estrutural dos campos (400) -> PRÉ-VALIDAR
 // marcadores do AGENTS.md (malformado => 500, NADA gravado) -> mkdir dirs ->
-// gravar settings.json (overwrite total, indent 2) -> gravar bloco. 200 SEM
+// ESTRUTURA no vault (criação só do ausente — demanda orquestracao-fixa;
+// falha => 500 sem estado persistido) -> gravar settings.json (overwrite
+// total, indent 2) -> gravar bloco. 200 SEM
 // echo (FE refaz GET — precedente model-config). Falha pós-settings no bloco
 // => 500 documentado (settings permanece; retry idempotente; sem rollback).
 async function settingsObsidianPut(req) {
@@ -2363,6 +2485,15 @@ async function settingsObsidianPut(req) {
       fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
     } catch (err) {
       return { status: 500, body: { error: `não foi possível gravar as configurações: ${settingsShortReason(err)}` } };
+    }
+    // (0) Estrutura padrão de orquestração no vault (demanda orquestracao-
+    // fixa — ajusta a trava do §5): criação SOMENTE do ausente; conteúdo
+    // existente nunca é tocado. Falha => 500 SEM nenhum estado persistido
+    // (settings/AGENTS.md intactos); repetir o PUT é idempotente.
+    try {
+      ensureObsVaultStructure(o);
+    } catch (err) {
+      return { status: 500, body: { error: `não foi possível criar a estrutura de orquestração no vault: ${settingsShortReason(err)}` } };
     }
     // (1) settings.json — overwrite total, indent 2, sem debounce (save explícito).
     try {
@@ -4103,14 +4234,17 @@ async function handleApi(req, res, url) {
 }
 
 // ---------- auto-registro de agentes (defs do opencode) ----------
-// Todo def em ~/.config/opencode/agents/*.md ganha um card automático (auto=true,
-// defId=id). Cards manuais (POST) nunca são tocados — única exceção: fix R7 (§5
+// Todo def do diretório resolvido (agent-defs.js: instância/config-site/global)
+// ganha um card automático (auto=true, defId=id). ROSTER FIXO (demanda
+// orquestracao-fixa): withCanonical garante os 7 canônicos MESMO sem def — os
+// cards padrão nunca são removidos (se apagados via API voltam no próximo
+// sync). Cards manuais (POST) nunca são tocados — única exceção: fix R7 (§5
 // demanda chat-sessao-real) adere SÓ o defId quando uma def casa com card
-// manual por nome e o card não tem defId. Def removido remove o card automático
-// correspondente. Falha de scan nunca derruba o servidor.
+// manual por nome e o card não tem defId. Def NÃO canônico removido remove o
+// card automático correspondente. Falha de scan nunca derruba o servidor.
 function syncAutoAgents() {
   try {
-    const defs = scanDefs();
+    const defs = withCanonical(scanDefs());
     const defIds = new Set(defs.map((d) => d.id));
     let changed = false;
 
@@ -4156,7 +4290,8 @@ function syncAutoAgents() {
       broadcast('agent:create', agent);
     }
 
-    // REMOÇÃO: auto-agentes cujo defId sumiu do scan.
+    // REMOÇÃO: auto-agentes cujo defId sumiu do scan (canônicos nunca caem
+    // aqui — withCanonical os mantém em defIds).
     for (const a of [...agents.values()]) {
       if (a.auto === true && a.defId && !defIds.has(a.defId)) {
         agents.delete(a.id);
