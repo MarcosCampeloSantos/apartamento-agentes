@@ -1687,6 +1687,682 @@ function mcSilentRefresh(seq) {
     .catch(() => {}); // rede na ressincronização ⇒ estado atual continua valendo
 }
 
+// ==================== Configurações do site (demanda config-obsidian — Entrega 1) ====================
+// Entrada `#btn-config` (🛠️ Configurações, imediatamente depois do chip "⚙️
+// Modelos" — §3.7.1 do handoff produto) abre painel build-on-open / remove-on-close
+// (lição F1), com o MESMO algoritmo de clamp/inversão do painel de modelos
+// (precedente §4.4). Navegação interna: Obsidian/Memória ativa (única funcional
+// nesta entrega) + Agentes/Provedores como placeholders discretos "em breve"
+// (disabled — sem controles funcionais falsos, sem dados fake — AC-4.5). Seção
+// Obsidian: badge de escopo SEMPRE visível (§3.7.3/AC-4.1 — literal, nunca
+// sugere o OpenCode principal/global) + nota curta (§3.7.4/AC-4.6); form de 4
+// campos pré-preenchido via GET /api/settings (§2.1 — fonte única = servidor;
+// ZERO cache/localStorage no FE; defaults como placeholder; default vaultPath
+// "" — D3). "Testar caminho" = POST /api/settings/obsidian/test com os valores
+// ATUAIS do form (não exige save — §3.7.6); feedback POR ITEM com status+reason
+// do BE (§2.2 — o FE NÃO inventa mensagem própria). "Salvar" = PUT
+// /api/settings/obsidian único (flat, 4 campos obrigatórios — §2.3/§3.7.7):
+// loading + bloqueio de duplo clique (backstop: 409 do BE); 200 ⇒ refaz GET +
+// exibe o `note` recebido (D2); 4xx/5xx ⇒ linha inline no padrão MC_ERR_*.
+// GET falho ⇒ campos vazios + mensagem discreta (a tela nunca quebra —
+// §3.7.8). Sem guard 503 de serve (settings é file-based — funciona com serve
+// :4096 fora). FE implementado contra o contrato congelado v1.0 (a integração
+// real é responsabilidade do QA).
+const CFG_TITLE = 'Configurações';
+const CFG_NAV_OBSIDIAN = 'Obsidian / Memória';
+const CFG_NAV_AGENTS = 'Agentes';
+const CFG_NAV_PROVIDERS = 'Provedores';
+const CFG_SOON = 'em breve';
+const CFG_SCOPE_BADGE = 'Instância do site (.instance)'; // §3.7.3 — literal (AC-4.1)
+// §3.7.4/AC-4.6 — decisões/arquitetura duráveis no Obsidian; histórico/
+// raciocínio do chat NÃO vai (fica nos bancos do site/instância).
+const CFG_NOTE_OBSIDIAN = 'O Obsidian guarda as decisões e a arquitetura duráveis do projeto. O histórico e o raciocínio do chat NÃO vão para o Obsidian — ficam nos bancos do site/instância (ex. data/apartamento.db e dados do opencode isolado em .instance).';
+const CFG_STATUS_LOADING = 'Carregando configurações…';
+const CFG_STATUS_SAVING = 'Salvando configurações…';
+const CFG_SAVE = 'Salvar';
+const CFG_SAVING = 'Salvando…';
+const CFG_CLOSE = 'Fechar';
+const CFG_TEST = 'Testar caminho';
+const CFG_ERR_LOAD_GENERIC = '⚠ Não foi possível ler as configurações.'; // padrão MC_ERR_CONFIG_GENERIC
+const CFG_ERR_SAVE_WITH = '⚠ Falha ao salvar — '; // padrão MC_ERR_SAVE_WITH
+const CFG_ERR_SAVE_GENERIC = '⚠ Falha ao salvar — tente novamente.';
+const CFG_ERR_TEST_WITH = '⚠ Falha ao testar — ';
+const CFG_ERR_TEST_GENERIC = '⚠ Falha ao testar — tente novamente.';
+const CFG_SUCCESS_PREFIX = '✓ '; // decoração de tom antes do `note` do BE (D2)
+// Timeouts: file-based e rápidos (contrato §2); PUT com folga maior (precedente MC).
+const CFG_GET_TIMEOUT_MS = 12000;
+const CFG_TEST_TIMEOUT_MS = 12000;
+const CFG_PUT_TIMEOUT_MS = 15000;
+// Os 4 campos em ordem de exibição (rótulos = redação do template do bloco §3.4;
+// keys = contrato §2). hint = expectativa estrutural do BE (§2.2) — preventiva;
+// o feedback de validação é 100% do servidor.
+const CFG_FIELDS = [
+  { key: 'vaultPath', label: 'Caminho do vault', hint: 'caminho absoluto' },
+  { key: 'indexFile', label: 'Arquivo de índice', hint: 'apenas o nome do arquivo' },
+  { key: 'decisionsFile', label: 'Arquivo de decisões', hint: 'apenas o nome do arquivo' },
+  { key: 'projectDir', label: 'Pasta do projeto', hint: 'caminho relativo dentro do vault' },
+];
+// Nomes dos itens do feedback de teste (keys = `results` do §2.2).
+const CFG_TEST_NAMES = {
+  vault: 'Vault',
+  indexFile: 'Arquivo de índice',
+  decisionsFile: 'Arquivo de decisões',
+  projectDir: 'Pasta do projeto',
+};
+const CFG_TEST_KEYS = ['vault', 'indexFile', 'decisionsFile', 'projectDir'];
+
+// ---- estado (zera por abertura; nada persiste) ----
+let cfgPanel = null;             // referências do painel aberto, ou null (fechado)
+let cfgState = 'carregando';     // carregando | pronto | erro-get
+let cfgSaving = false;           // PUT em voo (§3.7.7 — bloqueio de duplo clique)
+let cfgTesting = false;          // POST /test em voo
+let cfgSeq = 0;                  // descarta respostas órfãs de GET/refetch (abrir/fechar)
+let cfgTestSeq = 0;              // descarta resposta órfã de teste (editou durante o voo)
+let cfgBaseline = null;          // valores efetivos do último GET (baseline de dirty); null = não carregou
+let cfgGetErrorMessage = '';     // texto do BE do GET falho ('' = genérico)
+let cfgSaveErrorMessage = null;  // save: null sem falha; '' genérica; string = texto do BE
+let cfgSaveNote = '';            // `note` do 200 do PUT (D2) — até o próximo input/ação
+let cfgTestError = null;         // test: null sem falha; '' genérica; string = texto do BE
+let cfgSentValues = null;        // valores enviados no último PUT (guarda do refetch silencioso)
+
+const cfgEntryBtn = document.getElementById('btn-config');
+
+// ---- construção do painel (build-on-open — lição F1) ----
+function cfgBuildPanel() {
+  const root = document.createElement('div');
+  root.className = 'hud-popover hud-config-panel';
+  root.id = 'hud-config-panel'; // mira estática do aria-controls da entry
+  root.setAttribute('role', 'dialog');
+  root.setAttribute('aria-modal', 'false'); // não bloqueia o site (precedente painel MC)
+  root.setAttribute('aria-labelledby', 'cfg-panel-title');
+  root.tabIndex = -1; // foco inicial cai no container
+
+  const title = document.createElement('div');
+  title.className = 'hud-popover-title';
+  title.id = 'cfg-panel-title';
+  title.textContent = CFG_TITLE;
+
+  // Navegação interna (§3.7.2): a seção ativa é RÓTULO (span + aria-current —
+  // botão sem ação seria controle inoperante); Agentes/Provedores são
+  // placeholders `disabled` "em breve" (AC-4.5 — sem controles falsos, sem
+  // dados fake).
+  const nav = document.createElement('nav');
+  nav.className = 'cfg-nav';
+  nav.setAttribute('aria-label', 'Seções das configurações');
+  const navObsidian = document.createElement('span');
+  navObsidian.className = 'cfg-nav-item cfg-nav-active';
+  navObsidian.setAttribute('aria-current', 'true');
+  navObsidian.textContent = CFG_NAV_OBSIDIAN;
+  nav.appendChild(navObsidian);
+  for (const label of [CFG_NAV_AGENTS, CFG_NAV_PROVIDERS]) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'cfg-nav-item cfg-nav-soon';
+    item.disabled = true;
+    item.textContent = label + ' — ' + CFG_SOON;
+    nav.appendChild(item);
+  }
+
+  // Seção Obsidian/Memória (§3.7.3–§3.7.8).
+  const section = document.createElement('section');
+  section.className = 'cfg-section';
+  section.setAttribute('aria-label', CFG_NAV_OBSIDIAN);
+
+  // Badge de escopo — SEMPRE visível (§3.7.3/AC-4.1).
+  const scopeRow = document.createElement('div');
+  scopeRow.className = 'cfg-scope-row';
+  const badge = document.createElement('span');
+  badge.className = 'cfg-badge';
+  badge.textContent = CFG_SCOPE_BADGE;
+  scopeRow.appendChild(badge);
+
+  // Nota curta (§3.7.4/AC-4.6).
+  const note = document.createElement('p');
+  note.className = 'cfg-note';
+  note.textContent = CFG_NOTE_OBSIDIAN;
+
+  // Form de 4 campos (§3.7.5): label via <label for>; validação nativa OFF
+  // (noValidate) — mensagens vêm do BE (§2.2/§2.3), o FE não duplica validação.
+  const form = document.createElement('form');
+  form.className = 'cfg-form';
+  form.noValidate = true;
+  const inputs = {};
+  for (const f of CFG_FIELDS) {
+    const field = document.createElement('div');
+    field.className = 'cfg-field';
+    const label = document.createElement('label');
+    label.className = 'cfg-label';
+    label.setAttribute('for', 'cfg-in-' + f.key);
+    label.appendChild(document.createTextNode(f.label));
+    const hint = document.createElement('span');
+    hint.className = 'cfg-hint';
+    hint.textContent = f.hint;
+    label.appendChild(hint);
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'cfg-input';
+    input.id = 'cfg-in-' + f.key;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.value = '';       // pré-preenchido via GET (§2.1) — zero cache no FE
+    input.placeholder = ''; // defaults como placeholder quando úteis (§3.7.5)
+    input.addEventListener('input', cfgOnInput);
+    field.append(label, input);
+    form.appendChild(field);
+    inputs[f.key] = input;
+  }
+
+  // Feedback de teste por item (§3.7.6): oculto até o primeiro "Testar caminho";
+  // texto exibido SEMPRE do BE (status + reason — o FE não inventa mensagem).
+  const testEl = document.createElement('div');
+  testEl.className = 'cfg-test';
+  testEl.hidden = true;
+  testEl.setAttribute('role', 'status'); // anúncio polite do diagnóstico
+  form.appendChild(testEl);
+
+  // Linha ÚNICA de ciclo de vida (role=status polite — precedentes §3.3/§4.5).
+  const status = document.createElement('div');
+  status.className = 'cfg-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.setAttribute('aria-atomic', 'true');
+
+  section.append(scopeRow, note, form, status);
+
+  // Rodapé (§3.7.6/§3.7.7): Fechar (esquerda — margin-right auto no CSS) +
+  // Testar caminho + Salvar. Enter num campo = submit (Salvar); Testar/Fechar
+  // são type=button (nunca fazem submit).
+  const footer = document.createElement('div');
+  footer.className = 'hud-popover-actions cfg-footer';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'hud-popover-btn cfg-close';
+  closeBtn.textContent = CFG_CLOSE;
+  const testBtn = document.createElement('button');
+  testBtn.type = 'button';
+  testBtn.className = 'hud-popover-btn cfg-test-btn';
+  testBtn.textContent = CFG_TEST;
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'hud-popover-btn hud-popover-btn-save';
+  saveBtn.textContent = CFG_SAVE;
+  footer.append(closeBtn, testBtn, saveBtn);
+
+  root.append(title, nav, section, footer);
+  document.body.appendChild(root); // position:fixed (CSS) — fora do fluxo do chip
+
+  const cfg = { root, status, testEl, inputs, testBtn, saveBtn, closeBtn };
+  closeBtn.addEventListener('click', cfgRequestClose);
+  testBtn.addEventListener('click', cfgDoTest);
+  saveBtn.addEventListener('click', cfgDoSave);
+  form.addEventListener('submit', (e) => { e.preventDefault(); cfgDoSave(); });
+  root.addEventListener('keydown', cfgOnKeydown); // trap de Tab (precedente C27)
+  return cfg;
+}
+
+// ---- render único por estado (precedente §4.3) ----
+function cfgRender() {
+  if (!cfgPanel) return;
+  const p = cfgPanel;
+  const loading = cfgState === 'carregando';
+  const busy = cfgSaving || cfgTesting;
+  // Controles travam em carregando/salvando/testando. No erro-get os campos
+  // PERMANECEM editáveis (a tela nunca quebra — §3.7.8 — dá para preencher e
+  // salvar sem GET). Fechar trava só em carregando/salvando (precedente MC).
+  const locked = loading || busy;
+  for (const f of CFG_FIELDS) p.inputs[f.key].disabled = locked;
+  p.testBtn.disabled = locked;
+  p.saveBtn.disabled = locked || !cfgDirty();
+  p.closeBtn.disabled = loading || cfgSaving;
+  p.saveBtn.textContent = cfgSaving ? CFG_SAVING : CFG_SAVE;
+
+  // Linha de status única (role=status polite — §3.3/§4.5): eventos NOVOS
+  // (falha de save / erro de teste / nota de sucesso) têm prioridade sobre
+  // erro antigo de GET. Texto idêntico não é reescrito ⇒ não reanuncia (C28).
+  let statusText = '';
+  let pulse = false;
+  let tone = ''; // '' | 'error' | 'success'
+  if (cfgSaving) statusText = CFG_STATUS_SAVING;
+  else if (loading) { statusText = CFG_STATUS_LOADING; pulse = true; }
+  else if (cfgSaveErrorMessage !== null) {
+    // Texto do BE quando presente ('⚠ ' é decoração do prefixo); genérica
+    // quando ausente (rede/timeout/corpo ilegível — padrão MC_ERR_SAVE_*).
+    statusText = cfgSaveErrorMessage === '' ? CFG_ERR_SAVE_GENERIC : CFG_ERR_SAVE_WITH + cfgSaveErrorMessage + '.';
+    tone = 'error';
+  }
+  else if (cfgTestError !== null) {
+    statusText = cfgTestError === '' ? CFG_ERR_TEST_GENERIC : CFG_ERR_TEST_WITH + cfgTestError + '.';
+    tone = 'error';
+  }
+  else if (cfgSaveNote) { statusText = CFG_SUCCESS_PREFIX + cfgSaveNote; tone = 'success'; }
+  else if (cfgState === 'erro-get') {
+    statusText = cfgGetErrorMessage ? '⚠ ' + cfgGetErrorMessage : CFG_ERR_LOAD_GENERIC;
+    tone = 'error';
+  }
+  if (p.status.textContent !== statusText) p.status.textContent = statusText;
+  p.status.hidden = !statusText;
+  p.status.classList.toggle('cfg-status-pulse', pulse);
+  p.status.classList.toggle('cfg-status-error', tone === 'error');
+  p.status.classList.toggle('cfg-status-success', tone === 'success');
+
+  // Rede de segurança de foco (precedente §4.5 — o foco nunca cai no body):
+  // se o render desabilitou/escondeu o elemento focado ⇒ volta ao container
+  // (root é position:fixed ⇒ offsetParent null, excluído da checagem).
+  const af = document.activeElement;
+  if (af && af !== p.root && (af === document.body || !document.contains(af) || af.disabled || (p.root.contains(af) && af.offsetParent === null))) {
+    p.root.focus();
+  }
+  cfgPositionPanel(); // altura muda por estado (status/teste) — mantém a âncora
+}
+
+// Âncora ABAIXO da entrada, alinhado à esquerda; MESMO algoritmo do painel de
+// modelos (§4.4): estourando à direita alinha a borda direita a 8px da
+// viewport; sem espaço abaixo inverte para cima. O painel tem max-height +
+// scroll interno (CSS) — cabe em viewport baixa sem overflow (§3.7.9/AC-4.7).
+function cfgPositionPanel() {
+  if (!cfgPanel) return;
+  const root = cfgPanel.root;
+  root.style.visibility = 'hidden'; // mede sem flash na posição antiga
+  const r = cfgEntryBtn.getBoundingClientRect();
+  const w = root.offsetWidth;
+  const h = root.offsetHeight;
+  let left = r.left;
+  if (left + w > window.innerWidth - 8) left = window.innerWidth - 8 - w; // clamp direita
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = r.top - h - 6; // inverte para cima
+  top = Math.max(8, top);
+  root.style.left = left + 'px';
+  root.style.top = top + 'px';
+  root.style.visibility = '';
+}
+
+// ---- trap de Tab (precedente C27): circula DENTRO do painel. O item ativo da
+// nav é rótulo (fora do ciclo); placeholders disabled nunca recebem foco. ----
+function cfgFocusableNodes() {
+  const p = cfgPanel;
+  if (!p) return [];
+  if (cfgState === 'carregando' || cfgSaving || cfgTesting) return []; // em voo ⇒ Tab mantém o foco no container
+  const nodes = [];
+  for (const f of CFG_FIELDS) if (!p.inputs[f.key].disabled) nodes.push(p.inputs[f.key]);
+  if (!p.closeBtn.disabled) nodes.push(p.closeBtn);
+  if (!p.testBtn.disabled) nodes.push(p.testBtn);
+  if (!p.saveBtn.disabled) nodes.push(p.saveBtn); // Salvar sai do ciclo quando desabilitado (C14)
+  return nodes;
+}
+function cfgOnKeydown(e) {
+  if (e.key !== 'Tab') return;
+  const nodes = cfgFocusableNodes();
+  const idx = nodes.indexOf(document.activeElement);
+  e.preventDefault(); // o foco SEMPRE fica dentro do painel
+  if (idx === -1) { // container/body: entra pelo 1º focável do ciclo
+    if (nodes.length) nodes[0].focus();
+    else cfgPanel.root.focus();
+    return;
+  }
+  if (!nodes.length) { cfgPanel.root.focus(); return; }
+  const next = e.shiftKey ? (idx - 1 + nodes.length) % nodes.length : (idx + 1) % nodes.length;
+  nodes[next].focus();
+}
+
+// ---- valores/dirty (§3.7.5) ----
+// Valores ATUAIS do form (brutos — §2.2/§2.3 pedem "valores atuais do
+// formulário"; trim/normalização é atribuição do BE).
+function cfgCurrentValues() {
+  const out = {};
+  for (const f of CFG_FIELDS) out[f.key] = cfgPanel ? cfgPanel.inputs[f.key].value : '';
+  return out;
+}
+// Dirty = qualquer campo diferente do baseline efetivo (último GET). Baseline
+// null (GET falhou) ⇒ compara com '' — dá para preencher e salvar sem GET.
+function cfgDirty() {
+  if (!cfgPanel) return false;
+  const cur = cfgCurrentValues();
+  for (const f of CFG_FIELDS) {
+    const base = cfgBaseline && typeof cfgBaseline[f.key] === 'string' ? cfgBaseline[f.key] : '';
+    if (cur[f.key] !== base) return true;
+  }
+  return false;
+}
+
+// Input em campo = novo ciclo: resultados de teste anteriores (ficariam
+// defasados), erros de teste/save e nota de sucesso saem (precedente MC
+// §4.4.3 — ciclo novo do usuário).
+function cfgOnInput() {
+  cfgTestSeq++; // teste em voo vira órfão — resultado não é aplicado
+  if (cfgTesting) cfgTesting = false; // destrava os controles p/ o novo ciclo
+  cfgClearTestResults();
+  cfgTestError = null;
+  cfgSaveErrorMessage = null;
+  cfgSaveNote = '';
+  cfgRender();
+}
+function cfgClearTestResults() {
+  if (!cfgPanel) return;
+  cfgPanel.testEl.replaceChildren();
+  cfgPanel.testEl.hidden = true;
+}
+
+// ---- abrir/fechar/toggle (§3.7 — precedente §4.4) ----
+function cfgOpenPanel() {
+  if (cfgPanel) return; // já aberto — o toggle é tratado pelo clique da entrada
+  // Estado zero por abertura (§3.7.5/§3.7.8 — cada abrir refaz o GET; nada de
+  // cache): nada sobrevive a fechar/reabrir/F5.
+  cfgState = 'carregando';
+  cfgSaving = false;
+  cfgTesting = false;
+  cfgSeq++;
+  cfgTestSeq++;
+  cfgBaseline = null;
+  cfgGetErrorMessage = '';
+  cfgSaveErrorMessage = null;
+  cfgSaveNote = '';
+  cfgTestError = null;
+  cfgSentValues = null;
+  cfgPanel = cfgBuildPanel();
+  cfgPositionPanel();
+  cfgRender(); // skeleton 'carregando' (campos travados + status pulsando)
+  document.addEventListener('mousedown', cfgPanelOutside);
+  window.addEventListener('resize', cfgPositionPanel);
+  window.addEventListener('scroll', cfgPositionPanel, true);
+  cfgPanel.root.focus(); // foco inicial no container (tabindex -1)
+  cfgEntryBtn.setAttribute('aria-expanded', 'true');
+  cfgLoad();
+}
+
+function cfgClosePanel() {
+  if (!cfgPanel) return;
+  document.removeEventListener('mousedown', cfgPanelOutside);
+  window.removeEventListener('resize', cfgPositionPanel);
+  window.removeEventListener('scroll', cfgPositionPanel, true);
+  cfgSeq++; cfgTestSeq++; // respostas em voo viram órfãs — não tocam estado
+  cfgPanel.root.remove(); // F1 (ciclo 1): nó SAI do DOM — nunca 2 nós/id duplicado
+  cfgPanel = null;
+  cfgEntryBtn.setAttribute('aria-expanded', 'false');
+  cfgEntryBtn.focus(); // por qualquer motivo, o foco volta à entry (§4.4)
+}
+
+// Esc/fora/Fechar: PUT em voo ⇒ ignorado (painel travado — §3.7.7; precedente
+// §4.3.4 do painel MC). Diferente do painel de modelos NÃO há barra de
+// descarte (§3.7 não exige): edição não salva se perde ao fechar — o próximo
+// abrir refaz o GET (§3.7.5). Em teste em voo, fechar é permitido (test é
+// read-only/imutável; a resposta órfã é descartada pelo seq).
+function cfgRequestClose() {
+  if (!cfgPanel) return;
+  if (cfgSaving) return; // save em voo: painel travado
+  cfgClosePanel();
+}
+
+// Clique fora fecha (precedente §4.4/C10): a entrada fica EXCLUÍDA (toggle
+// próprio); o chip "Modelos" NÃO é excluído — com este painel aberto o clique
+// nele é "fora" (fecha este painel) e a semântica do outro chip segue.
+function cfgPanelOutside(e) {
+  if (!cfgPanel) return;
+  if (cfgPanel.root.contains(e.target) || cfgEntryBtn.contains(e.target)) return;
+  // C10 (ciclo 1): o default do mousedown move o foco (para o body) DEPOIS do
+  // handler; o preventDefault bloqueia isso. O click do alvo externo acontece
+  // normalmente (preventDefault no mousedown não cancela o click).
+  e.preventDefault();
+  cfgRequestClose();
+}
+
+// Toggle da entrada: com o painel aberto, o clique o fecha; nunca fecha o
+// drawer nem o painel de modelos junto (precedente C22).
+cfgEntryBtn.addEventListener('click', () => {
+  if (cfgPanel) cfgRequestClose();
+  else cfgOpenPanel();
+});
+
+// ---- carga (§2.1/§3.7.5/§3.7.8) ----
+// Um GET por abertura (zero cache no FE); a resposta só é aplicada se pertencer
+// à abertura vigente (seq) — fechar/reabrir descarta resposta órfã. Falha
+// (rede/timeout/4xx-5xx/corpo malformado) ⇒ erro-get: campos VAZIOS + mensagem
+// discreta (a tela nunca quebra — §3.7.8); sem "defaults locais" — o servidor é
+// a fonte única (D3: o FE nunca hardcode caminho de vault). O usuário pode
+// preencher e salvar mesmo sem GET (o PUT envia os valores atuais).
+function cfgLoad() {
+  if (!cfgPanel) return;
+  cfgState = 'carregando';
+  cfgGetErrorMessage = '';
+  cfgSaveErrorMessage = null;
+  cfgSaveNote = '';
+  cfgTestError = null;
+  cfgClearTestResults();
+  cfgRender(); // skeleton: campos travados + "Carregando configurações…"
+  const seq = cfgSeq;
+  fetch('/api/settings', { signal: AbortSignal.timeout(CFG_GET_TIMEOUT_MS) })
+    .then(async (res) => {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; } // corpo ilegível ⇒ malformado
+      if (!res.ok) {
+        // 500 com {error} string (§2.1) ou corpo sem texto legível ⇒ genérica.
+        const msg = data && typeof data.error === 'string' ? modelMsgClean(data.error) : '';
+        cfgShowGetError(msg, seq);
+        return;
+      }
+      const parsed = cfgParseSettings(data);
+      if (!parsed.ok) { cfgShowGetError('', seq); return; }
+      cfgApplyLoaded(parsed, seq);
+    })
+    .catch(() => cfgShowGetError('', seq)); // rede/timeout ⇒ genérica (seq conferido)
+}
+
+// Validação defensiva do shape do GET (§2.1): obsidian PRECISA ser objeto com
+// os 4 campos string (vale tudo — inclusive '' do vaultPath default D3). Sem
+// isso o painel degrada para erro-get em vez de pré-preencher lixo.
+function cfgParseSettings(data) {
+  if (!data || typeof data !== 'object' || !data.obsidian || typeof data.obsidian !== 'object') {
+    return { ok: false };
+  }
+  const values = {};
+  for (const f of CFG_FIELDS) {
+    const v = data.obsidian[f.key];
+    if (typeof v !== 'string') return { ok: false };
+    values[f.key] = v;
+  }
+  // defaults (§2.1) só alimentam placeholder quando úteis; shape furado aqui
+  // não derruba a carga (o valor efetivo já veio de obsidian).
+  const defaults = {};
+  for (const f of CFG_FIELDS) {
+    const d = data.defaults && typeof data.defaults === 'object' ? data.defaults[f.key] : null;
+    defaults[f.key] = typeof d === 'string' ? d : '';
+  }
+  return { ok: true, values, defaults };
+}
+
+// Erro de carga (§3.7.8): campos ficam VAZIOS (baseline null ⇒ dirty compara
+// com '') + mensagem discreta na linha de status; o painel permanece operativo
+// (dá para preencher/testar/salvar). Sem botão de retry: reabrir o painel refaz
+// o GET (§3.7.5). Resposta órfã (seq velho / painel fechado) ⇒ no-op.
+function cfgShowGetError(message, seq) {
+  if (!cfgPanel || seq !== cfgSeq) return;
+  cfgGetErrorMessage = message || '';
+  cfgState = 'erro-get';
+  cfgBaseline = null;
+  cfgSaveErrorMessage = null;
+  cfgSaveNote = '';
+  cfgRender();
+}
+
+// Sucesso da carga (§3.7.5): pré-preenche os 4 campos com o obsidian EFETIVO
+// (fonte única = servidor) e congela o baseline de dirty. Placeholder =
+// default do GET quando útil (vaultPath default '' — D3 — não tem placeholder).
+// Resposta órfã ⇒ no-op.
+function cfgApplyLoaded(parsed, seq) {
+  if (!cfgPanel || seq !== cfgSeq) return;
+  cfgState = 'pronto';
+  cfgBaseline = parsed.values;
+  for (const f of CFG_FIELDS) {
+    const input = cfgPanel.inputs[f.key];
+    input.value = parsed.values[f.key];
+    const def = parsed.defaults[f.key];
+    input.placeholder = def !== '' ? def : '';
+  }
+  cfgRender();
+}
+
+// ---- testar caminho (§2.2/§3.7.6) ----
+// POST com os valores ATUAIS do form (não exige save). Caminho ruim é
+// RESULTADO do diagnóstico (200 com status por item), não erro HTTP — o FE só
+// espelha status+reason do BE (textos são do BE; o FE não inventa mensagem).
+// Itens n/a (vault falhou) são exibidos discretos, sem reason. Resposta só é
+// aplicada se pertencer ao ciclo vigente (seq): editou durante o voo ⇒ órfã.
+function cfgDoTest() {
+  if (!cfgPanel || cfgState === 'carregando' || cfgSaving || cfgTesting) return;
+  cfgTesting = true;
+  cfgSaveErrorMessage = null; // novo ciclo: erros de save antigos saem
+  cfgSaveNote = '';
+  cfgClearTestResults(); // resultados anteriores ficam defasados p/ novos valores
+  cfgRender();
+  const seq = ++cfgTestSeq;
+  const body = cfgCurrentValues();
+  fetch('/api/settings/obsidian/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(CFG_TEST_TIMEOUT_MS),
+  })
+    .then(async (res) => {
+      if (seq !== cfgTestSeq || !cfgPanel) return; // órfã (editou/fechou)
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) {
+        cfgTestError = data && typeof data.error === 'string' ? modelMsgClean(data.error) : '';
+        return;
+      }
+      if (!data || typeof data !== 'object' || !data.results || typeof data.results !== 'object') {
+        cfgTestError = ''; // shape fora do contrato (§2.2) ⇒ mensagem genérica
+        return;
+      }
+      cfgTestError = null;
+      cfgRenderTest(data.results);
+    })
+    .catch(() => {
+      if (seq !== cfgTestSeq || !cfgPanel) return;
+      cfgTestError = ''; // rede/timeout ⇒ genérica
+    })
+    .then(() => {
+      if (seq !== cfgTestSeq || !cfgPanel) return;
+      cfgTesting = false;
+      cfgRender();
+    });
+}
+
+// Render do feedback por item (§3.7.6/AC-4.3): uma linha por checagem, na
+// ordem fixa do contrato (vault, indexFile, decisionsFile, projectDir). Status
+// é o enum cru do contrato (ok|aviso|erro|n/a — literal do BE, não é mensagem
+// inventada); reason entra quando string não-vazia. Item malformado degrada
+// para n/a discreto (sem inventar texto).
+function cfgRenderTest(results) {
+  if (!cfgPanel) return;
+  const el = cfgPanel.testEl;
+  el.replaceChildren();
+  for (const key of CFG_TEST_KEYS) {
+    const item = results[key];
+    const known = item && typeof item === 'object';
+    const status = known && typeof item.status === 'string' ? item.status : 'n/a';
+    const reason = known && typeof item.reason === 'string' ? item.reason : '';
+    const row = document.createElement('div');
+    row.className = 'cfg-test-item' + (status === 'n/a' ? ' cfg-test-na' : '');
+    const name = document.createElement('span');
+    name.className = 'cfg-test-name';
+    name.textContent = CFG_TEST_NAMES[key];
+    const st = document.createElement('span');
+    st.className = 'cfg-test-status cfg-test-' + (['ok', 'aviso', 'erro', 'n/a'].includes(status) ? status : 'n/a');
+    st.textContent = status;
+    row.append(name, st);
+    if (reason) {
+      const r = document.createElement('span');
+      r.className = 'cfg-test-reason';
+      r.textContent = reason;
+      row.appendChild(r);
+    }
+    el.appendChild(row);
+  }
+  el.hidden = false;
+}
+
+// ---- salvar (§2.3/§3.7.7) ----
+// PUT ÚNICO com os 4 campos (tudo-ou-nada — sem atualização parcial). Loading
+// em voo + bloqueio de duplo clique no FE (backstop: 409 do BE). 200 ⇒ exibe o
+// `note` recebido (D2 — literal é do BE) e refaz o GET silenciosamente;
+// 4xx/5xx ⇒ texto do BE na linha de status (padrão MC_ERR_*, com modelMsgClean
+// como no save do painel de modelos). Sem PUT: rede/timeout ⇒ genérica.
+function cfgDoSave() {
+  if (!cfgPanel || cfgState === 'carregando' || cfgSaving || !cfgDirty()) return;
+  cfgSaving = true;
+  cfgSaveNote = '';
+  cfgTestError = null; // novo ciclo: erros antigos de teste saem
+  cfgRender();
+  const body = cfgCurrentValues();
+  cfgSentValues = body; // snapshot p/ o refetch silencioso pós-200
+  fetch('/api/settings/obsidian', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(CFG_PUT_TIMEOUT_MS),
+  })
+    .then(async (res) => {
+      if (!cfgPanel) return;
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      cfgSaving = false;
+      if (res.ok) {
+        // 200 {ok:true, note} SEM echo (§2.3) — a ressincronização vem do GET.
+        const note = data && typeof data.note === 'string' ? data.note : '';
+        cfgSaveErrorMessage = null;
+        cfgSaveNote = note;
+        // O enviado É o persistido agora (PUT integral — E17): baseline assume
+        // o snapshot ⇒ sem phantom-dirty, o botão Salvar desabilita na hora; o
+        // GET silencioso só confirma/refina (placeholders/baseline efetivo).
+        cfgBaseline = Object.assign({}, body);
+        cfgSilentRefresh();
+      } else {
+        cfgSaveErrorMessage = data && typeof data.error === 'string' ? modelMsgClean(data.error) : '';
+      }
+      cfgRender();
+    })
+    .catch(() => {
+      if (!cfgPanel) return;
+      cfgSaving = false;
+      cfgSaveErrorMessage = ''; // rede/timeout ⇒ genérica
+      cfgRender();
+    });
+}
+
+// Refetch silencioso pós-PUT (§2.3 SEM echo — precedente §4.3.5 do painel MC):
+// re-aplica baseline/valores/placeholders do GET fresco. Se o usuário já
+// avançou (inputs divergem do snapshot enviado — impossível durante o PUT
+// travado, possível se o painel reagiu a outro evento), NÃO sobrescreve:
+// mantém a edição local. Falha aqui é silenciosa por decisão de UX (o estado
+// enviado já foi persistido; o próximo abrir recarrega). Resposta órfã ⇒ no-op.
+function cfgSilentRefresh() {
+  const seq = cfgSeq;
+  const snapshot = cfgSentValues;
+  fetch('/api/settings', { signal: AbortSignal.timeout(CFG_GET_TIMEOUT_MS) })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      try { return await res.json(); } catch (e) { return null; }
+    })
+    .then((data) => {
+      if (!cfgPanel || seq !== cfgSeq || !data) return;
+      if (!snapshot) return;
+      const cur = cfgCurrentValues();
+      for (const f of CFG_FIELDS) if (cur[f.key] !== snapshot[f.key]) return; // usuário avançou
+      const parsed = cfgParseSettings(data);
+      if (!parsed.ok) return; // falha silenciosa: mantém o que há
+      cfgBaseline = parsed.values;
+      for (const f of CFG_FIELDS) {
+        const input = cfgPanel.inputs[f.key];
+        input.value = parsed.values[f.key];
+        const def = parsed.defaults[f.key];
+        input.placeholder = def !== '' ? def : '';
+      }
+      cfgRender();
+    })
+    .catch(() => {}); // rede na ressincronização ⇒ estado atual continua valendo
+}
+
 // ---------- stats do card (contrato §3 da demanda ux-status-agentes) ----------
 const OUTPUT_CAP_FALLBACK = 8192; // espelha limit.output do opencode.jsonc
 const STATS_TITLE = 'Sessões acumuladas do agente e pico de tokens de uma mensagem vs teto de saída';
@@ -1969,6 +2645,9 @@ window.addEventListener('keydown', (e) => {
   // "Manter" (§4.5, nunca descarta), dirty ⇒ pede confirmação (barra),
   // limpo ⇒ fecha SEM tocar no drawer (C22). Popover de desligar ⇒ fecha só
   // o popover (não propaga); sem nenhum dos dois ⇒ o drawer fecha como antes.
+  // Painel de Configurações (demanda config-obsidian, §3.7): prioridade — com
+  // ele aberto, Esc fecha SÓ ele; depois segue a ordem original (C22).
+  if (cfgPanel) { cfgRequestClose(); return; }
   if (mcPanel) { mcRequestClose(); return; }
   if (modelPopover) { modelClosePopover(); return; }
   if (drawerAgentId !== null) closeDrawer();
