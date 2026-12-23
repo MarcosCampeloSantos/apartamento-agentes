@@ -5,36 +5,57 @@
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File <repo>\scripts\start-serve.ps1 [-Action Start|Stop|Status] [-ServePort N]
 #
 # O que faz (Action=Start, fluxo idempotente):
-#   1. sync das defs/config do usuario global para o runtime isolado:
-#        %USERPROFILE%\.config\opencode\agents\*.md  -> .opencode-site\config\opencode\agents\
-#        %USERPROFILE%\.config\opencode\opencode.jsonc -> .opencode-site\config\opencode\
-#        %USERPROFILE%\.config\opencode\package*.json  -> .opencode-site\config\opencode\
-#        %USERPROFILE%\.local\share\opencode\auth.json -> .opencode-site\data\opencode\auth.json
-#      (layout EXATO validado empiricamente nos probes da demanda - impl-probe3/4/5).
-#   2. shutdown escopado a instancia anterior (PID salvo + listeners da porta);
-#   3. spawn oculto via WMI Win32_Process.Create embrulhado em wscript.exe //B +
+#   1. shutdown escopado a instancia anterior (PID salvo + listeners da porta);
+#   2. runtime VENDORIZADO (demanda portabilidade-instancia, contrato sec. 3/4):
+#      o exe sai de <site>\runtime\node_modules\opencode-ai\bin\opencode.exe (pin
+#      canonico: <repo>\version.lock.json). NAO ha mais fallback silencioso para o
+#      global da maquina (licao R1 do spike F0). Ausente/stale => bootstrap
+#      automatico via scripts\install-runtime.ps1 (idempotente). Cadeia de
+#      validacao de versao: version.lock.json -> package-lock.json resolvido ->
+#      package.json do vendor -> exe --version -> /global/health.version.
+#      Divergencia do pin => ERRO claro e o serve NAO sobe (AC2); a arvore
+#      recem-sobra e derrubada se o health reportar versao divergente.
+#   3. sync repo-first da config (demanda portabilidade-instancia, contrato sec. 6):
+#        <repo>\config-site\agents\*.md     -> <site>\config\opencode\agents\
+#        <repo>\config-site\opencode.jsonc  -> <site>\config\opencode\
+#        <repo>\config-site\package*.json   -> <site>\config\opencode\ (se existirem)
+#      Fallback TRANSITORIO (G3/AC8): se config-site\ faltar, usa o perfil global
+#      do usuario (~\.config\opencode) com warning alto.
+#      auth.json (ordem sec. 6): (1) mantem o ja existente em <site>\data\opencode;
+#      (2) migra de <repo>\.opencode-site\data\opencode\auth.json; (3) copia do
+#      perfil global (transitorio, warning); (4) ausente => warning (providers
+#      remotos falham; basalt local nao exige segredo - S2b). Segredos NUNCA em repo.
+#   4. spawn oculto via WMI Win32_Process.Create embrulhado em wscript.exe //B +
 #      WScript.Shell.Run(cmd, 0, True) (padrao AGENTS.md - nunca deixar
 #      Start-Process aberto entre chamadas). A arvore e:
 #      wscript -> cmd.exe (envs XDG_* + "> serve.log 2> serve.err.log") -> opencode.exe;
-#   4. readiness <= 15 s em http://127.0.0.1:PORT/global/health (500 ms de polling);
-#   5. PID do wrapper salvo em .opencode-site\serve.pid (porta default) ou
+#   5. readiness <= 15 s em http://127.0.0.1:PORT/global/health (500 ms de polling);
+#   6. PID do wrapper salvo em .instance\serve.pid (porta default) ou
 #      serve-<port>.pid (QA/instancias extras - nomes por porta evitam colisao).
 #
 # Envs:
 #   OPENCODE_SITE_PORT  porta do serve (default 4096). O server.js le a MESMA env
 #                       para saber contra quem falar. QA dry-testa com porta
 #                       >= 3123 sem tocar o serve default (contrato secao 5).
-#   SERVE_SITE_DIR      override do dir XDG do runtime (default: <repo>\.opencode-site).
-#                       QA usa um dir temp separado para nao partilhar runtime/config
-#                       com a instancia do site.
+#   SERVE_SITE_DIR      override do dir XDG do runtime (default: <repo>\.instance -
+#                       contrato sec. 5/D5; mudou de .opencode-site na F2). QA usa um
+#                       dir temp separado para nao partilhar runtime/config com a
+#                       instancia do site.
+#   OPENCODE_EXE_OVERRIDE  (somente testes/QA - contrato sec. 3.2) usa o exe informado
+#                       em vez do vendor; a cadeia de validacao continua valendo.
+#   OPENCODE_NO_BOOTSTRAP=1  (diagnostico) pula o bootstrap automatico do runtime;
+#                       sem exe vendorizado o Start falha com instrucao clara.
 #
 # PS 5.1-compativel (arquivo ASCII de proposito: PS 5.1 le .ps1 sem BOM como
-# ANSI). Tudo o que e runtime fica em .opencode-site\ (ja no .gitignore):
+# ANSI). Tudo o que e runtime fica em .instance\ (ja no .gitignore):
 # logs serve.log/serve.err.log, PID, config/data/state isolados. O .cmd/.vbs
 # temporarios vao para Temp\opencode\ (mesmo padrao do start-site.ps1).
 #
-# Nota de seguranca: NUNCA commitar .opencode-site\ (auth.json + jsonc com
-# apiKey inline). O .gitignore do repo ja exclui a pasta.
+# Nota de seguranca: NUNCA commitar .instance\ (auth.json em data\opencode\ +
+# runtime vendorizado ~341 MB). O .gitignore do repo ja exclui a pasta. A
+# config SEM segredo vive versionada em config-site\ (repo-first, sec. 6).
+# .opencode-site\ e o layout PRE-migracao: preservado INTACTO como rollback
+# (nunca apagar; limpeza e decisao do usuario - contrato sec. 7/6).
 
 param(
   [ValidateSet('Start', 'Stop', 'Status')]
@@ -59,8 +80,9 @@ try { $RepoDir = [System.IO.Path]::GetFullPath($RepoDir) } catch {
   exit 1
 }
 
-# SERVE_SITE_DIR: override do dir XDG (QA usa temp isolado). Default: <repo>\.opencode-site.
-$site = if ($env:SERVE_SITE_DIR) { $env:SERVE_SITE_DIR } else { Join-Path $RepoDir '.opencode-site' }
+# SERVE_SITE_DIR: override do dir XDG (QA usa temp isolado). Default: .instance
+# (instancia autocontida - contrato sec. 5/D5; mudou de .opencode-site na F2).
+$site = if ($env:SERVE_SITE_DIR) { $env:SERVE_SITE_DIR } else { Join-Path $RepoDir '.instance' }
 try { $site = [System.IO.Path]::GetFullPath($site) } catch {
   Write-Output ('ERRO: SERVE_SITE_DIR invalido: ' + $site)
   exit 1
@@ -78,15 +100,21 @@ if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tm
 $cmdFile = Join-Path $tmp ('run-serve-' + $PortNum + '.cmd')
 $vbsFile = Join-Path $tmp ('run-serve-' + $PortNum + '.vbs')
 
-# opencode.exe: caminho fixo da maquina (nvm4w global = pin do contrato); fallback no PATH.
-$exe = 'C:\nvm4w\nodejs\node_modules\opencode-ai\bin\opencode.exe'
-if (-not (Test-Path -LiteralPath $exe)) {
-  $oc = Get-Command opencode.exe -ErrorAction SilentlyContinue
-  if ($oc) { $exe = $oc.Source } else {
-    Write-Output 'ERRO: opencode.exe nao encontrado (nem no caminho fixo nem no PATH)'
-    exit 1
-  }
-}
+# ---------- runtime vendorizado (contrato sec. 3/4 - portabilidade-instancia) ----------
+# O exe NAO vem mais do global da maquina (sem fallback silencioso - licao R1 do
+# spike F0): resolucao 100% em <site>\runtime, pin canonico <repo>\version.lock.json.
+# $exe e preenchido por Ensure-Runtime (chamado no Invoke-Start, apos o shutdown).
+$script:exe = ''
+$script:pin = ''
+$script:RuntimeOk = $false
+$script:HealthMismatch = $false
+$script:SyncOk = $false
+$repoLockFile = Join-Path $RepoDir 'version.lock.json'
+$runtimeDir = Join-Path $site 'runtime'
+$vendorPkg = Join-Path $runtimeDir 'node_modules\opencode-ai\package.json'
+$vendorLock = Join-Path $runtimeDir 'package-lock.json'
+$vendorExe = Join-Path $runtimeDir 'node_modules\opencode-ai\bin\opencode.exe'
+$installScript = Join-Path $PSScriptRoot 'install-runtime.ps1'
 
 # ---------- helpers ----------
 function Get-SavedPid {
@@ -133,8 +161,157 @@ function Invoke-Shutdown {
   return $true
 }
 
-# ---------- sync config/defs (fonte: perfil global do usuario) ----------
+# ---------- pin/versao do runtime (cadeia de validacao do contrato sec. 4) ----------
+# Ordem (mais barata primeiro): version.lock.json (pin) -> package-lock.json
+# resolvido (REGEX; PS 5.1 ConvertFrom-Json quebra, spike achado (j)) ->
+# node_modules\opencode-ai\package.json -> exe --version (~0.5 s; mkdir XDG de
+# side-effect inocuo, ja contido em <site>\ pelo Invoke-Start) -> /global/health
+# .version (na readiness). QUALQUER fonte disponivel divergente do pin => erro
+# claro e o serve nao sobe (AC2).
+function Get-PinFromRepoLock([string]$File) {
+  if (-not (Test-Path -LiteralPath $File)) { return '' }
+  try {
+    $txt = Get-Content -LiteralPath $File -Raw -Encoding UTF8
+    if ($txt -match '"opencode-ai"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.\-+]*)"') { return $Matches[1].Trim() }
+  } catch { }
+  return ''
+}
+
+function Read-FileVersion([string]$File) {
+  if (-not (Test-Path -LiteralPath $File)) { return '' }
+  try {
+    $txt = Get-Content -LiteralPath $File -Raw -Encoding UTF8
+    if ($txt -match '"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.\-+]*)"') { return $Matches[1].Trim() }
+  } catch { }
+  return ''
+}
+
+function Get-LockfileVersion([string]$File) {
+  if (-not (Test-Path -LiteralPath $File)) { return '' }
+  try {
+    $txt = Get-Content -LiteralPath $File -Raw -Encoding UTF8
+    if ($txt -match '"node_modules/opencode-ai"\s*:\s*\{[^{}]*?"version"\s*:\s*"([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.\-+]*)"') { return $Matches[1].Trim() }
+  } catch { }
+  return ''
+}
+
+function Get-ExeVersion([string]$Exe) {
+  if (-not (Test-Path -LiteralPath $Exe)) { return '' }
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = '--version'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    if (-not $p.WaitForExit(10000)) { try { $p.Kill() } catch { }; return '' }
+    $o = ''
+    try { $o = $p.StandardOutput.ReadToEnd() } catch { }
+    $o = ($o | Out-String).Trim()
+    if ($o -match '([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.\-+]*)') { return $Matches[1] }
+    return $o
+  } catch { return '' }
+}
+
+# Resolve o runtime vendorizado (ou override), valida contra o pin e preenche
+# $script:exe; o veredito vai em $script:RuntimeOk - NAO no valor de retorno:
+# a chamada e como instrucao isolada ('Ensure-Runtime') para o output visivel
+# nao ser capturado como valor de condicao (armadana documentada no
+# Invoke-Shutdown: array nao-vazio => sempre truthy). ERRO claro em falha.
+# Bootstrap automatico: install-runtime.ps1 e idempotente - no-op em ~ms.
+function Ensure-Runtime {
+  $script:exe = ''
+  $script:RuntimeOk = $false
+  # (1) pin canonico do repo - vale para vendor E override (cadeia sec. 4).
+  $script:pin = Get-PinFromRepoLock $repoLockFile
+  if (-not $script:pin) {
+    Write-Output ('ERRO: pin "opencode-ai" nao legivel em ' + $repoLockFile + ' (fonte canonica - contrato sec. 4)')
+    return
+  }
+  # (2) OPENCODE_EXE_OVERRIDE: SOMENTE testes/QA (contrato sec. 3.2) - usa o exe
+  #     informado em vez do vendor, mas a validacao contra o pin continua valendo.
+  if ($env:OPENCODE_EXE_OVERRIDE) {
+    if (-not (Test-Path -LiteralPath $env:OPENCODE_EXE_OVERRIDE)) {
+      Write-Output ('ERRO: OPENCODE_EXE_OVERRIDE aponta para arquivo inexistente: ' + $env:OPENCODE_EXE_OVERRIDE)
+      return
+    }
+    $script:exe = $env:OPENCODE_EXE_OVERRIDE
+    $ov = Get-ExeVersion $script:exe
+    if (-not $ov) {
+      Write-Output ('ERRO: exe do OVERRIDE nao reportou versao legivel via --version: ' + $script:exe)
+      return
+    }
+    if ($ov -ne $script:pin) {
+      Write-Output ('ERRO: OPENCODE_EXE_OVERRIDE versiona ' + $ov + ' - diverge do pin opencode-ai@' + $script:pin + ' (AC2)')
+      return
+    }
+    Write-Output ('exe: OVERRIDE (OPENCODE_EXE_OVERRIDE) = ' + $script:exe + ' (pin opencode-ai@' + $script:pin + ' validado)')
+    $script:RuntimeOk = $true
+    return
+  }
+  # (3) ausente/stale => bootstrap automatico. OPENCODE_NO_BOOTSTRAP=1 pula
+  #     (diagnostico): a checagem de existencia adiante falha com instrucao clara.
+  $vendVer = Read-FileVersion $vendorPkg
+  $stale = (-not (Test-Path -LiteralPath $vendorExe)) -or ($vendVer -ne $script:pin)
+  if ($stale) {
+    if ($env:OPENCODE_NO_BOOTSTRAP -eq '1') {
+      Write-Output 'runtime vendorizado ausente/stale e OPENCODE_NO_BOOTSTRAP=1 - pulando bootstrap (modo diagnostico)'
+    } elseif (-not (Test-Path -LiteralPath $installScript)) {
+      Write-Output ('ERRO: install-runtime.ps1 ausente em ' + $installScript)
+      return
+    } else {
+      Write-Output 'runtime vendorizado ausente/stale - bootstrap automatico (install-runtime.ps1)...'
+      # Subprocesso dedicado (-File): exit code NATIVO do SO cai diretamente em
+      # $LASTEXITCODE. Chamar o .ps1 com '&' foi instavel no dry-run desta
+      # demanda (probe F1: filho saiu com 1 e o pai leu o sentinela -1).
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -SiteDir "$site"
+      if ($LASTEXITCODE -ne 0) {
+        Write-Output ('ERRO: bootstrap do runtime falhou (install-runtime.ps1 exit ' + $LASTEXITCODE + ')')
+        return
+      }
+    }
+  }
+  if (-not (Test-Path -LiteralPath $vendorExe)) {
+    Write-Output ('ERRO: opencode.exe vendorizado nao encontrado em ' + $vendorExe)
+    Write-Output '      rode scripts\install-runtime.ps1 (bootstrap manual) e tente novamente.'
+    return
+  }
+  $script:exe = $vendorExe
+  # (4) cadeia de validacao contra o pin (re-le os arquivos APOS eventual bootstrap):
+  #     qualquer fonte disponivel divergente => AC2 (nao sobe) + instrucao de correcao.
+  $lockVer = Get-LockfileVersion $vendorLock
+  $vendVer2 = Read-FileVersion $vendorPkg
+  $mismatch = ''
+  if ($lockVer -and ($lockVer -ne $script:pin)) { $mismatch = 'package-lock.json resolvido = ' + $lockVer }
+  elseif ($vendVer2 -and ($vendVer2 -ne $script:pin)) { $mismatch = 'node_modules\opencode-ai\package.json = ' + $vendVer2 }
+  if (-not $mismatch) {
+    $exeVer = Get-ExeVersion $vendorExe
+    if (-not $exeVer) { $mismatch = 'exe --version nao legivel (exe corrompido?)' }
+    elseif ($exeVer -ne $script:pin) { $mismatch = 'exe --version = ' + $exeVer }
+  }
+  if ($mismatch) {
+    Write-Output ('ERRO: runtime DIVERGE do pin opencode-ai@' + $script:pin + ' (' + $mismatch + ') - serve NAO sobe (AC2)')
+    Write-Output '      rode scripts\install-runtime.ps1 para realinhar o vendor ao pin.'
+    return
+  }
+  Write-Output ('exe: vendorizado = ' + $vendorExe + ' (pin opencode-ai@' + $script:pin + ' validado)')
+  $script:RuntimeOk = $true
+}
+
+# ---------- sync config/defs (repo-first - contrato sec. 6, demanda portabilidade) ----------
+# Fonte primaria: <repo>\config-site (versionada, SEM segredos - AC5). O perfil
+# global do usuario (~\.config\opencode) e fallback TRANSITORIO apenas se
+# config-site\ faltar, com warning alto (G3/AC8). auth.json segue a ordem da
+# sec. 6 (nunca sobrescreve credencial ja existente em <site>\data\opencode\).
+# O veredito vai em $script:SyncOk - NAO no valor de retorno: a chamada e como
+# instrucao isolada no Invoke-Start (mesma armadana documentada no Invoke-
+# Shutdown - output capturado em condicao tornaria a verificacao sempre truthy).
+# Diagnosticos amigaveis vao por Write-Warning; ERRO por Write-Output.
 function Sync-Config {
+  $script:SyncOk = $false
+  $siteCfg = Join-Path $RepoDir 'config-site'
+  $legacyAuth = Join-Path $RepoDir '.opencode-site\data\opencode\auth.json'
   $srcAgents = Join-Path $env:USERPROFILE '.config\opencode\agents'
   $srcJsonc = Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc'
   $srcPkg = Join-Path $env:USERPROFILE '.config\opencode\package.json'
@@ -145,43 +322,65 @@ function Sync-Config {
     if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
   }
 
-  # defs dos agentes do site (obrigatorias: sem elas o /agent so lista os
-  # built-ins e o POST de mensagem cai em 500 UnknownError - medido no teste).
-  # ATENCAO: Test-Path SEM -LiteralPath (curinga precisa expandir) e os
-  # diagnosticos vao por Write-Warning (output capturado pelo 'if' na chamada
-  # tornaria a condicao sempre truthy - ver nota do Invoke-Shutdown).
-  if (-not (Test-Path (Join-Path $srcAgents '*.md'))) {
-    Write-Warning ('defs nao encontradas em ' + $srcAgents)
-    return $false
-  }
-  Copy-Item (Join-Path $srcAgents '*.md') (Join-Path $cfgDir 'agents') -Force
-  $nDefs = @(Get-ChildItem (Join-Path $cfgDir 'agents') -Filter *.md).Count
-  Write-Warning ('sync agents: ' + $nDefs + ' defs -> ' + $cfgDir)
-
-  # opencode.jsonc (obrigatoria: providers/modelo/agents config).
-  if (-not (Test-Path -LiteralPath $srcJsonc)) {
-    Write-Warning ('opencode.jsonc nao encontrado em ' + $srcJsonc)
-    return $false
-  }
-  Copy-Item $srcJsonc (Join-Path $cfgDir 'opencode.jsonc') -Force
-
-  # package*.json (opcionais: plugin @opencode-ai/plugin; serve instala sozinho).
-  foreach ($f in @($srcPkg, $srcPkgLock)) {
-    if (Test-Path -LiteralPath $f) {
-      Copy-Item $f $cfgDir -Force
-    } else {
-      Write-Warning ((Split-Path -Leaf $f) + ' ausente na origem (seguindo sem ele)')
+  if (Test-Path -LiteralPath $siteCfg) {
+    # Repo-first (sec. 6/D4): config-site e a fonte; arquivo obrigatorio faltando
+    # => ERRO claro (defeito do repo - sem fallback silencioso quando existe
+    # config no repo). ATENCAO: Test-Path SEM -LiteralPath (curinga expande).
+    $cfgAgents = Join-Path $siteCfg 'agents'
+    if (-not (Test-Path (Join-Path $cfgAgents '*.md'))) {
+      Write-Output ('ERRO: agents *.md ausentes em ' + $cfgAgents + ' - config-site e a fonte repo-first (contrato sec. 6).')
+      return
+    }
+    $cfgJsonc = Join-Path $siteCfg 'opencode.jsonc'
+    if (-not (Test-Path -LiteralPath $cfgJsonc)) {
+      Write-Output ('ERRO: opencode.jsonc ausente em ' + $siteCfg + ' - config-site e a fonte repo-first (contrato sec. 6).')
+      return
+    }
+    Copy-Item (Join-Path $cfgAgents '*.md') (Join-Path $cfgDir 'agents') -Force
+    $nDefs = @(Get-ChildItem (Join-Path $cfgDir 'agents') -Filter *.md).Count
+    Copy-Item $cfgJsonc (Join-Path $cfgDir 'opencode.jsonc') -Force
+    # package*.json opcionais no config-site (plugin @opencode-ai/plugin; o serve
+    # instala sozinho - comportamento anterior mantido, agora a partir do repo).
+    foreach ($f in @((Join-Path $siteCfg 'package.json'), (Join-Path $siteCfg 'package-lock.json'))) {
+      if (Test-Path -LiteralPath $f) { Copy-Item $f $cfgDir -Force }
+    }
+    Write-Warning ('sync repo-first: config-site -> ' + $cfgDir + ' (' + $nDefs + ' defs + opencode.jsonc)')
+  } else {
+    # Fallback transitorio (G3/AC8): perfil global quando config-site\ falta.
+    Write-Warning 'WARNING (G3): config-site\ ausente do repo - fallback TRANSITORIO ao perfil global (contrato sec. 6). Commit o config-site para eliminar este fallback.'
+    if (-not (Test-Path (Join-Path $srcAgents '*.md'))) {
+      Write-Output ('ERRO: config-site\ ausente E defs nao encontradas em ' + $srcAgents + ' - sem fonte de config (contrato sec. 6).')
+      return
+    }
+    Copy-Item (Join-Path $srcAgents '*.md') (Join-Path $cfgDir 'agents') -Force
+    $nDefs = @(Get-ChildItem (Join-Path $cfgDir 'agents') -Filter *.md).Count
+    Write-Warning ('sync agents (perfil global - transitorio): ' + $nDefs + ' defs -> ' + $cfgDir)
+    if (-not (Test-Path -LiteralPath $srcJsonc)) {
+      Write-Output ('ERRO: config-site\ ausente e opencode.jsonc nao encontrado em ' + $srcJsonc + '.')
+      return
+    }
+    Copy-Item $srcJsonc (Join-Path $cfgDir 'opencode.jsonc') -Force
+    foreach ($f in @($srcPkg, $srcPkgLock)) {
+      if (Test-Path -LiteralPath $f) { Copy-Item $f $cfgDir -Force }
+      else { Write-Warning ((Split-Path -Leaf $f) + ' ausente na origem (seguindo sem ele)') }
     }
   }
 
-  # auth.json (credenciais; SEM ele o serve sobe mas chamadas de modelo falham).
-  if (Test-Path -LiteralPath $srcAuth) {
-    Copy-Item $srcAuth $dataDir -Force
-    Write-Warning 'sync auth.json: ok (credenciais presente)'
+  # auth.json - ordem do contrato sec. 6. O conteudo NUNCA e impresso (apenas
+  # presenca/tamanho) - segredos ficam 100% em <site>\data\opencode\ (D4/AC5).
+  $dstAuth = Join-Path $dataDir 'auth.json'
+  if (Test-Path -LiteralPath $dstAuth) {
+    Write-Warning ('auth.json: mantendo o ja existente na instancia (' + (Get-Item -LiteralPath $dstAuth).Length + ' bytes) - ordem sec. 6/1')
+  } elseif (Test-Path -LiteralPath $legacyAuth) {
+    Copy-Item $legacyAuth $dstAuth -Force
+    Write-Warning ('auth.json: migrado de .opencode-site (' + (Get-Item -LiteralPath $dstAuth).Length + ' bytes) - ordem sec. 6/2')
+  } elseif (Test-Path -LiteralPath $srcAuth) {
+    Copy-Item $srcAuth $dstAuth -Force
+    Write-Warning ('auth.json: copiado do perfil global (' + (Get-Item -LiteralPath $dstAuth).Length + ' bytes) - TRANSITORIO (ordem sec. 6/3)')
   } else {
-    Write-Warning 'auth.json ausente - chamadas de modelo podem falhar'
+    Write-Warning 'auth.json ausente (ordem sec. 6/4): chamadas de providers remotos falharao; basalt local nao exige segredo (S2b).'
   }
-  return $true
+  $script:SyncOk = $true
 }
 
 # ---------- readiness ----------
@@ -191,7 +390,22 @@ function Wait-ServeReady([int]$TimeoutSec = 15) {
   while ((Get-Date) -lt $deadline) {
     try {
       $r = Invoke-RestMethod -Uri $url -TimeoutSec 2
-      if ($r.ok -eq $true -or $null -ne $r) { return $true }
+      if ($null -ne $r) {
+        # cadeia sec. 4 (ultimo passo): o health reporta a versao do server - se
+        # divergir do pin, o serve NAO deve subir (AC2). O Invoke-Start derruba
+        # a arvore recem-sobra quando esta flag fica armada.
+        if ($script:pin -and $r.PSObject.Properties['version'] -and $r.version) {
+          $hv = [string]$r.version
+          if ($hv -ne [string]$script:pin) {
+            # Write-Warning (nao Output): a funcao e chamada em condicao - output
+            # capturado tornaria a condicao truthy e mascararia a falha (AC2).
+            Write-Warning ('ERRO: /global/health reporta version=' + $hv + ' - diverge do pin opencode-ai@' + $script:pin)
+            $script:HealthMismatch = $true
+            return $false
+          }
+        }
+        return $true
+      }
     } catch { }
     Start-Sleep -Milliseconds 500
   }
@@ -217,7 +431,26 @@ function Invoke-Start {
     Show-ErrTail
     exit 1
   }
-  if (-not (Sync-Config)) { exit 1 }
+
+  # XDG contido ANTES do bootstrap/validacao: side-effects de mkdir do exe
+  # --version (spike achado (j)) ficam em <site>\, nao no perfil global do usuario.
+  foreach ($d in @((Join-Path $site 'config'), (Join-Path $site 'data'), (Join-Path $site 'state'))) {
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+  }
+  $env:XDG_CONFIG_HOME = Join-Path $site 'config'
+  $env:XDG_DATA_HOME = Join-Path $site 'data'
+  $env:XDG_STATE_HOME = Join-Path $site 'state'
+
+  # runtime vendorizado + validacao de versao (contrato sec. 3/4; AC2 na cadeia).
+  # CHAMADA COMO INSTRUCAO ISOLADA: dentro de 'if (-not (Ensure-Runtime))' o
+  # output seria capturado como valor da condicao (armadana do Invoke-Shutdown).
+  Ensure-Runtime
+  if (-not $script:RuntimeOk) { exit 1 }
+
+  # CHAMADA COMO INSTRUCAO ISOLADA (mesma armadana do Ensure-Runtime): dentro
+  # de 'if (-not (Sync-Config))' o output seria capturado como valor da condicao.
+  Sync-Config
+  if (-not $script:SyncOk) { exit 1 }
 
   # .cmd: cd no repo + envs XDG isoladas + serve com logs ao lado do runtime.
   $lines = @(
@@ -253,7 +486,13 @@ function Invoke-Start {
   if (Wait-ServeReady 15) {
     Write-Output ('readiness serve (HTTP /global/health): OK - porta ' + $PortNum)
   } else {
-    Write-Output ('readiness serve: FALHOU apos 15s - porta ' + $PortNum)
+    if ($script:HealthMismatch) {
+      # AC2: versao divergente => derruba a arvore recem-sobra (porta escopada) e sai.
+      Write-Output 'versao divergente do pin - derrubando a instancia recem-sobra (AC2)'
+      Invoke-Shutdown | Out-Null
+    } else {
+      Write-Output ('readiness serve: FALHOU apos 15s - porta ' + $PortNum)
+    }
     Show-ErrTail
     exit 1
   }

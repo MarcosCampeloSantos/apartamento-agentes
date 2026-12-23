@@ -515,7 +515,9 @@ e instância de site isolada (`PORT` ≥ 3123, `AGENTS_DATA_FILE` temp,
 ## Demanda chat-agentes (2026-12-22)
 
 Chat com os agentes do site via runtime dedicado (`opencode serve` 1.18.18 em
-`http://127.0.0.1:4096`, instância isolada por XDG em `<repo>\.opencode-site\`).
+`http://127.0.0.1:4096`, instância autocontida por XDG em `<repo>\.instance\` —
+default atualizado em 2026-12-23 pela demanda portabilidade-instancia; ver a
+seção "Demanda portabilidade-instancia" no fim deste documento).
 Contrato de implementação congelado pelo TL em 2026-12-22 (cópia:
 `Temp\opencode\chat-agentes\contrato-chat-agentes.md`). Prefixo `/api/chat/`,
 JSON; erros: `503 {error:'serve_down'}` (todas as rotas menos `health`) ·
@@ -533,12 +535,17 @@ inesperada do upstream (loga só status/`_tag`, nunca corpo com conteúdo).
 - `param -Action Start|Stop|Status` + env **`OPENCODE_SITE_PORT`** (default
   4096). Start é idempotente: shutdown escopado à porta (PID salvo + listeners
   vivos) → sync de defs/config → spawn → readiness `/global/health` ≤ 15 s.
-- Sync (fonte → destino): `~\.config\opencode\agents\*.md` +
-  `opencode.jsonc` + `package*.json` → `.opencode-site\config\opencode\`;
-  `~\.local\share\opencode\auth.json` → `.opencode-site\data\opencode\`.
-  Layout validado empiricamente nos probes da demanda (impl-probe3/4/5).
-- PID: `.opencode-site\serve.pid` (porta default) ou `serve-<porta>.pid`.
-  Segredos (`auth.json`, apiKey inline no jsonc) só在那 pasta, que está no
+- Sync repo-first (atualizado pela portabilidade-instancia 2026-12-23; ver a
+  seção nova no fim): `<repo>\config-site\agents\*.md` + `opencode.jsonc` +
+  `package*.json` → `<site>\config\opencode\`; se `config-site\` faltar,
+  fallback transitório ao perfil global (`~\.config\opencode`) com warning G3.
+  `auth.json` na ordem §6: (1) mantém o do site → (2) migra de
+  `.opencode-site\data\opencode\auth.json` → (3) copia do perfil global
+  (warning) → (4) ausente ⇒ warning. `<site>` = `SERVE_SITE_DIR` (default
+  `<repo>\.instance`). Layout validado empiricamente nos probes da demanda
+  (impl-probe3/4/5) + spike da portabilidade.
+- PID: `<site>\serve.pid` (porta default) ou `serve-<porta>.pid`.
+  Segredos (`auth.json`, apiKey inline no jsonc) só naquela pasta, que está no
   `.gitignore` (AC-23) — nada de segredo em log/resposta.
 - **server.js**: probe `/global/health` a cada 15 s (+ probe no boot, sem
   bloquear o listen); 3 falhas consecutivas ⇒ `serveDown` e laço de restart
@@ -622,21 +629,26 @@ hidratação via `history` + `pending` (F5) — sem fila de eventos no BE.
 ### 4. bridge.js — dual-read (§1)
 
 Além do DB principal (`~\.local\share\opencode\opencode.db`), abre
-`DatabaseSync` readOnly de `.opencode-site\data\opencode\opencode.db` **quando
-o arquivo existir**. União por agente (`byAgent`): vence o card da fonte com a
-atividade mais recente (MAX de `time_updated` entre sessões e parts do agente;
-empate/ambas-vazias ⇒ principal). fonte `global` (tech-lead) permanece SÓ no
-DB principal (R1). Stats: `sessionCount` soma os dois DBs; `peakTokens` máximo.
-Sem o DB do site, comportamento idêntico ao anterior. Abre/fecha por tick
-(custo medido — loop ~3 s preservado). Exportados p/ teste isolado:
-`SITE_DB`, `latestActivity`, `pickByAgent`, `mergeAgentStats`.
+`DatabaseSync` readOnly de `<SITE_DB>` — caminho derivado de `SERVE_SITE_DIR`
+(fonte única §5 da portabilidade-instancia; default hoje em dia
+`<repo>\.instance\data\opencode\opencode.db`) **quando o arquivo existir**. União por agente (`byAgent`):
+vence o card da fonte com a atividade mais recente (MAX de `time_updated`
+entre sessões e parts do agente; empate/ambas-vazias ⇒ principal). fonte
+`global` (tech-lead) permanece SÓ no DB principal (R1). Stats: `sessionCount`
+soma os dois DBs; `peakTokens` máximo. Sem o DB do site, comportamento idêntico
+ao anterior. **Degradação graciosa (portabilidade-instancia §5)**: sem o DB
+principal (máquina nova), o tick roda só com o DB do site — cards `byAgent`
+vêm do site, o card `global` é pulado e não há crash; sem nenhuma das fontes,
+return silencioso. Abre/fecha por tick (custo medido — loop ~3 s preservado).
+Exportados p/ teste isolado: `SITE_DB`, `latestActivity`, `pickByAgent`,
+`mergeAgentStats`.
 
 ### 5. Envs e QA
 
 | Env | Default | Uso |
 |---|---|---|
 | `OPENCODE_SITE_PORT` | `4096` | porta do serve isolado (server.js + start-serve.ps1) |
-| `SERVE_SITE_DIR` | `<repo>\.opencode-site` | override do dir XDG do runtime (QA ⇒ temp isolado) |
+| `SERVE_SITE_DIR` | `<repo>\.instance` (antes `.opencode-site`; 2026-12-23) | override do dir XDG do runtime (QA ⇒ temp isolado) |
 
 Mantidas: `PORT`, `AGENTS_DATA_FILE`, `SITE_DIR`, `MODEL_*`, `OPENCODE_*`.
 QA: instância de site com `PORT` ≥ 3123 + `AGENTS_DATA_FILE` temp +
@@ -863,3 +875,113 @@ serve de teste p/ AC-17/18; produção 3000/4096/8080 intocada; hash dos DBs
 reais antes/depois; limpeza final. **Spike (passo 0 do BE)**: serve em cópia
 do DB principal + prompt — falha ⇒ entrega com §4 no estado 503 (AC-19) e
 escala ao TL.
+
+## Demanda portabilidade-instancia (2026-12-23)
+
+Instância do runtime autocontida no repo + bootstrap vendorizado + migração
+oficial de `data\` + config repo-first. Contrato de implementação congelado
+pelo TL em 2026-12-23 (cópia:
+`Temp\opencode\demandas\portabilidade-instancia\contrato.md` v1.0). Branch
+`feat/portabilidade-instancia` (base `a152194`); commits de fase: F1 `b875a26`,
+F2 `43dab03`, F3 = este commit (docs + hardening).
+
+### 1. Runtime vendorizado e bootstrap (F1)
+
+- **`version.lock.json`** (raiz do repo, commitado): pin canônico
+  `{"opencode-ai": "1.18.18"}`. A spec do `package.json` vem com CARET e NÃO
+  é authoritative (achado (i) do spike).
+- **`scripts\install-runtime.ps1`**: instalador/realinhador idempotente
+  (`npm install opencode-ai@<pin> --prefix <site>\runtime`); XDG contido antes
+  de npm/exe; repair cirúrgico quando o npm mantém árvore divergente; veredito
+  = validação da cadeia, não exit code do npm.
+- **`scripts\start-serve.ps1`** (cadeia §3/§4 do contrato): pin →
+  `OPENCODE_EXE_OVERRIDE` (só testes/QA, validado contra o pin) → vendor →
+  `exe --version` → `/global/health.version`. Divergência em qualquer elo ⇒
+  **ERRO claro e serve NÃO sobe (AC2)**; sem fallback silencioso para o
+  global de PATH (lição R1). `OPENCODE_NO_BOOTSTRAP=1` pula o auto-bootstrap
+  (modo diagnóstico). Bootstrap em dir limpo ≤ 15 s (AC3; ~6 s medido com
+  cache quente).
+
+### 2. Instância autocontida `.instance\` (F2) — gitignored
+
+Layout: `runtime\` (npm vendorizado) + `config\opencode\` (XDG_CONFIG) +
+`data\opencode\` (XDG_DATA: db+wal+shm, `auth.json`, `log\`, `repos\`,
+`snapshot\`) + `state\opencode\` (XDG_STATE). **`SERVE_SITE_DIR` default mudou
+de `.opencode-site` para `.instance`** (D5; AC7 — o override continua funcionando;
+QA usa dir temp isolado). `bridge.js`: `SITE_DB` derivado da MESMA fonte (seção
+"bridge.js — dual-read" acima). `.opencode-site\` permanece **INTATO** como
+rollback pós-migração (§7/6 — nunca apagar; limpeza é decisão do usuário).
+
+### 3. Migração `data\` — `scripts\migrate-instance.ps1` (F2, one-shot)
+
+Procedimento congelado (§7): (1) para a instância do site (serve 4096 parado,
+porta livre — cópia ao vivo sofre share violation, achado (a)); (2) copia a
+**árvore completa** `.opencode-site\data\` → `.instance\data\` — o trio
+**db+wal+shm é indispensável** (db-only perde 2 mensagens, S4) + `auth.json` +
+`snapshot\` INCLUÍDO (decisão TL — preserva checkpoints de revert) + `repos\`/
+`log\` inofensivo; (3) **zero-write na origem** (SHA256+mtime idênticos
+antes/depois, comprovado); (4) verificação `node:sqlite` readOnly — contagens
+origem==destino (DB atual: session 1 · message 17 · part 69) + schema íntegro;
+(5) idempotente (pula se o destino já tem `opencode.db`; `-Force` apaga APENAS
+o destino e refaz); (6) `.opencode-site` intacto. Modo QA/cópias:
+`-SourceDir`/`-DestDir` (devem vir JUNTOS — xor ⇒ erro) migra sem parar a
+instância. **Nota**: o DB atual tem **20 tabelas** (§7/4 do contrato citava 21)
+— o critério de verificação é **origem==destino**, não valor absoluto.
+**Sequência de cutover pós-merge (janela AC4 do QA)**: merge na `main` ⇒ parar
+site+serve ⇒ `migrate-instance.ps1` (defaults) ⇒ `start-serve.ps1 -Action
+Start` + site ⇒ smoke AC6. Entre o merge e a migração, um serve sem
+`SERVE_SITE_DIR` aponta para `.instance` vazio (histórico invisível) — é o
+esperado do one-shot; a migração resolve.
+
+### 4. Config repo-first `config-site\` (F2) — commitada, sem segredos
+
+`agents\*.md` (7 defs do site) + `opencode.jsonc` (provider basalt local
+`http://127.0.0.1:8080/v1`, model `basalt/qwen4`, placeholder NÃO-secreto
+`"apiKey": "local"`, MCP sem chaves; provider remoto `ollama-colab` EXCLUÍDO)
++ `package.json`/`package-lock.json` (`@opencode-ai/plugin`, somente
+`registry.npmjs.org`). Sync-Config v2: `config-site\` →
+`<site>\config\opencode\` no startup; **G3/AC8**: se `config-site\` faltar ⇒
+fallback transitório ao perfil global (`~\.config\opencode`) com warning alto.
+`auth.json` segue a ordem §6 (itens 1–4 da seção "Runtime e script" acima) —
+**nunca commitado** (AC5; só nomes/hashes/tamanhos em logs e handoffs).
+
+### 5. Pré-requisitos de bootstrap e comportamentos conhecidos (contrato §10)
+
+- **Rede uma única vez** em máquina nova: npm install (cache cobre as próximas
+  execuções, inclusive `--offline`) + **ripgrep baixado na 1ª mensagem**
+  (GitHub → `%USERPROFILE%\.cache\opencode\bin\rg.exe`, profile-level —
+  achado (d)).
+- **MCP exige `npx`/node no PATH** (achado (e)); `install-runtime.ps1` verifica
+  a presença de node e avisa com clareza.
+- Agentes internos (`title`; provavelmente `summary`/`compaction`) usam
+  `opencode/gpt-5.4-nano` ⇒ exigem auth opencode para title generation; sem
+  ela, title default (não-fatal — achado (f)). `auth.json` migrado cobre.
+- Footprint real do runtime ~341 MB (exe 170 MB hardlink + npm instala as duas
+  plataformas win-x64; variante baseline ociosa em AVX2 — aceito, S1).
+- Máquina nova sem `auth.json`: provisionamento manual pela ordem §6 (4) —
+  basalt local não requer segredo (S2b); providers remotos falham com erro
+  claro.
+
+### 6. Contrato de erro do modelo (contrato §8 — F3)
+
+**HTTP 200 ≠ sucesso do modelo**: erro interno volta DENTRO do 200 do POST de
+mensagem como `info.error` (+ `finish:null` no body; evidência S2b: 401 dentro
+de 200). O shape de resposta `{sessionId, messageId}` permanece **congelado** —
+`server.js` passou a fazer a checagem estrutural best-effort nos dois ramos do
+`POST /api/chat/message` (`noteModelErrorIn200`: loga `error.name`/
+`finish=length` SEM conteúdo nem segredos, AC-23). O sinal ao FE segue pelos
+eventos `/stream` (bridge: chips `truncated`/erro) e pelo `last_status` do
+history (`chatRotateProbe`). QA cobre no AC6.
+
+### 7. Hooks de QA (§15/AC7 — portas e overrides de teste)
+
+- Portas de teste ≥ 3100 (produção 3000/4096/8080 intocada; a 4096 só é
+  parada na janela de migração do QA — AC4).
+- `SERVE_SITE_DIR` ⇒ dir temp isolado + `OPENCODE_SITE_PORT` ⇒ porta de teste
+  (precedente: chat-agentes §5 / chat-sqlite-historico §4 acima).
+- `migrate-instance.ps1 -SourceDir <cópia> -DestDir <cópia>`: migração sem
+  parar a instância (dois parâmetros JUNTOS).
+- `OPENCODE_EXE_OVERRIDE` (exe de teste, validado contra o pin) e
+  `OPENCODE_NO_BOOTSTRAP=1` (diagnóstico).
+- Limpeza final obrigatória: `start-serve.ps1 -Action Stop` + porta confirmada
+  livre + removal dos temporários.
