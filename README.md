@@ -16,10 +16,61 @@ node server.js
 - Porta padrão: `3000` (customize com variável de ambiente `PORT`)
 - Variáveis dos agentes: `OPENCODE_AGENTS_DIR` (pasta de defs), `AGENTS_DATA_FILE` (caminho do agents.json) e `AGENT_SYNC_MS` (intervalo do sync, default 30000)
 - Abrir: http://localhost:3000
-- Sem dados salvos, o servidor sobe com 5 agentes de demonstração simulando trabalho
+- Sem dados salvos, o servidor sobe com os **7 agentes canônicos** (roster fixo no código — `agent-defs.js`/`CANONICAL_DEFS`); o simulador de demonstração só inicia se a lista de agentes vier vazia
 - Desligar o simulador: `node server.js --no-sim`
 
 O estado é persistido em `data/agents.json` (criado automaticamente).
+
+## Instalação do zero (passo a passo)
+
+Caminho completo para qualquer máquina: stack do site + serve isolado do opencode. Premissas: **Windows** (scripts PowerShell 5.1), **Git**, **Node.js 22+** no PATH (npm só no 1º install do runtime); **Python 3** apenas para buildar o launcher (opcional).
+
+1. **Clonar**
+
+   ```
+   git clone https://github.com/MarcosCampeloSantos/apartamento-agentes.git
+   cd apartamento-agentes
+   ```
+
+2. **Runtime vendorizado** — instala o `opencode-ai` pinado em `version.lock.json` em `.instance\runtime` (gitignored, ~340 MB):
+
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-runtime.ps1
+   ```
+
+   Idempotente (re-executar é no-op se o pin já bate). Também roda sozinho no 1º start do serve.
+
+3. **Subir a stack** (server :3000 + bridge; o serve isolado na porta `OPENCODE_SITE_PORT`, default 4096, é iniciado/reiniciado automaticamente pelo `server.js` via `scripts\start-serve.ps1`):
+
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-site.ps1 -Action Start
+   ```
+
+   Abrir http://localhost:3000 — os 7 agentes canônicos sobem do código, sem precisar de `data/`.
+
+4. **Status e parada**
+
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-site.ps1 -Action Status
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy-site.ps1 -Action Stop
+   ```
+
+   Logs e PIDs ficam em `%TEMP%\opencode` (`site-*.log`, `site-services.pids.txt`); o PID do serve em `.instance\serve.pid`.
+
+5. **(Opcional) Launcher GUI/CLI** — precisa de Python 3; gera o exe onefile (artefato, nunca commitar):
+
+   ```
+   launcher\build.cmd
+   launcher\dist\ApartamentoLauncher.exe
+   ```
+
+   Na 1ª execução o launcher configura vault/pasta do projeto e passa a subir/derrubar a stack delegando ao `deploy-site.ps1` (janela de status com Iniciar/Parar/Reiniciar).
+
+Notas:
+
+- **Segredos fora do repo**: `.instance/` (runtime + XDG + logs do serve) e `data/` são gitignored; o `auth.json` de provedores, ausente na instância, é copiado do perfil global (`~\.local\share\opencode`) com warning — fallback transitório; a config sem segredo vive versionada em `config-site\`.
+- **Portas / instâncias extras**: site customiza com `PORT`/`SITE_PORT`, serve com `OPENCODE_SITE_PORT`; uma 2ª instância isolada (QA) usa `start-site.ps1` (nomes de PID/log por porta, shutdown escopado) + `SERVE_SITE_DIR`/`SITE_DIR`. O bridge só sobe na porta 3000 (a API dele é hardcoded) — em porta diferente ele é pulado de propósito.
+- **Contrato e detalhes**: `docs/contrato-api.md` e os headers dos scripts em `scripts\` documentam cada passo (readiness, cadeia de pin de versão, sync de config).
 
 ## API REST
 
@@ -85,10 +136,12 @@ Usuário ➔ Tech Lead (analisa, define contrato e divide) ➔ [DevOps se precis
 | Agente       | ID opencode   | Modo       | Papel                                                          |
 | ------------ | ------------- | ---------- | -------------------------------------------------------------- |
 | `Tech Lead`  | `tech-lead`   | `primary`  | Orquestrador: ponto único de contato, divide, roteia, consolida; só entrega após "OK" do QA. O card do site espelha a **sessão primária ao vivo** (quem fala com o usuário); `tech-lead.md` também codifica o papel para runs assíncronos (`opencode run --agent tech-lead`) |
-| `Front-end`  | `front-end`   | `subagent` | Interface/usabilidade/responsividade; alinha contratos com Back-end |
-| `Back-end`   | `back-end`    | `subagent` | Regras de negócio, APIs, banco, segurança, performance; alinha contratos com Front-end |
-| `QA`         | `qa`          | `all`     | Valida 100% das premissas; devolve retrabalho **direto** ao responsável; aprova ao **DevOps**, que handoffa ao Tech Lead |
-| `DevOps`     | `devops`      | `all`     | Git/branches (`feat/...`, `fix/...`), configs e ambiente sem segredos versionados; após aprovação do QA: diff final, Conventional Commits, PR/merge; ações destrutivas/produção só com autorização do usuário via TL |
+| `Produto`    | `produto`     | `all`      | Especificação de telas/UX: layout, hierarquia visual, estados da tela, fluxos de interação e critérios objetivamente testáveis para o QA; acionado pelo Tech Lead em demandas de tela/UX (somente leitura, sem esperar branch) antes de congelar o contrato |
+| `Front-end`  | `front-end`   | `all`      | Interface/usabilidade/responsividade; alinha contratos com Back-end |
+| `Back-end`   | `back-end`    | `all`      | Regras de negócio, APIs, banco, segurança, performance; alinha contratos com Front-end |
+| `QA`         | `qa`          | `all`      | Valida 100% das premissas; devolve retrabalho **direto** ao responsável; aprova ao **DevOps**, que handoffa ao Tech Lead |
+| `DevOps`     | `devops`      | `all`      | Git/branches (`feat/...`, `fix/...`), configs e ambiente sem segredos versionados; após aprovação do QA: diff final, Conventional Commits, PR/merge; ações destrutivas/produção só com autorização do usuário via TL |
+| `Analista`   | `analista`    | `all`      | Via rápida da equipe: respostas diretas e curtas, localizar arquivos/URLs/logs, inspeções sem efeito colateral e causas prováveis de erros; somente leitura — demandas que exigem edição param no diagnóstico e seguem para o Tech Lead |
 
 Regras de roteamento embutidas nas defs:
 
@@ -148,6 +201,11 @@ public/app.js        # consome a API/SSE, projeta os cartões na tela via câmer
 public/style.css     # HUD, legendas e cartões
 public/vendor/       # three.module.min.js + addons/OrbitControls.js (r160)
 data/agents.json     # estado persistido
+scripts/             # helpers PowerShell: deploy-site, start-site, start-serve, install-runtime, migrate-instance
+config-site/         # config versionada sem segredos (sincronizada para a instância no start do serve)
+launcher/            # launcher GUI/CLI do site (build.cmd → dist\ApartamentoLauncher.exe)
+version.lock.json    # pin canônico do runtime opencode-ai
+.instance/           # instância em runtime (runtime vendorizado, XDG, logs do serve) — gitignored
 ```
 
 ## Layout
