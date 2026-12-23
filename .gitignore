@@ -22,3 +22,9 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
+
+# launcher tkinter (subpasta launcher/): venv + artefatos de build locais —
+# exe é produto do build.cmd, nunca commitar
+launcher/.venv/
+launcher/build/
+launcher/dist/
