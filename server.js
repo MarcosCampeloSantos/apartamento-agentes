@@ -1564,6 +1564,129 @@ function chatTruncSummary(s) {
   return t.length > 120 ? t.slice(0, 120) + '…' : t;
 }
 
+// ---- demanda chat-sessao-real (contrato congelado §1-§6) ----
+// DB principal do opencode: leitura read-only das rotas reais (active/
+// real-history/old-sessions + classificação da sid no message). Default =
+// caminho real da máquina (produção); QA aponta para uma cópia temp
+// (OPENCODE_MAIN_DB) — o arquivo real NUNCA é escrito (AC-22).
+const OPENCODE_MAIN_DB =
+  process.env.OPENCODE_MAIN_DB || path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
+// Base do serve da INSTÂNCIA PRINCIPAL — plug de ESCRITA na sessão real (§4).
+// Default AUSENTE: env não setada OU serve inacessível/timeout => 503
+// escrita_em_sessao_real_indisponivel (AC-19). O site nunca sobe/mata
+// opencode/serve (D1 — proibido); só faz proxy.
+const OPENCODE_MAIN_SERVE_URL = String(process.env.OPENCODE_MAIN_SERVE_URL || '').trim();
+// Janela de `running` CONGELADA (D9/§1): atividade (time_updated /
+// time.updated) nos últimos 5 min => running:true. Inválido => false.
+const REAL_RUNNING_WINDOW_MS = 300000;
+// Part types renderizáveis (§2 — espelha RENDERABLE_PARTS do FE + step-finish
+// usado nos chips); step-start/snapshot/patch/etc. são "parts internas" e
+// saem filtradas (spec §2.2 / contrato §2).
+const REAL_PART_TYPES = new Set(['text', 'reasoning', 'tool', 'step-finish', 'file']);
+
+// ---- leitura read-only do DB principal (§1-§3) ----
+// Handle readOnly NOVO por chamada (precedente bridge.js DatabaseSync
+// readOnly): AC-22 — nenhuma rota de leitura abre o arquivo p/ escrita, o
+// hash do DB real fica inalterado e reabrir por chamada sempre lê a versão
+// corrente do arquivo (snapshot/rollback do TUI não engana o handle velho).
+function mainDbReadOnly() {
+  return new DatabaseSync(OPENCODE_MAIN_DB, { readOnly: true });
+}
+
+// Sessão top-level mais recente do defId — mesmo critério do bridge
+// (agent = defId, ORDER BY time_updated DESC) + filtro top-level (parent_id
+// nulo — B18). LANÇA em DB ilegível/ausente: active degrada p/ ponteiro do
+// chat; real-history/old-sessions respondem 502 'falha na leitura do DB
+// principal' (catálogo do contrato §0).
+function mainLatestTopSession(db, agentId) {
+  const row = db
+    .prepare(
+      `SELECT id, title, time_created, time_updated FROM session
+       WHERE agent = ? AND (parent_id IS NULL OR parent_id = '')
+       ORDER BY time_updated DESC, id DESC LIMIT 1`
+    )
+    .get(agentId);
+  if (!row) return null;
+  return {
+    id: row.id,
+    title: row.title || '',
+    createdAt: Number(row.time_created) || 0,
+    timeUpdated: Number(row.time_updated) || 0,
+  };
+}
+
+// A sid existe no DB principal? Classificação do ramo real (§4). Falha de
+// leitura => false (degrada p/ o fluxo chat vigente — nunca bloqueia o chat).
+function mainDbHasSession(sid) {
+  let db = null;
+  try {
+    db = mainDbReadOnly();
+    return !!db.prepare('SELECT id FROM session WHERE id = ?').get(sid);
+  } catch (err) {
+    console.warn('[chat-real] DB principal ilegível — degradando p/ o ramo chat:', err.message);
+    return false;
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// Regra de `running` congelada (D9/§1): atividade há <= 5 min.
+// Ausente/inválido => false (nunca lança).
+function runningFromTime(timeMs) {
+  const t = Number(timeMs);
+  return Number.isFinite(t) && t > 0 && Date.now() - t <= REAL_RUNNING_WINDOW_MS;
+}
+
+// HTTP genérico contra o serve da instância PRINCIPAL (ramo real §4) — mesmo
+// formato de resolve {status, body} do serveHttp, mas com base vinda de
+// OPENCODE_MAIN_SERVE_URL. Só http:// (endpoint local por contrato — rejeita
+// esquema não-http); URL malformada REJECT cai no 503 do §4. timeoutMs
+// opcional: o POST de mensagem NÃO passa timeout (turno de modelo minutos).
+function httpCall(method, baseUrl, pathname, opts = {}) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(pathname, baseUrl);
+    } catch (err) {
+      reject(new Error('OPENCODE_MAIN_SERVE_URL inválida: ' + err.message));
+      return;
+    }
+    if (u.protocol !== 'http:') {
+      reject(new Error('OPENCODE_MAIN_SERVE_URL deve começar com http://'));
+      return;
+    }
+    const data = opts.body !== undefined ? JSON.stringify(opts.body) : null;
+    const headers = {};
+    if (data !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(data);
+    }
+    const req = http.request(
+      { host: u.hostname, port: u.port || 80, method, path: u.pathname + u.search, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          if (raw) {
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = raw; // corpo não-JSON
+            }
+          }
+          resolve({ status: res.statusCode || 0, body: raw === '' ? null : parsed });
+        });
+      }
+    );
+    if (opts.timeoutMs) req.setTimeout(opts.timeoutMs, () => req.destroy(new Error('timeout do serve principal')));
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
 let serveUp = false; // último estado conhecido do probe de health
 let serveFails = 0; // falhas consecutivas do probe
 let serveRestarts = 0; // tentativas de restart já gastas na janela atual
@@ -2022,6 +2145,38 @@ async function chatMessage(req, res) {
     typeof body.messageID === 'string' && body.messageID.trim() ? body.messageID.trim() : 'msg_' + crypto.randomUUID();
   let sid = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
 
+  // Demanda chat-sessao-real §4 — RAMO REAL: sid RECEBIDA do FE (o ramo real
+  // nunca cria sessão nem usa ponteiro) e presente no DB principal. Ponto certo
+  // do desvio: ANTES de toda a lógica de ponteiro/criação do ramo chat (fica
+  // intocada — AC-21) e antes do rememberSessionAgent (ramo real não toca cache
+  // sid->agente nem SQLite do site; D1 — o site jamais sobe/mata serve).
+  // mainDbHasSession degrada p/ false em DB ilegível => cai no fluxo chat
+  // vigente (sid inexistente em ambos => 404 via POST ao serve :4096, como hoje).
+  if (sid && mainDbHasSession(sid)) {
+    if (!OPENCODE_MAIN_SERVE_URL) {
+      // AC-19: 503 DISTINTO de serve_down — FE mostra aviso no input (nunca
+      // banner offline, nunca input morto). Não deriva base URL de nada: só o env.
+      return chatErr(res, 503, 'escrita_em_sessao_real_indisponivel');
+    }
+    let rr;
+    try {
+      // SEM timeout: turno de modelo pode levar minutos. Rejeição do httpCall
+      // (URL inválida/não-http, conexão recusada) cai no MESMO 503 (AC-19).
+      rr = await httpCall('POST', OPENCODE_MAIN_SERVE_URL, '/session/' + encodeURIComponent(sid) + '/message', {
+        body: { messageID, agent: agentId, parts: [{ type: 'text', text }] },
+      });
+    } catch (err) {
+      console.error('[chat-real] POST message falhou:', err.message);
+      return chatErr(res, 503, 'escrita_em_sessao_real_indisponivel');
+    }
+    if (rr.status === 404) return chatErr(res, 404, 'sessão desconhecida');
+    if (rr.status === 409 || (rr.body && typeof rr.body === 'object' && rr.body._tag === 'SessionBusyError')) {
+      return chatErr(res, 409, 'busy'); // AC-18 — mesma semântica do ramo chat
+    }
+    if (rr.status !== 200 && rr.status !== 201) return chatUpstreamErr(res, rr);
+    return sendJson(res, 200, { sessionId: sid, messageId: messageID }); // mesmo shape do contrato §4
+  }
+
   if (!sid) {
     // AJUSTE DE CONTRATO (R4-ii/F4 — demanda chat-sqlite-historico): a regra
     // R3.1 ("reutilizar última sessão top-level") MORRE — o vetor de
@@ -2294,18 +2449,92 @@ async function chatRotate(req, res) {
   return sendJson(res, 200, { ok: true, archived: true, sessionId: sid });
 }
 
-// GET /api/chat/active?agent=<id> — seleção inicial do FE (R6/D2). Site-DB-first:
-// o ponteiro é lido do SQLite do site (funciona com serve down — NUNCA 503;
-// D-prod-3). Ponteiro NULL + serve up => adoção retrocompat F4/D3 — ÚNICO lugar
-// onde adoção vive (o AJUSTE R4-ii no chatMessage fechou o vetor R3.1).
-// Idempotente: adoção só na 1ª vez (depois o ponteiro responde direto).
+// Fonte 'chat' do active (§1): running = busy|retry no mapa global do serve
+// OU atividade (time.updated do serve) <= 5 min; title = session.title
+// (best-effort); endedAt = epoch ms da última atividade quando parada (null
+// quando running). Serve down / sid órfão / serve sem a sessão =>
+// {running:false, title:'', endedAt:null} — NUNCA 503 (D-prod-3).
+async function chatActiveChatInfo(sid, knownSession) {
+  let title = knownSession && typeof knownSession.title === 'string' ? knownSession.title : '';
+  let updated = knownSession && knownSession.time ? Number(knownSession.time.updated) : NaN;
+  let busy = false;
+  if (serveUp) {
+    try {
+      const st = await serveHttp('GET', '/session/status', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+      if (st.status === 200 && st.body && typeof st.body === 'object') {
+        const e = st.body[sid];
+        busy = !!(e && typeof e === 'object' && (e.type === 'busy' || e.type === 'retry'));
+      }
+    } catch { /* best-effort: sem info de busy — janela de 5 min cobre */ }
+    if (!title || !Number.isFinite(updated)) {
+      try {
+        const s = await serveHttp('GET', '/session/' + encodeURIComponent(sid), { timeoutMs: SERVE_CALL_TIMEOUT_MS });
+        if (s.status === 200 && s.body && typeof s.body === 'object') {
+          if (!title && typeof s.body.title === 'string') title = s.body.title;
+          if (s.body.time) {
+            const u = Number(s.body.time.updated);
+            if (Number.isFinite(u)) updated = u;
+          }
+        }
+      } catch { /* best-effort: título/tempo degradam p/ ''/null */ }
+    }
+  }
+  const running = busy || runningFromTime(updated);
+  return {
+    sessionId: sid,
+    source: 'chat',
+    running,
+    title: title || '',
+    endedAt: running ? null : Number.isFinite(updated) ? updated : null,
+  };
+}
+
+// GET /api/chat/active?agent=<id> — seleção inicial do FE (R6/D2). AJUSTE
+// chat-sessao-real (contrato §1): SESSÃO REAL primeiro (top-level mais
+// recente do defId no DB principal — mesmo critério do bridge pickByAgent,
+// time_updated DESC) com source/running/title/endedAt; fallback no ponteiro
+// e na adoção F4 do chat (source:'chat') — lógica F4/adoção intacta.
+// Nunca 503 (site-DB-first preservado): DB principal ilegível degrada p/ o
+// ponteiro chat. 400 'agente desconhecido' permanece (o FE NUNCA trata 400
+// como offline — AC-13).
 async function chatActive(req, res, url) {
   const agentQ = url.searchParams.get('agent');
   const agentId = resolveSiteAgentId(agentQ);
   if (!agentId) return chatErr(res, 400, 'agente desconhecido: ' + (agentQ || '(vazio)'));
+
+  // 1) real-first (§1): leitura read-only do DB principal; falha de leitura
+  //    => degrada p/ o fluxo chat abaixo (nunca 502/503 nesta rota).
+  let real = null;
+  let dbMain = null;
+  try {
+    dbMain = mainDbReadOnly();
+    real = mainLatestTopSession(dbMain, agentId);
+  } catch (err) {
+    console.warn('[chat-real] active: DB principal ilegível — fallback ponteiro chat:', err.message);
+  } finally {
+    if (dbMain) { try { dbMain.close(); } catch { /* já fechado */ } }
+  }
+  if (real) {
+    const running = runningFromTime(real.timeUpdated);
+    return sendJson(res, 200, {
+      sessionId: real.id,
+      source: 'real',
+      running,
+      title: real.title,
+      endedAt: running ? null : real.timeUpdated || null,
+    });
+  }
+
+  // 2) fallback: ponteiro do chat (D2/R6) — serve down também responde.
   const sid = chatActivePointer(agentId);
-  if (sid) return sendJson(res, 200, { sessionId: sid });
-  if (!serveUp) return sendJson(res, 200, { sessionId: null }); // graceful — adoção tenta no próximo GET
+  if (sid) return sendJson(res, 200, await chatActiveChatInfo(sid, null));
+  if (!serveUp) {
+    return sendJson(res, 200, { sessionId: null, source: null, running: false, title: '', endedAt: null });
+  }
+
+  // adoção retrocompat F4/D3 — ÚNICO lugar onde adoção vive (o AJUSTE R4-ii
+  // no chatMessage fechou o vetor R3.1). Idempotente: só na 1ª vez (depois o
+  // ponteiro responde direto).
   let r;
   try {
     r = await serveHttp('GET', '/session', { timeoutMs: SERVE_CALL_TIMEOUT_MS });
@@ -2319,12 +2548,16 @@ async function chatActive(req, res, url) {
   const isTop = (s) => !s.parentID && !s.parent_id;
   const top = r.body.filter(isTop).filter((s) => s.agent === agentId && s.id);
   const S = top.length ? top[0] : null;
-  if (!S) return sendJson(res, 200, { sessionId: null });
+  if (!S) {
+    return sendJson(res, 200, { sessionId: null, source: null, running: false, title: '', endedAt: null });
+  }
   // F4 (anti-ressurreição): só adota sid AUSENTE em chat_session; row 'active'
   // (deriva: row active + ponteiro NULL) => repara o ponteiro e retorna; row
   // 'archived' => NUNCA adota (R4 — rotação é soberana) => null.
   const row = chatDbx().prepare('SELECT status FROM chat_session WHERE session_id = ?').get(S.id);
-  if (row && row.status === 'archived') return sendJson(res, 200, { sessionId: null });
+  if (row && row.status === 'archived') {
+    return sendJson(res, 200, { sessionId: null, source: null, running: false, title: '', endedAt: null });
+  }
   const db = chatDbx();
   db.exec('BEGIN');
   try {
@@ -2336,7 +2569,7 @@ async function chatActive(req, res, url) {
     throw err;
   }
   rememberSessionAgent(S.id, agentId); // priming do cache SSE (mesma fonte da listagem)
-  return sendJson(res, 200, { sessionId: S.id });
+  return sendJson(res, 200, await chatActiveChatInfo(S.id, S));
 }
 
 // GET /api/chat/archive?agent=<id> — §2.3: SOMENTE sessões archived do agente,
@@ -2367,12 +2600,247 @@ async function chatArchive(req, res, url) {
   return sendJson(res, 200, { sessions });
 }
 
+// ---- [NOVO] GET /api/chat/real-history (contrato §2) ----
+// Leitura paginada da sessão REAL no DB principal. Read-only (AC-22),
+// isenta de 503 (nunca toca o :4096), SEM `pending` (perguntas/permissões
+// só existem no runtime vivo — spec §2.2, desvio §7.4). Shape de messages =
+// history vigente ({info, parts}) p/ o FE reaproveitar o renderer: info =
+// spread do message.data + id/sessionID das colunas (espelha o GET
+// /session/{sid}/message do serve); parts = spread do part.data + ids das
+// colunas, filtradas aos tipos renderizáveis (§2).
+function chatRealInfo(m, data) {
+  const info = Object.assign({}, data);
+  info.id = m.id;
+  info.sessionID = m.session_id;
+  const t = info.time && typeof info.time === 'object' ? info.time : {};
+  const created = Number.isFinite(Number(t.created)) ? Number(t.created) : Number(m.time_created) || 0;
+  info.time = Object.assign({}, t, { created });
+  return info;
+}
+
+async function chatRealHistory(req, res, url) {
+  const sid = (url.searchParams.get('sessionId') || '').trim();
+  if (!sid) return chatErr(res, 400, 'sessionId obrigatório');
+  const limitRaw = url.searchParams.get('limit');
+  let limit = 50;
+  if (limitRaw !== null && limitRaw !== '') {
+    const n = Number(limitRaw);
+    if (!Number.isInteger(n) || n < 1) return chatErr(res, 400, 'limit inválido (inteiro >= 1)');
+    limit = Math.min(n, 500); // teto 500 (AC-15)
+  }
+  const beforeRaw = url.searchParams.get('before');
+  let before = null;
+  if (beforeRaw !== null && beforeRaw !== '') {
+    const b = Number(beforeRaw);
+    if (!Number.isInteger(b) || b < 0) return chatErr(res, 400, 'before inválido (epoch ms)');
+    before = b;
+  }
+
+  let db = null;
+  try {
+    db = mainDbReadOnly();
+    const srow = db.prepare('SELECT id FROM session WHERE id = ?').get(sid);
+    if (!srow) return chatErr(res, 404, 'sessão desconhecida');
+    // Página: `limit` mais recentes (DESC) + 1 p/ hasMore; `before` estrito
+    // (<) busca mais antigas. Resposta invertida p/ ASC de renderização.
+    const page =
+      before === null
+        ? db.prepare(
+            'SELECT id, session_id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?'
+          ).all(sid, limit + 1)
+        : db.prepare(
+            'SELECT id, session_id, time_created, data FROM message WHERE session_id = ? AND time_created < ? ORDER BY time_created DESC, id DESC LIMIT ?'
+          ).all(sid, before, limit + 1);
+    const hasMore = page.length > limit;
+    if (page.length > limit) page.length = limit;
+    page.reverse(); // ASC (mais antiga primeiro — idem history do serve)
+    const partStmt = db.prepare(
+      'SELECT id, session_id, message_id, time_created, data FROM part WHERE message_id = ? ORDER BY time_created ASC, id ASC'
+    );
+    const messages = page.map((m) => {
+      let data = {};
+      try {
+        data = m.data ? JSON.parse(m.data) : {};
+      } catch {
+        data = {}; // data malformado => info só com id/sessionID (não derruba a página)
+      }
+      const parts = partStmt
+        .all(m.id)
+        .map((p) => {
+          let pd = {};
+          try {
+            pd = p.data ? JSON.parse(p.data) : {};
+          } catch {
+            pd = {};
+          }
+          return Object.assign({}, pd, { id: p.id, sessionID: p.session_id, messageID: p.message_id });
+        })
+        .filter((p) => REAL_PART_TYPES.has(p.type)); // parts internas filtradas
+      return { info: chatRealInfo(m, data), parts };
+    });
+    return sendJson(res, 200, {
+      messages,
+      hasMore,
+      // Cursor opaco: epoch ms da msg mais antiga devolvida (só se há mais
+      // antigas — colisão de ms exata no limite pula item, documentado §3).
+      nextBefore: hasMore && page.length ? String(Number(page[0].time_created)) : null,
+    });
+  } catch (err) {
+    console.error('[chat-real] real-history falhou:', err.message);
+    return chatErr(res, 502, 'falha na leitura do DB principal');
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// ---- [NOVO] GET /api/chat/old-sessions (contrato §3, desvio D2) ----
+// Lista unificada (real + chat) por agente p/ o feed contínuo do FE — o FE
+// pula o item igual a active.sessionId (o BE NÃO exclui). Read-only (AC-22),
+// isenta de 503. `archive` permanece intacto (regressão AC-20).
+async function chatOldSessions(req, res, url) {
+  const agentQ = url.searchParams.get('agent');
+  const agentId = resolveSiteAgentId(agentQ);
+  if (!agentId) return chatErr(res, 400, 'agente desconhecido: ' + (agentQ || '(vazio)'));
+  const limitRaw = url.searchParams.get('limit');
+  let limit = 20;
+  if (limitRaw !== null && limitRaw !== '') {
+    const n = Number(limitRaw);
+    if (!Number.isInteger(n) || n < 1) return chatErr(res, 400, 'limit inválido (inteiro >= 1)');
+    limit = Math.min(n, 100); // teto 100
+  }
+  const beforeRaw = url.searchParams.get('before');
+  let before = null;
+  if (beforeRaw !== null && beforeRaw !== '') {
+    const b = Number(beforeRaw);
+    if (!Number.isInteger(b) || b < 0) return chatErr(res, 400, 'before inválido (epoch ms)');
+    before = b;
+  }
+
+  // (a) real: TODAS as top-level do defId no DB principal (parent_id nulo —
+  // B18), limit+1 por fonte (§3), cursor time_created < before (D8: ordem
+  // createdAt DESC). DB ilegível => 502 (catálogo §0 — contratado em §3).
+  const realRows = [];
+  let db = null;
+  try {
+    db = mainDbReadOnly();
+    const rows =
+      before === null
+        ? db
+            .prepare(
+              `SELECT id, title, time_created, time_updated FROM session
+               WHERE agent = ? AND (parent_id IS NULL OR parent_id = '')
+               ORDER BY time_created DESC, id DESC LIMIT ?`
+            )
+            .all(agentId, limit + 1)
+        : db
+            .prepare(
+              `SELECT id, title, time_created, time_updated FROM session
+               WHERE agent = ? AND (parent_id IS NULL OR parent_id = '') AND time_created < ?
+               ORDER BY time_created DESC, id DESC LIMIT ?`
+            )
+            .all(agentId, before, limit + 1);
+    for (const r of rows) {
+      realRows.push({
+        sessionId: r.id,
+        source: 'real',
+        title: r.title || '',
+        createdAt: Number(r.time_created) || 0,
+        lastStatus: null, // last_status é invenção do chat (F3) — real ⇒ null
+        timeUpdated: Number(r.time_updated) || 0,
+      });
+    }
+  } catch (err) {
+    console.error('[chat-real] old-sessions: DB principal ilegível:', err.message);
+    return chatErr(res, 502, 'falha na leitura do DB principal');
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+
+  // (b) chat: TODAS as rows do agente (active+archived — nada inalcançável
+  // quando sombreada por sessão real, §3/§7.5), limit+1, cursor ISO estrito
+  // (< before em epoch ms — colisão de ms documentada em §3).
+  const cursorIso = before === null ? '9999-12-31T23:59:59.999Z' : new Date(before).toISOString();
+  const rowsC = chatDbx()
+    .prepare(
+      "SELECT session_id, summary, created_at, last_status FROM chat_session WHERE agent_id = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?"
+    )
+    .all(agentId, cursorIso, limit + 1);
+  const chatRows = rowsC.map((r) => {
+    const t = Date.parse(r.created_at);
+    return {
+      sessionId: r.session_id,
+      source: 'chat',
+      title: r.summary || '',
+      createdAt: Number.isFinite(t) ? t : 0,
+      lastStatus: r.last_status || null,
+      timeUpdated: NaN, // preenchido via serve abaixo (se disponível)
+    };
+  });
+
+  // merge + ordenação createdAt DESC (D8); devolve `limit`, hasMore = total.
+  const merged = realRows.concat(chatRows).sort((a, b) => b.createdAt - a.createdAt);
+  const hasMore = merged.length > limit;
+  const page = merged.slice(0, limit);
+
+  // running/endedAt (regra §1) best-effort via serve do site: itens chat
+  // precisam do status map (busy|retry) + time.updated; itens real usam SÓ a
+  // janela de 5 min do time_updated do DB (§1 fonte real — sem serve).
+  // Serve down/falha => chat com running:false, endedAt:null (nunca 503).
+  let statusMap = null;
+  let serveList = null;
+  if (serveUp && page.some((i) => i.source === 'chat')) {
+    const [st, ls] = await Promise.all([
+      serveHttp('GET', '/session/status', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
+      serveHttp('GET', '/session', { timeoutMs: SERVE_CALL_TIMEOUT_MS }).catch(() => null),
+    ]);
+    if (st && st.status === 200 && st.body && typeof st.body === 'object') statusMap = st.body;
+    if (ls && ls.status === 200 && Array.isArray(ls.body)) {
+      serveList = new Map(ls.body.filter((s) => s && s.id).map((s) => [s.id, s]));
+    }
+  }
+  const sessions = page.map((i) => {
+    let running;
+    let endedAt;
+    if (i.source === 'real') {
+      running = runningFromTime(i.timeUpdated);
+      endedAt = running ? null : i.timeUpdated || null;
+    } else {
+      const e = statusMap && statusMap[i.sessionId];
+      const busy = !!(e && typeof e === 'object' && (e.type === 'busy' || e.type === 'retry'));
+      const s = serveList && serveList.get(i.sessionId);
+      const t = s && s.time ? Number(s.time.updated) : NaN;
+      running = busy || runningFromTime(t);
+      endedAt = running ? null : Number.isFinite(t) ? t : null;
+    }
+    return {
+      sessionId: i.sessionId,
+      source: i.source,
+      title: i.title,
+      createdAt: i.createdAt,
+      endedAt,
+      running,
+      lastStatus: i.lastStatus,
+    };
+  });
+  return sendJson(res, 200, {
+    sessions,
+    hasMore,
+    // Cursor opaco: createdAt do último item devolvido (próxima chamada busca
+    // estritamente mais antigos; colisão de ms exata pula item — §3).
+    nextBefore: hasMore && page.length ? String(page[page.length - 1].createdAt) : null,
+  });
+}
+
 // Dispatcher do prefixo /api/chat (chamado por handleApi antes das rotas
 // genéricas). Mapa de métodos explícito; health NUNCA cai no guard 503 (é o
 // endpoint que o FE usa para detectar serve down — contrato §1/§2). Demanda
 // chat-sqlite-historico: active/archive também são EXCEÇÕES ao guard 503 —
-// leem só o SQLite do site (contrato §2.2/§2.3, D-prod-3: site-DB-first);
-// rotate segue exigindo serveUp (D7/R9 — o guard original já cobre).
+// leem só o SQLite do site (contrato §2.2/§2.3, D-prod-3: site-DB-first).
+// Demanda chat-sessao-real: real-history/old-sessions também são EXCEÇÕES ao
+// guard 503 (contrato §2/§3) — leem o DB principal (cópia QA) e/ou o SQLite
+// do site, jamais o serve de chat; DB ilegível ⇒ 502 decidido internamente
+// pelo handler. rotate segue exigindo serveUp (D7/R9 — o guard original já
+// cobre).
 const CHAT_ROUTES = {
   health: 'GET',
   sessions: 'GET',
@@ -2385,11 +2853,16 @@ const CHAT_ROUTES = {
   rotate: 'POST',
   active: 'GET',
   archive: 'GET',
+  'real-history': 'GET',
+  'old-sessions': 'GET',
 };
 
-// Rotas site-DB-first: NUNCA respondem 503 por serve down (decidem internamente
-// com graceful/null ou leitura pura do SQLite do site).
-const CHAT_SITE_DB_ROUTES = new Set(['active', 'archive']);
+// Rotas isentas do guard 503 (NUNCA caem em serve_down — contrato §2/§3):
+// active/archive leem só o SQLite do site; real-history/old-sessions leem
+// OPENCODE_MAIN_DB (cópia em QA) e/ou o SQLite do site, jamais o serve de
+// chat — DB ilegível ⇒ 502 'falha na leitura do DB principal' decidido
+// internamente pelo handler (nunca 503).
+const CHAT_SITE_DB_ROUTES = new Set(['active', 'archive', 'real-history', 'old-sessions']);
 
 async function handleChatApi(req, res, url, parts) {
   const sub = parts.slice(2); // ex.: ['sessions'], ['message'], []
@@ -2425,6 +2898,10 @@ async function handleChatApi(req, res, url, parts) {
         return await chatActive(req, res, url);
       case 'archive':
         return await chatArchive(req, res, url);
+      case 'real-history':
+        return await chatRealHistory(req, res, url);
+      case 'old-sessions':
+        return await chatOldSessions(req, res, url);
       default:
         return chatErr(res, 404, 'rota não encontrada');
     }
@@ -2557,8 +3034,10 @@ async function handleApi(req, res, url) {
 
 // ---------- auto-registro de agentes (defs do opencode) ----------
 // Todo def em ~/.config/opencode/agents/*.md ganha um card automático (auto=true,
-// defId=id). Cards manuais (POST) nunca são tocados; def removido remove o card
-// automático correspondente. Falha de scan nunca derruba o servidor.
+// defId=id). Cards manuais (POST) nunca são tocados — única exceção: fix R7 (§5
+// demanda chat-sessao-real) adere SÓ o defId quando uma def casa com card
+// manual por nome e o card não tem defId. Def removido remove o card automático
+// correspondente. Falha de scan nunca derruba o servidor.
 function syncAutoAgents() {
   try {
     const defs = scanDefs();
@@ -2566,18 +3045,33 @@ function syncAutoAgents() {
     let changed = false;
 
     // CRIAÇÃO: def sem agente correspondente (por defId OU por nome,
-    // case-insensitive/trim). Casou com card manual por nome: não mexe em nada.
+    // case-insensitive/trim). Casou com card por nome: fix R7 (§5) adere o
+    // defId quando o card NÃO tem (ver abaixo); resto intocado.
     for (const d of defs) {
       const wantName = nameFor(d.id);
       const wantKey = wantName.trim().toLowerCase();
       let matched = false;
+      let matchedAgent = null;
       for (const a of agents.values()) {
         if (a.defId === d.id || String(a.name).trim().toLowerCase() === wantKey) {
           matched = true;
+          matchedAgent = a;
           break;
         }
       }
-      if (matched) continue;
+      if (matched) {
+        // FIX R7 (contrato §5 / AC-1..AC-4, B10): def casa com card MANUAL por
+        // nome e o card NÃO tem defId — era exatamente o bug que deixou 6 cards
+        // sem defId (chat devolvia 400 'agente desconhecido'). Adota SÓ o
+        // defId (+ changed p/ o saveAgents() do fim). PROIBIDO e não tocado:
+        // renomear, apagar, setar auto:true, role/emoji/status/task. Card que
+        // já tem defId (mesmo de outra def) ou match por defId: intocado.
+        if (!matchedAgent.defId) {
+          matchedAgent.defId = d.id;
+          changed = true;
+        }
+        continue;
+      }
       const agent = normalizeAgent({
         name: wantName,
         role: (d.description || '').slice(0, 120),
