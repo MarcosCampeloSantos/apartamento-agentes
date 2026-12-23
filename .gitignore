@@ -4,7 +4,16 @@ data/
 
 # runtime do opencode serve isolado (demanda chat-agentes): opencode.jsonc
 # com apiKey inline + auth.json — segredos locais, NUNCA commitar (AC-23).
+# Layout pré-migração (demanda portabilidade-instancia): preservado INTACTO
+# como rollback — nunca apagar; limpeza é decisão do usuário pós-estabilização.
 .opencode-site/
+
+# instância autocontida do serve (demanda portabilidade-instancia, contrato §2):
+# runtime/ vendorizado (npm --prefix), config/data/state XDG isolados (auth.json
+# vive em data/opencode/) + logs/PID do serve — TUDO local, NUNCA commitar (AC5).
+# O .gitignore aninhado auto-criado pelo runtime em config/opencode/ fica coberto
+# por esta entrada (contrato §11 — não commitar o aninhado).
+.instance/
 
 # dependencias (projeto zero-dep, mas previne)
 node_modules/
