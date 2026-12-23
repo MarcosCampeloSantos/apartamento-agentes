@@ -235,7 +235,7 @@ console.log(ok ? 'VEREDITO: IGUAL (schema+contagens origem==destino, integridade
 process.exit(ok ? 0 : 1);
 '@
 
-$tmp = 'C:\Users\marco\AppData\Local\Temp\opencode'
+$tmp = Join-Path $env:TEMP 'opencode'
 if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tmp -Force | Out-Null }
 $verifyFile = Join-Path $tmp ('migrate-verify-' + $PID + '.js')
 Set-Content -LiteralPath $verifyFile -Value $verifyJs -Encoding ASCII
