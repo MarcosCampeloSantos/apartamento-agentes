@@ -1445,7 +1445,8 @@ async function modelConfigPut(body) {
 
 // ---------- chat com agentes opencode (demanda chat-agentes) ----------
 // Runtime dedicado: `opencode serve` na porta OPENCODE_SITE_PORT (default 4096),
-// instância isolada por XDG (<repo>\.opencode-site\) gerenciada por
+// instância autocontida por XDG (<repo>\.instance\ — default desde 2026-12-23,
+// demanda portabilidade-instancia; antes .opencode-site\) gerenciada por
 // scripts\start-serve.ps1. Este bloco cobre o contrato congelado
 // (docs\contrato-api.md — seção "Demanda chat-agentes"):
 //   (a) health-check ~15 s + restart com backoff reacionando o start script (§1);
@@ -2126,6 +2127,31 @@ async function chatHistory(req, res, url) {
   return sendJson(res, 200, { messages, pending: { permissions, questions }, hasMore: messages.length >= limit });
 }
 
+// portabilidade-instancia §8 (achado (b)): HTTP 200 no POST de mensagem NÃO implica
+// sucesso do modelo — erro interno volta DENTRO do 200 como info.error (+ finish:null;
+// evidência S2b: 401 dentro de 200). O shape {sessionId, messageId} está CONGELADO
+// (chat-agentes §2 / chat-sessao-real §4), então a checagem é observabilidade
+// estrutural: loga status/_tag SEM conteúdo nem segredos (AC-23). O sinal ao FE
+// segue pelos eventos /stream (bridge.js: finish==='length' => truncated, error =>
+// chip de erro) e pelo last_status do history (chatRotateProbe). Best-effort:
+// nunca lança nem bloqueia a resposta.
+function noteModelErrorIn200(ramo, sid, body) {
+  try {
+    const info = body && typeof body === 'object' && !Array.isArray(body)
+      ? (body.info && typeof body.info === 'object' ? body.info : ('role' in body ? body : null))
+      : null;
+    if (!info) return;
+    if (info.error && typeof info.error === 'object') {
+      const name = typeof info.error.name === 'string' && info.error.name ? info.error.name : 'Desconhecido';
+      console.warn('[chat] ' + ramo + ': erro de modelo DENTRO de HTTP 200 (sid=' + sid + ', error.name=' + name + ') — §8 portabilidade; conteúdo não logado (AC-23)');
+      return;
+    }
+    if (info.finish === 'length') {
+      console.warn('[chat] ' + ramo + ': turno truncado (finish=length) dentro de HTTP 200 (sid=' + sid + ') — §8 portabilidade');
+    }
+  } catch { /* sonda best-effort — nunca bloqueia a resposta */ }
+}
+
 async function chatMessage(req, res) {
   const body = await chatBody(req, res);
   if (!body) return;
@@ -2174,6 +2200,7 @@ async function chatMessage(req, res) {
       return chatErr(res, 409, 'busy'); // AC-18 — mesma semântica do ramo chat
     }
     if (rr.status !== 200 && rr.status !== 201) return chatUpstreamErr(res, rr);
+    noteModelErrorIn200('ramo-real', sid, rr.body); // §8 portabilidade (200 ≠ sucesso do modelo)
     return sendJson(res, 200, { sessionId: sid, messageId: messageID }); // mesmo shape do contrato §4
   }
 
@@ -2239,6 +2266,7 @@ async function chatMessage(req, res) {
     return chatErr(res, 409, 'busy'); // ocupada sem fila nativa (medido: runtime enfileira; 409 é o caso SessionBusyError)
   }
   if (r.status !== 200 && r.status !== 201) return chatUpstreamErr(res, r);
+  noteModelErrorIn200('ramo-chat', sid, r.body); // §8 portabilidade (200 ≠ sucesso do modelo)
   return sendJson(res, 200, { sessionId: sid, messageId: messageID });
 }
 
