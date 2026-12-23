@@ -379,6 +379,15 @@ Fonte: arbitragem do Tech Lead congelada em `contrato.md` da demanda
 (2026-12-21). BE = `server.js`. **PROIBIDO reiniciar/matar opencode ou
 engine** nessas rotas (mataria a sessão viva; config não tem hot-reload).
 
+> **NOTA (demanda config-obsidian, 2026-12-23):** a resolução de config de
+> `GET/PUT /api/model-config` foi alinhada (`opencodeConfigFile()`: env →
+> instância → global fallback documentado — ver seção "Demanda
+> config-obsidian" no fim deste arquivo). Limitações ACEITAS dessa demanda:
+> (a) mudanças valem só após restart do serve (padrão `MC_RESTART_NOTE`);
+> (b) overrides gravados na instância são resetados pelo `Sync-Config` a cada
+> start do serve — persistência em `config-site\` é demanda futura
+> ("Provedores"). Rotas e shapes desta seção INALTERADOS.
+
 ### 1. `GET /api/model` — extensão (progresso de carga)
 
 Shape 200 (vocabulário de `state` INALTERADO —
@@ -985,3 +994,261 @@ history (`chatRotateProbe`). QA cobre no AC6.
   `OPENCODE_NO_BOOTSTRAP=1` (diagnóstico).
 - Limpeza final obrigatória: `start-serve.ps1 -Action Stop` + porta confirmada
   livre + removal dos temporários.
+
+---
+
+## Demanda config-obsidian (2026-12-23) — seção vigente
+
+Configuração de Obsidian/Memória durável da instância do site (Entrega 1):
+painel "Configurações" no FE + rotas `/api/settings*` + bloco delimitado
+`apart-obsidian` no `AGENTS.md` da instância + alinhamento de
+`opencodeConfigFile()`. Fonte: arbitragem do Tech Lead congelada em
+`contrato.md` da demanda (v1.0, 2026-12-23) e `handoff-produto.md` (§2
+payloads/status/literais; §3 regras; §4 E1-E18; §5 ACs). BE = `server.js`.
+**SEM guard 503 serve_down** (settings é file-based — funciona com serve
+:4096 fora do ar).
+
+### 0. Alinhamento de `opencodeConfigFile()` (BE — sem endpoint novo)
+
+Ordem de resolução (resolvida a cada chamada — env pode variar entre
+requests):
+
+1. `OPENCODE_CONFIG_FILE` não-vazio após trim ⇒ retorna (semântica QA
+   intacta — precedente);
+2. **instância**: `instanceDir = SERVE_SITE_DIR ? path.resolve(SERVE_SITE_DIR)
+   : path.join(ROOT, '.instance')` (MESMA regra de `agent-defs.js`/`bridge.js`;
+   `.opencode-site\` NUNCA entra); em `<instanceDir>\config\opencode\` procura
+   `opencode.jsonc` e depois `opencode.json` (existence check; `.jsonc`
+   vence); encontrou ⇒ retorna;
+3. **global DOCUMENTADO (fallback)**: `~\.config\opencode\opencode.jsonc`
+   (fallback `opencode.json`) — comportamento histórico; ausente ⇒ leitura
+   falha ⇒ 5xx.
+
+Consumidores: `readOpenCodeConfig()` (`GET/PUT /api/model-config`) + boot log.
+Os endpoints de settings NUNCA usam `opencodeConfigFile()` para escrever:
+usam o resolvedor irmão `instanceConfigDir()` (mesma lógica do item 2, SEM
+fallback global; PUT cria o dir via `mkdirSync recursive`).
+
+**Normalização D1-A**: `config-site\opencode.jsonc` virou JSON puro nesta
+branch (removidos apenas 15 comentários `//` do cabeçalho; restante
+byte-idêntico, INCLUINDO a linha apiKey — jamais logar/ecoar segredo). Remove
+a causa da regressão de parse do jsonc da instância (Sync-Config propaga no
+próximo start do serve).
+
+**Limitações aceitas (model-config)**: mudanças valem só após restart do
+serve (padrão `MC_RESTART_NOTE`); overrides gravados na instância são
+resetados pelo `Sync-Config` a cada start — persistência em `config-site\` é
+demanda futura ("Provedores"). Rotas/shapes de `/api/model*` e
+`/api/model-config` INALTERADOS.
+
+### 1. `GET /api/settings` (nova)
+
+200:
+
+```json
+{
+  "scope": "site_instance",
+  "instanceDir": "<dir-da-instância>",
+  "configDir": "<instanceDir>\\config\\opencode",
+  "agentsMdFile": "<configDir>\\AGENTS.md",
+  "agentsMdExists": false,
+  "blockPresent": false,
+  "settingsFile": "<repo>\\data\\settings.json",
+  "opencodeConfigFile": "<caminho resolvido — SOMENTE o caminho>",
+  "obsidian": {
+    "vaultPath": "",
+    "indexFile": "indice.md",
+    "decisionsFile": "decisoes.md",
+    "projectDir": "projetos/apartamento-agentes"
+  },
+  "defaults": {
+    "vaultPath": "",
+    "indexFile": "indice.md",
+    "decisionsFile": "decisoes.md",
+    "projectDir": "projetos/apartamento-agentes"
+  }
+}
+```
+
+- **fonte única dos valores efetivos** = servidor (FE não cacheia; F5/reabrir
+  ⇒ GET restaura). `obsidian` = merge do `settings.json` com defaults
+  (precedente `loadAgents` — campo a campo, em silêncio).
+- `vaultPath` efetivo: valor válido do settings.json (string não-vazia após
+  trim + caminho absoluto) vence; senão env `OBSIDIAN_VAULT_PATH` (trim);
+  senão `""` (default D3 — NUNCA hardcode de caminho de usuário no código).
+- `blockPresent` = par exato `apart-obsidian:start`→`end` presente no
+  `AGENTS.md` da instância (informativo p/ FE; NUNCA dispara escrita).
+  `agentsMdExists` = arquivo existe.
+- **NUNCA lê/conteúdo do opencode.jsonc da instância** (tem apiKey inline —
+  segredo): `opencodeConfigFile` traz SOMENTE o caminho resolvido.
+- `settings.json` ausente/corrompo/campo inválido ⇒ defaults campo a campo em
+  silêncio (nunca 5xx); 500 só p/ falha inesperada de filesystem (rede de
+  segurança).
+
+### 2. `POST /api/settings/obsidian/test` (nova)
+
+Diagnóstico por item dos valores PROPOSTOS do form (não exige save).
+Corpo flat — 4 strings obrigatórias:
+
+```json
+{ "vaultPath": "...", "indexFile": "...", "decisionsFile": "...", "projectDir": "..." }
+```
+
+- 400 corpo malformado/não-objeto/campo ausente ou não-string ⇒
+  `{error: "corpo inválido — envie { \"vaultPath\", \"indexFile\", \"decisionsFile\", \"projectDir\" } como strings"}`.
+- 200 `{ "ok": <bool>, "results": { "vault", "indexFile", "decisionsFile",
+  "projectDir": { "status": "ok|aviso|erro|n/a", "reason": <string|null> } } }`
+  — caminho ruim é **RESULTADO**, não erro HTTP. `ok` ⇔ `results.vault.status
+  === 'ok'`. `n/a` = não avaliado porque o vault falhou (FE exibe discreto).
+- **vault** — ordem determinística, reporta a PRIMEIRA falha:
+  1. vazio após trim ⇒ `erro` `caminho vazio — informe o caminho do vault`;
+  2. não absoluto (Windows: sem letra+`:` nem UNC `\\`) ⇒ `erro`
+     `caminho inválido — informe um caminho absoluto`;
+  3. não existe ⇒ `erro` `não encontrado`;
+  4. existe mas não é diretório ⇒ `erro` `não é um diretório`;
+  5. sem leitura ⇒ `erro` `sem permissão de leitura`;
+  6. sem escrita ⇒ `erro` `sem permissão de escrita`; ok ⇒ tudo passa.
+- **indexFile/decisionsFile** (só com vault `ok`; senão `n/a`): estrutural
+  inválido (contém `/`, `\`, `..`, absoluto/com letra, vazio, >200 chars) ⇒
+  `erro` `nome de arquivo inválido — use apenas o nome (sem pastas)`;
+  existe e legível ⇒ `ok`; ilegível ⇒ `erro` `sem permissão de leitura`;
+  **não existe ⇒ `aviso` `arquivo não encontrado no vault`** (não bloqueia
+  save). Existe mas não é arquivo ⇒ `erro` `não é um arquivo`.
+- **projectDir** (mesma regra de gate): estrutural inválido (vazio,
+  absoluto, segmento `..`) ⇒ `erro` `caminho do projeto inválido — use
+  caminho relativo dentro do vault, sem ".."`; com vault ok: diretório ⇒
+  `ok`; arquivo ⇒ `erro` `não é uma pasta`; não existe ⇒ `aviso` `pasta não
+  encontrada no vault`.
+- **Read-only estrito**: apenas `stat`/`access` — NUNCA criar/modificar/
+  apagar no vault (QA verifica hash/mtime antes/depois). Sem lock (operação
+  imutável; concorrentes inofensivos — E8).
+
+### 3. `PUT /api/settings/obsidian` (nova)
+
+Corpo: **flat, 4 campos OBRIGATÓRIOS** (tudo-ou-nada — sem atualização
+parcial):
+
+```json
+{ "vaultPath": "...", "indexFile": "...", "decisionsFile": "...", "projectDir": "..." }
+```
+
+Estados/respostas:
+
+| Situação | Status | Body |
+|---|---|---|
+| Corpo malformado / não-objeto / campo ausente ou não-string | 400 | `corpo inválido — envie { "vaultPath", "indexFile", "decisionsFile", "projectDir" } como strings` |
+| Campos de DADOS estruturalmente inválidos (`indexFile`/`decisionsFile`/`projectDir`; precedência sobre o gate do vault) | 400 | `campo "<campo>" inválido: <literal do §2 acima>` |
+| `vaultPath` reprovado na gate (mesma ordem/literais do §2: vazio → absoluto → existe → diretório → leitura → escrita) | 400 | `caminho do vault inválido: <literal do §2>` — NADA é gravado |
+| PUT concorrente (lock ocupado) | 409 | `operação de configurações em andamento — aguarde` (precedente `configWriteLock`) |
+| Marcadores do `AGENTS.md` malformados (pré-validação) | 500 | `bloco delimitado do AGENTS.md da instância está malformado — corrija manualmente em <caminho>` — NENHUM arquivo tocado |
+| Falha ao mkdir/gravar `data/settings.json` | 500 | `não foi possível gravar as configurações: <motivo curto>` |
+| Falha ao gravar o bloco no `AGENTS.md` (após settings salvo) | 500 | `não foi possível gravar o AGENTS.md da instância: <motivo curto>` — settings.json permanece salvo; repetir o PUT é idêntico; sem rollback automático |
+| Sucesso | 200 | `{ "ok": true, "note": "<literal D2 — abaixo>" }` — SEM echo dos valores (FE refaz GET) |
+
+Literal do `note` do 200 (D2, aprovado pelo usuário; reload do serve :4096 =
+hint na resposta, SEM auto-restart; constante `OBS_SAVE_NOTE` em
+`server.js`):
+
+> `Configuração salva na instância do site. Os agentes passam a usar esses
+> caminhos a partir das próximas sessões — se não tiverem efeito, reinicie o
+> serve do site (start-serve.ps1).`
+
+Ordem de escrita (lock único cobre validação + escrita inteira, adquirido
+antes do primeiro `await`; literais de precedência idênticos ao §2.3 do
+handoff do Produto):
+
+1. Validar corpo + campos (literais acima);
+2. Gate do vault (§2, itens 1-6);
+3. **Pré-validar estado do `AGENTS.md`** (ausente ⇒ modo criação; marcadores
+   normais ⇒ anexar/substituir; malformado ⇒ 500 imediatamente, nada gravado);
+4. `mkdirSync` recursive dos dirs de escrita (precedente `initChatDb`/
+   `saveAgents`); falha ⇒ 500 antes de salvar;
+5. Gravar `data/settings.json` (arquivo inteiro, JSON indent 2 — sobrescrita
+   total; sem debounce — save explícito);
+6. Gravar/atualizar o bloco no `<configDir>\AGENTS.md` (§4 abaixo).
+
+Observação: os 4 campos são **dados** — nenhum campo do corpo entra em
+caminho de escrita. O único alvo de escrita Markdown é a constante
+`<configDir>\AGENTS.md`; a trava é estrutural, não dependente de sanitização.
+
+### 4. Bloco delimitado no `AGENTS.md` da instância
+
+Marcadores EXATOS, uma linha cada:
+`<!-- apart-obsidian:start -->` / `<!-- apart-obsidian:end -->`.
+
+Modos (decididos pela pré-validação, §3 passo 3):
+
+- arquivo **ausente** ⇒ criar só o bloco (realidade atual da instância);
+- existe **sem marcadores** ⇒ ANEXAR ao fim, precedido de linha em branco
+  (conteúdo anterior byte-idêntico);
+- **par exato start→end** ⇒ SUBSTITUIR somente o interior (marcadores
+  preservados, resto byte-idêntico);
+- **malformado** (fim antes de start, marcador órfão ou duplicado >1×) ⇒ 500
+  na pré-validação, arquivo NUNCA tocado (correção manual pelo usuário).
+
+EOL segue o arquivo (existente CRLF ⇒ `\r\n`; novo ⇒ `\n`). Conteúdo do
+bloco (template D2 aprovado — valores vêm do settings):
+
+```
+<!-- apart-obsidian:start -->
+## Obsidian — memória durável do site
+- Vault: <vaultPath>
+- Arquivo de índice: <vaultPath>\<indexFile>
+- Arquivo de decisões: <vaultPath>\<decisionsFile>
+- pasta do projeto: <vaultPath>\<projectDir>
+Regras: antes de assumir fatos do projeto, abrir o <indexFile> e ler apenas a
+nota da frente atual; fatos duráveis (decisões/arquitetura) são gravados
+SOMENTE em <decisionsFile>, estilo telegráfico, 1 linha por fato; histórico
+de chat NÃO vai para o Obsidian; nunca gravar segredos (senhas, tokens, API
+keys, .env).
+<!-- apart-obsidian:end -->
+```
+
+Preservação a restarts: o `Sync-Config` (`scripts\start-serve.ps1` l311-384)
+copia SOMENTE `agents\*.md`, `opencode.jsonc`, `package*` e `auth.json` —
+**NÃO toca `AGENTS.md`** ⇒ o bloco sobrevive a restarts do serve; reconfirme
+no passo 0 da implementação (feito: ver handoff da branch).
+
+### 5. Trava de escrita (estrutural — critérios 1 e 3)
+
+Alvos permitidos e NADA MAIS (implementação `server.js`):
+
+- `<repo>\data\settings.json` (+ env override `SETTINGS_DATA_FILE` p/ QA);
+- `<configDir>\AGENTS.md` — `configDir = <instanceDir>\config\opencode`
+  (constante; PUT cria dir via mkdir recursive).
+
+`instanceDir = SERVE_SITE_DIR (path.resolve) | <repo>\.instance` — MESMA
+regra de `agent-defs.js`/`bridge.js`; `.opencode-site\` NUNCA entra.
+Proibido por construção nesta seção: `~\.config\opencode\**` (global),
+`config-site\` (exceto a normalização D1-A já aplicada), `.opencode-site\`,
+vault real, DB global, `bridge.js`, chat existente, `deploy-site.ps1`.
+`git status`/`git ls-files` sem vazamento de `data/` ou `.instance/`
+(gitignore já cobre).
+
+### 6. Padrões repo (herdados — SEM mudanças)
+
+405 `método não permitido`; 404 `rota não encontrada`; 400 `JSON inválido`/
+`payload muito grande` (readBody 1MB); erros PT-BR; dispatch dedicado em
+`handleApi` para `parts[0]==='api' && parts[1]==='settings'` (não colide
+com `/api/chat*`, `/api/model*`, `/api/model-config`, `/api/agents/:id`);
+boot log com `caminhos` nunca segredos.
+
+### 7. Envs novas (QA isolamento — D5)
+
+- `SETTINGS_DATA_FILE` — override do caminho do `settings.json` p/ QA 100%
+  isolado (precedente `AGENTS_DATA_FILE`/`CHAT_DB_FILE`/`OPENCODE_CONFIG_FILE`).
+- `OBSIDIAN_VAULT_PATH` — alimenta o default de `vaultPath` (trim; valor
+  válido do settings.json vence o env; env vazio/ausente ⇒ `""`).
+- Convenção de teste isolado (contrato §42): `PORT≥3123`, `SERVE_SITE_DIR`
+  =temp, `SETTINGS_DATA_FILE`=temp, `AGENTS_DATA_FILE`=temp,
+  `OPENCODE_CONFIG_FILE`=fixture temp, `OPENCODE_AGENTS_DIR`=temp; guards
+  hash+mtime de `~\.config\opencode\**` e do vault de teste; produção
+  3000/4096/8080 intacta antes/depois; portas de teste livres ao fim.
+
+### 8. fora de escopo (não reabrir)
+
+Entregas 2/3 (funcionalidade Agentes/Provedores); auto-restart do serve
+4096; OpenCode principal/DB global; `bridge.js`; chat existente;
+`deploy-site.ps1`; `git push` (demanda de higiene apiKey é pré-requisito
+antes); escrita em `config-site\` além da normalização D1-A; persistência de
+overrides de modelo em `config-site\` (futuro "Provedores").

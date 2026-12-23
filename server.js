@@ -1106,12 +1106,47 @@ const MODELS_LIST_MAX_OUT = 4 * 1024 * 1024; // trava defensiva de acumulo de st
 let modelsCache = null;     // { items, cachedAt } — SOMENTE sucesso (§2)
 let modelsInFlight = null;  // promise da listagem em curso (dedupe de concorrentes)
 
-// Caminho do config (jsonc): OPENCODE_CONFIG_FILE explícito, senão default
-// ~/.config/opencode/opencode.jsonc com fallback opencode.json (§2). Resolvido
-// a cada chamada (o env pode variar entre requests em teste isolado).
+// Dir da instância do site — MESMA regra de agent-defs.js (defsDir) e bridge.js
+// (SITE_DIR): SERVE_SITE_DIR resolvido ou <repo>\.instance. Fonte única de
+// instanceDir para os endpoints de settings (demanda config-obsidian, contrato
+// v1.0 §3.1). `.opencode-site\` (layout pré-migração) NUNCA entra.
+function instanceDir() {
+  return process.env.SERVE_SITE_DIR
+    ? path.resolve(process.env.SERVE_SITE_DIR)
+    : path.join(ROOT, '.instance');
+}
+
+// Dir de config da instância: <instanceDir>\config\opencode. Resolvedor IRMÃO
+// de opencodeConfigFile() SEM fallback global — os endpoints de settings
+// (demanda config-obsidian) sempre miram a instância; se o dir não existir, o
+// PUT cria via mkdirSync recursive. NUNCA compõe caminho a partir de input do
+// usuário (trava estrutural do contrato §"Trava de escrita").
+function instanceConfigDir() {
+  return path.join(instanceDir(), 'config', 'opencode');
+}
+
+// Caminho do config (jsonc) — 3 NÍVEIS (demanda config-obsidian, D1=A + D4;
+// resolvido a cada chamada, o env pode variar entre requests em teste isolado):
+// (1) OPENCODE_CONFIG_FILE explícito (trim) — precedência intacta (§2);
+// (2) instância do site: <instanceDir>\config\opencode\ procura
+//     opencode.jsonc e depois opencode.json (existence check; .jsonc vence);
+// (3) FALLBACK GLOBAL DOCUMENTADO (contrato): ~/.config/opencode/opencode.jsonc
+//     (fallback opencode.json) — comportamento histórico; usado apenas quando a
+//     instância não tem config. Consumidores: readOpenCodeConfig() (GET/PUT
+//     /api/model-config) + boot log. A normalização D1-A do
+//     config-site\opencode.jsonc (JSON puro nesta branch) remove a causa da
+//     regressão de parse do jsonc da instância (Sync-Config propaga no
+//     próximo start do serve).
 function opencodeConfigFile() {
   const explicit = String(process.env.OPENCODE_CONFIG_FILE || '').trim();
   if (explicit) return explicit;
+  const instCfg = instanceConfigDir();
+  const instJsonc = path.join(instCfg, 'opencode.jsonc');
+  if (fs.existsSync(instJsonc)) return instJsonc;
+  const instJson = path.join(instCfg, 'opencode.json');
+  if (fs.existsSync(instJson)) return instJson;
+  // Fallback global DOCUMENTADO (contrato config-obsidian): ausente => leitura
+  // falha => 5xx.
   const dir = path.join(os.homedir(), '.config', 'opencode');
   const jsonc = path.join(dir, 'opencode.jsonc');
   if (fs.existsSync(jsonc)) return jsonc;
@@ -1442,6 +1477,448 @@ async function modelConfigPut(body) {
 // pathname, como o resto da API). Segurança (contrato §2): rotas SEM
 // parâmetros de request, sem corpo e sem shell com input externo — respostas
 // são shapes estáticos do contrato.
+
+// ---------- configurações do site (demanda config-obsidian) ----------
+// Configuração de Obsidian/Memória durável da INSTÂNCIA do site: persistência
+// local + bloco delimitado no AGENTS.md da instância + diagnóstico read-only.
+// Contrato congelado: docs/contrato-api.md — seção "Demanda config-obsidian"
+// (v1.0, 2026-12-23). TRAVA ESTRUTURAL de escrita (contrato §"Trava de
+// escrita"): alvos permitidos e NADA MAIS —
+//   (1) <repo>\data\settings.json (+ env SETTINGS_DATA_FILE override p/ QA);
+//   (2) <instanceConfigDir()>\AGENTS.md — CONSTANTE; nenhum input do usuário
+//       compõe caminho de escrita (campos do corpo são DADOS; travessia/
+//       absoluto/`..` rejeitados na validação — defesa em profundidade).
+// Escrita em ~\.config\opencode\** (global), config-site\, .opencode-site\,
+// vault do usuário e DB global é IMPOSSÍVEL por construção nessas rotas.
+// SEM guard 503 serve_down (file-based — funciona com serve :4096 fora do ar).
+// Envs novas (docs/contrato-api.md): SETTINGS_DATA_FILE, OBSIDIAN_VAULT_PATH.
+
+// Override p/ QA 100% isolado (precedente AGENTS_DATA_FILE/CHAT_DB_FILE/
+// OPENCODE_CONFIG_FILE — D5 do contrato). Default: <repo>\data\settings.json
+// (gitignored via data/). Resolvido no boot (mesmo padrão de DATA_FILE/CHAT_DB_FILE).
+const SETTINGS_FILE = process.env.SETTINGS_DATA_FILE || path.join(ROOT, 'data', 'settings.json');
+
+// Marcadores EXATOS do bloco delimitado no AGENTS.md da instância (contrato
+// §"Bloco delimitado" — uma linha cada; literais congelados pelo usuário).
+const OBS_BLOCK_START = '<!-- apart-obsidian:start -->';
+const OBS_BLOCK_END = '<!-- apart-obsidian:end -->';
+
+// Defaults versionados (contrato D3/§3.5): NUNCA hardcode de caminho de
+// usuário no código (portabilidade). vaultPath default = "" — o valor efetivo
+// vem de settings.json; senão da env OBSIDIAN_VAULT_PATH (trim); senão "".
+const OBS_DEFAULTS = Object.freeze({
+  vaultPath: '',
+  indexFile: 'indice.md',
+  decisionsFile: 'decisoes.md',
+  projectDir: 'projetos/apartamento-agentes',
+});
+const OBS_FIELDS = ['vaultPath', 'indexFile', 'decisionsFile', 'projectDir'];
+
+// Literal do note do 200 do PUT (contrato D2 — texto aprovado pelo usuário).
+const OBS_SAVE_NOTE = 'Configuração salva na instância do site. Os agentes passam a usar esses caminhos a partir das próximas sessões — se não tiverem efeito, reinicie o serve do site (start-serve.ps1).';
+
+// Lock ÚNICO do PUT de settings (precedente configWriteLock do model-config;
+// variável dedicada para não acoplar as rotas). Cobre validação + escrita
+// inteira; concorrente => 409 (literal do contrato §2.3). GET e test são
+// somente-leitura (sem lock — sempre seguros, E8 do handoff do Produto).
+let settingsWriteLock = false;
+
+// ---- validação estrutural dos campos (DADOS — nunca compõem caminho de escrita) ----
+
+// Nome de arquivo simples (indexFile/decisionsFile — §2.2): apenas o nome, sem
+// `/`, `\`, segmento `..`, absoluto/com letra, > 200 chars.
+function isPlainFileName(v) {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  if (!s || s.length > 200) return false;
+  if (s === '.' || s === '..') return false;
+  if (/[\/\\]/.test(s)) return false;
+  if (/^[a-zA-Z]:/.test(s)) return false; // absoluto com letra (ex.: C:x)
+  if (s.startsWith('\\') || s.startsWith('/')) return false; // UNC/absoluto
+  return true;
+}
+
+// Caminho relativo dentro do vault (projectDir — §2.2): não-vazio, não-absoluto
+// (letra+: ou UNC), sem segmento `..`. Separadores `/` e `\` aceitos (Windows).
+function isRelativeInsideVault(v) {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  if (!s) return false;
+  if (/^[a-zA-Z]:/.test(s)) return false;
+  if (s.startsWith('\\') || s.startsWith('/')) return false;
+  return !s.split(/[\/\\]/).some((seg) => seg === '..');
+}
+
+// Caminho absoluto (gate vault §2.2 item 2): Windows exige letra+`:` seguida de
+// separador, ou UNC `\\`.
+function isAbsolutePath(v) {
+  const s = String(v == null ? '' : v).trim();
+  return /^[a-zA-Z]:[\/\\]/.test(s) || s.startsWith('\\\\');
+}
+
+// Motivo curto PT-BR p/ literais de erro do contrato (clamp — precedente
+// modelShortReason, mas com ENOENT genérico p/ as rotas de settings).
+function settingsShortReason(err) {
+  const code = err && err.code ? String(err.code) : '';
+  if (code === 'ENOENT') return 'arquivo não encontrado';
+  if (code === 'EACCES' || code === 'EPERM') return 'permissão negada';
+  const msg = String((err && err.message) || err || 'motivo desconhecido').trim().slice(0, 120);
+  return msg || 'motivo desconhecido';
+}
+
+// Gate do vault (§2.2 — ordem FIXA, reporta a PRIMEIRA falha):
+// vazio -> não absoluto -> não existe -> não é diretório -> sem leitura -> sem
+// escrita. READ-ONLY estrito: só stat/access — NUNCA criar/modificar/apagar no
+// vault (QA verifica hash/mtime antes/depois — AC-2.7). Returns reason|null.
+function checkVaultPath(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return 'caminho vazio — informe o caminho do vault';
+  if (!isAbsolutePath(s)) return 'caminho inválido — informe um caminho absoluto';
+  let st;
+  try { st = fs.statSync(s); } catch { return 'não encontrado'; }
+  if (!st.isDirectory()) return 'não é um diretório';
+  try { fs.accessSync(s, fs.constants.R_OK); } catch { return 'sem permissão de leitura'; }
+  try { fs.accessSync(s, fs.constants.W_OK); } catch { return 'sem permissão de escrita'; }
+  return null; // ok
+}
+
+// Leitura best-effort campo a campo (precedente loadAgents — §3.2): arquivo
+// ausente/corrompido/campo inválido => default daquele campo EM SILÊNCIO
+// (console.warn opcional) — nunca 5xx. Merge (§3.5): valor válido do arquivo
+// (string não-vazia após trim + validação estrutural) vence; vaultPath sem
+// valor válido cai para a env OBSIDIAN_VAULT_PATH (trim) e depois para ""
+// (D3 — sem hardcode de caminho de usuário no código).
+function loadSettings() {
+  let json = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed;
+  } catch {
+    json = null; // ausente/ilegível/malformado — defaults (silêncio; precedentes loadAgents)
+  }
+  const obs = json && json.obsidian && typeof json.obsidian === 'object' && !Array.isArray(json.obsidian)
+    ? json.obsidian
+    : {};
+  const envVault = String(process.env.OBSIDIAN_VAULT_PATH || '').trim();
+  const pick = (field, ok) => {
+    const v = obs[field];
+    if (typeof v === 'string' && v.trim() && ok(v.trim())) return v.trim();
+    return null;
+  };
+  return {
+    obsidian: {
+      vaultPath: pick('vaultPath', isAbsolutePath) || envVault || OBS_DEFAULTS.vaultPath,
+      indexFile: pick('indexFile', isPlainFileName) || OBS_DEFAULTS.indexFile,
+      decisionsFile: pick('decisionsFile', isPlainFileName) || OBS_DEFAULTS.decisionsFile,
+      projectDir: pick('projectDir', isRelativeInsideVault) || OBS_DEFAULTS.projectDir,
+    },
+  };
+}
+
+// GET /api/settings — 200 §2.1 (contrato): estado efetivo da configuração.
+// NUNCA lê o conteúdo do opencode.jsonc da instância (tem apiKey inline —
+// segredo AC-23); apenas o caminho resolvido de opencodeConfigFile(). Leitura
+// best-effort: degrada p/ defaults campo a campo; 500 só p/ falha inesperada
+// de filesystem (rede de segurança — o caminho normal nunca lança).
+function settingsGet() {
+  try {
+    const instDir = instanceDir();
+    const cfgDir = instanceConfigDir();
+    const agentsMd = path.join(cfgDir, 'AGENTS.md');
+    let agentsMdExists = false;
+    let blockPresent = false;
+    try {
+      if (fs.existsSync(agentsMd)) {
+        agentsMdExists = true;
+        const txt = fs.readFileSync(agentsMd, 'utf8');
+        const sCount = txt.split(OBS_BLOCK_START).length - 1;
+        const eCount = txt.split(OBS_BLOCK_END).length - 1;
+        // Par exato na ordem start->end (informativo p/ FE; não dispara escrita).
+        blockPresent = sCount === 1 && eCount === 1 && txt.indexOf(OBS_BLOCK_START) < txt.indexOf(OBS_BLOCK_END);
+      }
+    } catch {
+      // AGENTS.md ilegível — fica false (informativo; nunca dispara escrita)
+    }
+    const { obsidian } = loadSettings();
+    return {
+      status: 200,
+      body: {
+        scope: 'site_instance',
+        instanceDir: instDir,
+        configDir: cfgDir,
+        agentsMdFile: agentsMd,
+        agentsMdExists,
+        blockPresent,
+        settingsFile: SETTINGS_FILE,
+        opencodeConfigFile: opencodeConfigFile(), // SOMENTE o caminho — nunca conteúdo
+        obsidian,
+        defaults: OBS_DEFAULTS,
+      },
+    };
+  } catch (err) {
+    // Rede de segurança: falha inesperada de filesystem (raro — a regra mais
+    // forte do contrato é degradar p/ defaults).
+    return { status: 500, body: { error: `não foi possível ler as configurações: ${settingsShortReason(err)}` } };
+  }
+}
+
+// POST /api/settings/obsidian/test — 200 §2.2: diagnóstico por item dos
+// valores PROPOSTOS do formulário (não exige save). Caminho ruim é RESULTADO
+// (status por item ∈ ok|aviso|erro|n/a), não erro HTTP. ok ⇔ vault ok.
+// READ-ONLY estrito (só stat/access). Sem lock (operação imutável).
+function settingsObsidianTest(body) {
+  const badBody = { status: 400, body: { error: 'corpo inválido — envie { "vaultPath", "indexFile", "decisionsFile", "projectDir" } como strings' } };
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      !OBS_FIELDS.every((f) => typeof body[f] === 'string')) {
+    return badBody;
+  }
+  const vault = String(body.vaultPath).trim();
+  const vaultReason = checkVaultPath(vault);
+  const vaultOk = vaultReason === null;
+  const results = {
+    vault: vaultOk ? { status: 'ok', reason: null } : { status: 'erro', reason: vaultReason },
+  };
+  if (!vaultOk) {
+    // Itens n/a quando o vault falhou (contrato §2.2 — FE exibe discreto).
+    results.indexFile = { status: 'n/a', reason: null };
+    results.decisionsFile = { status: 'n/a', reason: null };
+    results.projectDir = { status: 'n/a', reason: null };
+    return { status: 200, body: { ok: false, results } };
+  }
+  // indexFile/decisionsFile — só-nome; ausente no vault = aviso (não bloqueia
+  // save — arquivos podem ser criados depois pelo fluxo de memória, E15).
+  for (const f of ['indexFile', 'decisionsFile']) {
+    const name = String(body[f]).trim();
+    if (!isPlainFileName(name)) {
+      results[f] = { status: 'erro', reason: 'nome de arquivo inválido — use apenas o nome (sem pastas)' };
+      continue;
+    }
+    try {
+      const st = fs.statSync(path.join(vault, name));
+      if (!st.isFile()) {
+        // Extensão do padrão do gate vault (contrato não literal此 caso): existe
+        // mas não é arquivo — decisão interna registrada no handoff.
+        results[f] = { status: 'erro', reason: 'não é um arquivo' };
+      } else {
+        fs.accessSync(path.join(vault, name), fs.constants.R_OK);
+        results[f] = { status: 'ok', reason: null };
+      }
+    } catch (err) {
+      results[f] = (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR'))
+        ? { status: 'aviso', reason: 'arquivo não encontrado no vault' }
+        : { status: 'erro', reason: 'sem permissão de leitura' };
+    }
+  }
+  // projectDir — relativo sem `..`; dentro do vault: dir => ok; arquivo =>
+  // erro; ausente => aviso (E15).
+  const rel = String(body.projectDir).trim();
+  if (!isRelativeInsideVault(rel)) {
+    results.projectDir = { status: 'erro', reason: 'caminho do projeto inválido — use caminho relativo dentro do vault, sem ".."' };
+  } else {
+    try {
+      const st = fs.statSync(path.join(vault, rel));
+      results.projectDir = st.isDirectory()
+        ? { status: 'ok', reason: null }
+        : { status: 'erro', reason: 'não é uma pasta' };
+    } catch (err) {
+      results.projectDir = (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR'))
+        ? { status: 'aviso', reason: 'pasta não encontrada no vault' }
+        : { status: 'erro', reason: 'sem permissão de leitura' };
+    }
+  }
+  return { status: 200, body: { ok: vaultOk, results } };
+}
+
+// Plano do bloco delimitado (§3.4 + pré-validação §2.3 passo 3). Modos:
+// 'criar' (arquivo ausente — realidade atual da instância) | 'anexar' (existe,
+// zero marcadores) | 'substituir' (par exato start->end). Malformado (fim
+// antes de start, marcador órfão ou duplicado >1x) => lança — o chamador
+// responde 500 e NENHUM arquivo é tocado (correção é manual pelo usuário).
+function obsBlockPlan(txt) {
+  const sCount = txt.split(OBS_BLOCK_START).length - 1;
+  const eCount = txt.split(OBS_BLOCK_END).length - 1;
+  if (sCount === 0 && eCount === 0) return { mode: 'anexar' };
+  if (sCount !== 1 || eCount !== 1) throw new Error('malformado');
+  const sIdx = txt.indexOf(OBS_BLOCK_START);
+  const eIdx = txt.indexOf(OBS_BLOCK_END);
+  if (eIdx < sIdx) throw new Error('malformado');
+  return { mode: 'substituir', sIdx, eIdx };
+}
+
+// Conteúdo do bloco (template D2 do handoff do Produto §3.4 — aprovado pelo
+// usuário; valores vêm do settings). Retorna linhas SEM EOL.
+function obsBlockLines(o) {
+  return [
+    OBS_BLOCK_START,
+    '## Obsidian — memória durável do site',
+    `- Vault: ${o.vaultPath}`,
+    `- Arquivo de índice: ${o.vaultPath}\\${o.indexFile}`,
+    `- Arquivo de decisões: ${o.vaultPath}\\${o.decisionsFile}`,
+    `- pasta do projeto: ${o.vaultPath}\\${o.projectDir}`,
+    `Regras: antes de assumir fatos do projeto, abrir o ${o.indexFile} e ler apenas a nota da frente atual; fatos duráveis (decisões/arquitetura) são gravados SOMENTE em ${o.decisionsFile}, estilo telegráfico, 1 linha por fato; histórico de chat NÃO vai para o Obsidian; nunca gravar segredos (senhas, tokens, API keys, .env).`,
+    OBS_BLOCK_END,
+  ];
+}
+
+// Montagem do conteúdo final do AGENTS.md da instância por modo (§3.4):
+// EOL segue o arquivo (existente com \r\n => \r\n; novo => \n). 'criar': só o
+// bloco + EOL final. 'anexar': conteúdo anterior BYTE-IDÊNTICO + linha em
+// branco + bloco + EOL final. 'substituir': só o interior do par é trocado
+// (marcadores preservados; resto byte-idêntico). Retorna string final.
+function obsBuildAgentsMd(mode, orig, lines) {
+  const eol = (mode !== 'criar' && orig.includes('\r\n')) ? '\r\n' : '\n';
+  const block = lines.join(eol) + eol;
+  if (mode === 'criar') return block;
+  if (mode === 'anexar') {
+    const base = orig.endsWith(eol) || orig === '' ? orig : orig + eol;
+    const sep = base === '' || base.endsWith(eol + eol) ? '' : eol;
+    return base + sep + block;
+  }
+  // substituir: plan já validou par exato start->end (indexOf no orig). O
+  // miolo trocado cobre [START .. END inclusive da linha do END]; o sufixo
+  // começa DEPOIS do eol que encerra a linha do END — caso contrário o eol
+  // final do bloco seria somado ao sufixo a cada substituir (crescimento do
+  // arquivo), violando a estabilidade de PUTs repetidos (AC-3.11/E17).
+  const sIdx = orig.indexOf(OBS_BLOCK_START);
+  const eIdx = orig.indexOf(OBS_BLOCK_END);
+  const eolIdx = orig.indexOf(eol, eIdx);
+  const suffixStart = eolIdx === -1 ? orig.length : eolIdx + eol.length;
+  return orig.slice(0, sIdx) + lines.join(eol) + eol + orig.slice(suffixStart);
+}
+
+// PUT /api/settings/obsidian — §2.3 (contrato): corpo flat 4 campos
+// OBRIGATÓRIOS (tudo-ou-nada). Sequência sob lock único: validar corpo ->
+// gate vault (400) -> validação estrutural dos campos (400) -> PRÉ-VALIDAR
+// marcadores do AGENTS.md (malformado => 500, NADA gravado) -> mkdir dirs ->
+// gravar settings.json (overwrite total, indent 2) -> gravar bloco. 200 SEM
+// echo (FE refaz GET — precedente model-config). Falha pós-settings no bloco
+// => 500 documentado (settings permanece; retry idempotente; sem rollback).
+async function settingsObsidianPut(req) {
+  if (settingsWriteLock) {
+    return { status: 409, body: { error: 'operação de configurações em andamento — aguarde' } };
+  }
+  // Lock ANTES do primeiro await (leitura do corpo): dois PUTs simultâneos =>
+  // um vence, outro 409 de forma determinística (AC-3.9).
+  settingsWriteLock = true;
+  try {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return { status: 400, body: { error: err.message } }; // JSON inválido/payload muito grande
+    }
+    // Ceder o event loop UMA vez (setImmediate) com o lock já adquirido: com
+    // corpo em um único segmento TCP (típico de loopback), o readBody resolveria
+    // em microtask e este PUT terminaria (fs síncrono + res) antes de um PUT
+    // concorrente já enfileirado ser processado — o 409 do lock (AC-3.9 do
+    // contrato) ficaria inalcançável. O yield garante que a requisição
+    // concorrente alcance a checagem do lock. Detalhe interno: nenhuma
+    // resposta/observável muda além da alcançabilidade do 409 prometido.
+    await new Promise((r) => setImmediate(r));
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        !OBS_FIELDS.every((f) => typeof body[f] === 'string')) {
+      return { status: 400, body: { error: 'corpo inválido — envie { "vaultPath", "indexFile", "decisionsFile", "projectDir" } como strings' } };
+    }
+    const o = {
+      vaultPath: String(body.vaultPath).trim(),
+      indexFile: String(body.indexFile).trim(),
+      decisionsFile: String(body.decisionsFile).trim(),
+      projectDir: String(body.projectDir).trim(),
+    };
+    // Validação estrutural dos campos de DADOS (§2.3 passo 1 — antes do gate
+    // do vault para manter a ordem de precedência de erros do contrato).
+    if (!isPlainFileName(o.indexFile)) {
+      return { status: 400, body: { error: 'campo "indexFile" inválido: nome de arquivo inválido — use apenas o nome (sem pastas)' } };
+    }
+    if (!isPlainFileName(o.decisionsFile)) {
+      return { status: 400, body: { error: 'campo "decisionsFile" inválido: nome de arquivo inválido — use apenas o nome (sem pastas)' } };
+    }
+    if (!isRelativeInsideVault(o.projectDir)) {
+      return { status: 400, body: { error: 'campo "projectDir" inválido: caminho do projeto inválido — use caminho relativo dentro do vault, sem ".."' } };
+    }
+    // Gate do vault (§2.3 passo 2 — mesma ordem/literais do §2.2) — NADA é gravado se reprovar.
+    const vaultReason = checkVaultPath(o.vaultPath);
+    if (vaultReason) return { status: 400, body: { error: `caminho do vault inválido: ${vaultReason}` } };
+    // PRÉ-VALIDAÇÃO dos marcadores ANTES de qualquer escrita (E5/AC-3.6).
+    const agentsMd = path.join(instanceConfigDir(), 'AGENTS.md');
+    let orig = null;
+    try {
+      // Realidade atual da instância: AGENTS.md ausente => modo criar.
+      if (fs.existsSync(agentsMd)) orig = fs.readFileSync(agentsMd, 'utf8');
+    } catch (err) {
+      return { status: 500, body: { error: `não foi possível ler o AGENTS.md da instância: ${settingsShortReason(err)}` } };
+    }
+    let plan;
+    try {
+      plan = orig === null ? { mode: 'criar' } : obsBlockPlan(orig);
+    } catch {
+      // Malformado (fim antes de start / órfão / duplicado) — NENHUM arquivo
+      // tocado (a pré-validação roda antes de qualquer escrita); correção é
+      // manual pelo usuário (literal do contrato §2.3).
+      return { status: 500, body: { error: `bloco delimitado do AGENTS.md da instância está malformado — corrija manualmente em ${agentsMd}` } };
+    }
+    // mkdir dos dirs de escrita ANTES de salvar (E12/E14 — precedentes
+    // initChatDb/saveAgents): falha => 500 sem nenhum estado parcial.
+    const cfgDir = path.dirname(agentsMd);
+    try {
+      fs.mkdirSync(cfgDir, { recursive: true });
+      fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
+    } catch (err) {
+      return { status: 500, body: { error: `não foi possível gravar as configurações: ${settingsShortReason(err)}` } };
+    }
+    // (1) settings.json — overwrite total, indent 2, sem debounce (save explícito).
+    try {
+      fs.writeFileSync(SETTINGS_FILE, JSON.stringify({ obsidian: o }, null, 2), 'utf8');
+    } catch (err) {
+      return { status: 500, body: { error: `não foi possível gravar as configurações: ${settingsShortReason(err)}` } };
+    }
+    // (2) Bloco no <configDir>\AGENTS.md (alvo CONSTANTE — trava estrutural).
+    // Falha aqui => 500 documentado: settings.json PERMANECE salvo; repetir o
+    // PUT é idempotente; sem rollback automático (janela estreita — §2.3).
+    try {
+      const final = obsBuildAgentsMd(plan.mode, orig, obsBlockLines(o));
+      fs.writeFileSync(agentsMd, final, 'utf8');
+    } catch (err) {
+      return { status: 500, body: { error: `não foi possível gravar o AGENTS.md da instância: ${settingsShortReason(err)}` } };
+    }
+    return { status: 200, body: { ok: true, note: OBS_SAVE_NOTE } }; // SEM echo — FE refaz GET
+  } finally {
+    settingsWriteLock = false;
+  }
+}
+
+// Dispatcher dedicado das rotas /api/settings* — chamado em handleApi por
+// pathname (parts[1] === 'settings'; não colide com /api/chat*, /api/model*,
+// /api/model-config, /api/agents/:id). Roteia:
+//   GET  /api/settings                -> settingsGet
+//   POST /api/settings/obsidian/test  -> settingsObsidianTest
+//   PUT  /api/settings/obsidian       -> settingsObsidianPut
+// Padrões do repo: 405 'método não permitido'; 404 'rota não encontrada';
+// 400 via readBody ('JSON inválido'/'payload muito grande'). SEM 503.
+async function handleSettingsApi(req, res, parts) {
+  if (parts.length === 2) { // ['api','settings']
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = settingsGet();
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 3 && parts[2] === 'obsidian') { // PUT /api/settings/obsidian
+    if (req.method !== 'PUT') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = await settingsObsidianPut(req);
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 4 && parts[2] === 'obsidian' && parts[3] === 'test') { // POST .../test
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'método não permitido' });
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+    const r = settingsObsidianTest(body);
+    return sendJson(res, r.status, r.body);
+  }
+  return sendJson(res, 404, { error: 'rota não encontrada' });
+}
 
 // ---------- chat com agentes opencode (demanda chat-agentes) ----------
 // Runtime dedicado: `opencode serve` na porta OPENCODE_SITE_PORT (default 4096),
@@ -2997,6 +3474,13 @@ async function handleApi(req, res, url) {
     return sendJson(res, 405, { error: 'método não permitido' });
   }
 
+  // ---------- rotas /api/settings* (demanda config-obsidian) ----------
+  // Dispatcher dedicado (parts[1] === 'settings') — não colide com /api/chat*,
+  // /api/model*, /api/model-config nem /api/agents/:id. Contrato congelado na
+  // seção "Demanda config-obsidian" de docs/contrato-api.md. SEM guard 503
+  // serve_down (settings é file-based — funciona com serve :4096 fora).
+  if (parts[0] === 'api' && parts[1] === 'settings') return handleSettingsApi(req, res, parts);
+
   if (req.method === 'GET' && parts.length === 2) {
     return sendJson(res, 200, [...agents.values()]);
   }
@@ -3248,6 +3732,9 @@ server.listen(PORT, () => {
   console.log(`[model] probe=${MODEL_API_BASE} porta=${MODEL_PORT || '(sem porta)'} start=${MODEL_START_CMD ? 'override (MODEL_START_CMD)' : 'default (python em ' + MODEL_DIR + ')'}`);
   // Log do modo de configuração (demanda agent-model-config) — informativo.
   console.log(`[model-config] arquivo=${opencodeConfigFile()} listagem="${String(process.env.OPENCODE_MODELS_CMD || '').trim() || 'cmd /c opencode models'}"`);
+  // Log das configurações do site (demanda config-obsidian) — informativo; só
+  // CAMINHOS (jamais conteúdo/segredos — AC-23).
+  console.log(`[settings] arquivo=${SETTINGS_FILE} instance=${instanceDir()} config=${instanceConfigDir()}`);
   // Log do runtime de chat (demanda chat-agentes) — informativo, sem segredos (AC-23).
   console.log(`[chat] serve isolado: http://${SERVE_HOST}:${SERVE_PORT} (OPENCODE_SITE_PORT) script=scripts\\start-serve.ps1`);
   // Log do SQLite do site (demanda chat-sqlite-historico) — informativo.
