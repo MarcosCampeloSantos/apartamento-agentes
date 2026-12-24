@@ -253,6 +253,44 @@ canvas#scene:active { cursor: grabbing; }
 
 @keyframes blink { 50% { opacity: 0.35; } }
 
+/* Balão de fallback (demanda fallback-provedor-cota, spec §6.1): filho do
+ * .card, sobre a borda superior (bottom: calc(100% + 8px); o card já é
+ * position:absolute ⇒ herda transform/z-index sem novo loop de layout).
+ * Sutileza congelada (decisão 5): SEM blink/pulse/animação — prefers-reduced-
+ * motion naturalmente atendido. Ícone+texto sempre juntos; a cor de estado
+ * (âmbar active / --error failed+blocked) é reforço, nunca o único portador.
+ * <button> real (AC-26): foco por teclado com aria-label pt-BR. */
+.card-fallback-balloon {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 165px; /* largura máxima = largura do card (token .card) */
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--truncated) 45%, transparent);
+  background: rgba(30, 25, 45, 0.96); /* fundo escuro padrão do card */
+  color: var(--text);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.card-fallback-balloon[hidden] { display: none; }
+.card-fallback-balloon.fb-err {
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
+}
+.card-fallback-balloon:hover { background: rgba(40, 33, 60, 0.97); }
+.card-fallback-balloon:focus-visible { outline: 2px solid var(--done); outline-offset: 1px; }
+.card-fallback-ico { flex-shrink: 0; }
+.card-fallback-text { min-width: 0; }
+
 .empty-hint {
   position: absolute;
   left: 50%;
@@ -498,6 +536,21 @@ canvas#scene:active { cursor: grabbing; }
   color: var(--text-dim);
   background: color-mix(in srgb, var(--text-dim) 12%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--text-dim) 30%, transparent);
+}
+/* banner de fallback (demanda fallback-provedor-cota, §6.2): kind de MENOR
+ * prioridade na fila (filha > deleg > offline > fallback), MESMO padrão visual
+ * dos demais. active ⇒ âmbar (aviso); failed/blocked ⇒ --error (modificador
+ * .fb-err via JS) — o texto completo já carrega o significado. Puramente
+ * informativo: não desabilita input nem marca serveDown (AC-17). */
+.chat-banner-fallback {
+  color: var(--truncated);
+  background: color-mix(in srgb, var(--truncated) 10%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--truncated) 35%, transparent);
+}
+.chat-banner-fallback.fb-err {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
 }
 .chat-deleg-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

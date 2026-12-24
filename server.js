@@ -1913,6 +1913,13 @@ async function agentsSettingsPut(req) {
         return { status: 500, body: { error: `não foi possível aplicar o prompt do agente: ${modelShortReason(mdRes.err)}` } };
       }
     }
+    // §6 fallback-provedor-cota: troca MANUAL de modelo limpa o episódio de
+    // fallback do agente afetado (inclusive `active` — a config nova é a
+    // verdade; dismisses morrem com o estado). SOMENTE entradas com model
+    // alterado — prompt-only/globalModel-only NÃO limpam (§6).
+    for (const e of entries) {
+      if (e.model !== undefined) fallbackClear(e.id);
+    }
     return { status: 200, body: { ok: true, note: AGENTS_SAVE_NOTE } }; // SEM echo — FE refaz GET
   } finally {
     configWriteLock = false;
@@ -1970,6 +1977,9 @@ async function agentsSettingsDelete(agentId) {
       const wr = writeConfigSafely(cfg.file, cfg.json, [{ id: agentId, value: null }]); // globalModel intocado
       if (wr.status !== 200) return wr;
     }
+    // §6 fallback-provedor-cota: remoção do agente limpa o episódio de
+    // fallback (idempotente — sem estado => no-op sem emit).
+    fallbackClear(agentId);
     return { status: 200, body: { ok: true } }; // SEM echo — FE refaz GET
   } finally {
     configWriteLock = false;
@@ -2879,6 +2889,846 @@ async function serveProbe() {
   }
 }
 
+// ============================================================================
+// Fallback de provedor por agente (demanda fallback-provedor-cota, 2026-12-24)
+// ----------------------------------------------------------------------------
+// Contrato congelado: docs/contrato-api.md — seção "Demanda fallback-provedor-cota"
+// (v1.0 — §1 estado/ciclo, §2 rotas, §3 SSE, §4 detecção, §5 guard, §6 settings,
+// §7 retentativa, §8 injeção, §9 hook de teste). Regras-mestras:
+//  - Retentativa ÚNICA automática por episódio de erro (AC-07/AC-08); o erro do
+//    turno de retentativa NUNCA re-dispara um novo episódio.
+//  - Guard: SOMENTE o provider padrão online (modelGetState 'online') retenta —
+//    offline/parando/iniciando/erro => blocked + notificação (nunca troca às cegas).
+//  - NUNCA escreve config/jsonc (AC-20 — a troca é INJEÇÃO de model por mensagem
+//    no proxy); conteúdo de erro nunca é logado/ecoado (AC-23 — só error.name/sid/id).
+//  - Estado em memória (Map defId -> shape §1): o restart do processo do site zera
+//    (AC-27); restart em voo do serve isolado => reset de episódio (§1: active
+//    preservado, failed/blocked limpos + SSE).
+// ============================================================================
+
+const FALLBACK_SCAN_MS = 3000;               // tick do scan dual-read (precedente LOOP_MS do bridge)
+const FALLBACK_SCAN_LIMIT = 500;             // teto de mensagens por tick (precedente chatHistory)
+const FALLBACK_DEDUP_CAP = 2000;             // FIFO dos conjuntos de dedup por messageID
+const FALLBACK_TEST_ENV = 'FALLBACK_TEST_HOOK';
+// Franquia da 2ª tentativa da VERIFICAÇÃO de limpeza (§7): se a releitura do DB
+// logo após o DELETE ainda vê mensagem do turno falho, reconfere após esta
+// janela (race de escrita do runtime) antes de declarar 'failed'.
+const FALLBACK_CLEANUP_VERIFY_GRACE_MS = 300;
+
+// defId -> shape §1 {state, from, to, reason, episodeId, at, dismissedEpisodeId,
+// sessionId?, retryOfMessageId?}. Em memória — restart do processo zera (AC-27).
+const fallbackStates = new Map();
+const fallbackRetryInFlight = new Set();     // defIds com retentativa em voo (single-flight — AC-07)
+
+// Dedup FIFO por messageID: (a) assistants já processados (o mesmo erro nunca
+// dispara 2 episódios — fast-path vs scan); (b) assistants gerados pelo turno de
+// RETENTATIVA (AC-08 — o erro dele nunca re-dispara). Set + array p/ eviction.
+function fallbackIdSet() {
+  const arr = [];
+  const set = new Set();
+  return {
+    has: (id) => set.has(id),
+    add: (id) => {
+      if (!id || set.has(id)) return;
+      arr.push(id);
+      set.add(id);
+      while (arr.length > FALLBACK_DEDUP_CAP) set.delete(arr.shift());
+    },
+  };
+}
+const fallbackSeen = fallbackIdSet();
+const fallbackRetryGenerated = fallbackIdSet();
+
+let fallbackScanCursor = Date.now();         // epoch ms — mensagens com time_updated > cursor
+let fallbackScanSessionCursor = Date.now();  // epoch ms — sessões criadas após o boot (reset §1)
+
+// Card do site de um defId (chave da resposta GET §2 = uuid do card — o FE casa
+// fallbackMap por agent.id). Primeiro card com o defId (ordem de inserção —
+// determinística). Sem card vivo => null (poda preguiçosa do snapshot — AC-28).
+function fallbackCardForDef(defId) {
+  for (const card of agents.values()) {
+    if (card && card.defId === defId) return card;
+  }
+  return null;
+}
+
+function fallbackEpisodeId() {
+  return 'fb_' + crypto.randomUUID();
+}
+
+// SSE `fallback` (§3) — payload mínimo {type, agentId}; o FE NÃO consome o
+// payload (re-consulta GET /api/fallback). agentId = uuid do card quando
+// resolvível; senão o próprio defId. Emitido em QUALQUER mudança (set/update/
+// clear/dismiss/reset/restart).
+function fallbackEmit(defId) {
+  const card = fallbackCardForDef(defId);
+  broadcast('fallback', { type: 'fallback', agentId: card ? card.id : defId });
+}
+
+// Merge do patch no estado do defId + emit. Campos undefined do patch são
+// descartados (shape §1: sessionId?/retryOfMessageId? opcionais).
+function fallbackSet(defId, fields) {
+  const patch = {};
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined) patch[k] = v;
+  }
+  const prev = fallbackStates.get(defId);
+  fallbackStates.set(defId, prev ? Object.assign({}, prev, patch) : patch);
+  fallbackEmit(defId);
+  return fallbackStates.get(defId);
+}
+
+// Remove o estado do defId (+ emit somente quando havia estado — mudança real).
+function fallbackClear(defId) {
+  if (!fallbackStates.has(defId)) return false;
+  fallbackStates.delete(defId);
+  fallbackEmit(defId);
+  return true;
+}
+
+// Classificação por NATUREZA (§4 — decisão 4 congelada; o desenho NUNCA depende
+// de string exata de cota). Abort é EXCLUÍDO (MessageAbortedError/AbortError —
+// abort manual do usuário nunca dispara troca). reason 'quota' quando
+// 429/quota/rate-limit detectável no error {name, data}; senão 'provider'.
+// finish=length não é erro (nem chega aqui); tool errors são part-level (fora —
+// bridge R5). O conteúdo do erro NUNCA é logado/ecoado (AC-23).
+function fallbackClassify(errorObj) {
+  if (!errorObj || typeof errorObj !== 'object') return { abort: false, reason: 'provider' };
+  const name = typeof errorObj.name === 'string' ? errorObj.name : '';
+  if (name === 'MessageAbortedError' || name === 'AbortError') return { abort: true, reason: 'provider' };
+  const bits = [name];
+  const d = errorObj.data;
+  if (typeof d === 'string') bits.push(d);
+  else if (d && typeof d === 'object') {
+    if (typeof d.message === 'string') bits.push(d.message);
+    const sc = d.statusCode !== undefined ? d.statusCode : d.status;
+    if (sc !== undefined && sc !== null) bits.push('status:' + sc);
+  }
+  const hay = bits.join(' ').toLowerCase();
+  const quota = /quota|rate.?limit|too many requests|\b429\b/.test(hay);
+  return { abort: false, reason: quota ? 'quota' : 'provider' };
+}
+
+// from/to (§4/AC-25 — config VIVO da instância, nunca hardcode): readOpenCodeConfig
+// (3 níveis: OPENCODE_CONFIG_FILE > instância > fallback global). to = modelo
+// global do jsonc (json.model — o provider padrão do sistema); from = modelo
+// observado na mensagem falha (defensivo: data.model ?? providerID+modelID —
+// nomes de campo a verificar no QA/AC-25) ?? modelo do agente no jsonc
+// (agent.<defId>.model — o que o settings PUT escreve) ?? global. Config
+// ilegível/sem modelo global => to null => episódio failed (não há alvo — borda 13).
+function fallbackResolveModels(defId, observed) {
+  const cfg = readOpenCodeConfig();
+  const json = cfg.error ? null : cfg.json;
+  let from = null;
+  if (observed && typeof observed === 'object') {
+    if (typeof observed.model === 'string' && observed.model.trim()) from = observed.model.trim();
+    else if (
+      typeof observed.providerID === 'string' && observed.providerID &&
+      typeof observed.modelID === 'string' && observed.modelID
+    ) {
+      from = observed.providerID + '/' + observed.modelID;
+    }
+  }
+  const agentSec =
+    json && json.agent && typeof json.agent === 'object' && !Array.isArray(json.agent) ? json.agent : null;
+  if (!from && agentSec) {
+    const a = agentSec[defId];
+    if (a && typeof a === 'object' && typeof a.model === 'string' && a.model.trim()) from = a.model.trim();
+  }
+  const globalModel = json && typeof json.model === 'string' && json.model.trim() ? json.model.trim() : null;
+  if (!from) from = globalModel;
+  return { from, to: globalModel };
+}
+
+// Injeção (§8): override model:{providerID,modelID} POR mensagem quando o agente
+// está `active`. Split de `to` no PRIMEIRO '/' (shape já validado por MODEL_ID_RE
+// na origem). Null => o POST segue com o body vigente (AC-21 — nada muda fora do
+// fallback). A precedência do runtime (input.model ?? agent.model ??
+// lastModel(session) — spec L18) faz o override vencer SEM tocar config (AC-20).
+function fallbackInjectionModel(defId) {
+  const st = fallbackStates.get(defId);
+  if (!st || st.state !== 'active' || typeof st.to !== 'string') return null;
+  if (!MODEL_ID_RE.test(st.to)) return null;
+  const i = st.to.indexOf('/');
+  if (i <= 0 || i === st.to.length - 1) return null;
+  return { providerID: st.to.slice(0, i), modelID: st.to.slice(i + 1) };
+}
+
+// ---- leitura read-only dos DOIS DBs opencode (detecção/pré-voo/retry) ----
+// DB da instância do site (mesma regra de instanceDir()/bridge SITE_DB) e DB
+// principal (OPENCODE_MAIN_DB). Handle NOVO readOnly por chamada (precedente
+// mainDbReadOnly — AC-22: o arquivo nunca é aberto p/ escrita; reabrir por
+// chamada lê sempre a versão corrente). DB ausente/ilegível => null/[] — o tick
+// seguinte tenta de novo (degradação graciosa; nunca derruba o site).
+function fallbackSiteDbFile() {
+  return path.join(instanceDir(), 'data', 'opencode', 'opencode.db');
+}
+
+function fallbackOpenDb(file) {
+  return new DatabaseSync(file, { readOnly: true });
+}
+
+// data JSON de uma row (malformado/ausente => {}).
+function fallbackParseData(raw) {
+  try {
+    const d = raw ? JSON.parse(raw) : null;
+    return d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+  } catch {
+    return {};
+  }
+}
+
+// Borda 9/AC-10: sessão FILHA de subagente — o pai AINDA está aguardando essa
+// filha no instante da detecção? Evidência direta do DB (mesma semântica da
+// running-task do bridge): última part tool 'task' do pai com state.status
+// 'running'. true => retenta a filha; false => o pai seguiu em frente (re-
+// delegação pelo orquestrador) => só notifica, SEM probe/retentiva; null =>
+// indeterminável (DB ilegível/sessão ausente/direto-com-usuário) => prossegue
+// (a retentativa única é o teto de qualquer forma). Aproximação documentada:
+// com múltiplas filhas concorrentes vale a ÚLTIMA task part do pai (limitação
+// D1 do bridge — idem).
+function fallbackChildGate(sid, dbFile) {
+  if (!sid) return null;
+  let db = null;
+  try {
+    db = fallbackOpenDb(dbFile);
+    const row = db.prepare('SELECT parent_id FROM session WHERE id = ?').get(sid);
+    if (!row) return null;
+    const pid = typeof row.parent_id === 'string' ? row.parent_id.trim() : '';
+    if (!pid) return null; // sessão direto-com-usuário
+    const prow = db
+      .prepare(
+        `SELECT json_extract(data, '$.state.status') AS st
+         FROM part
+         WHERE session_id = ? AND json_extract(data, '$.type') = 'tool'
+           AND (json_extract(data, '$.tool') = 'task' OR json_extract(data, '$.tool.name') = 'task')
+         ORDER BY time_created DESC, id DESC LIMIT 1`
+      )
+      .get(pid);
+    return prow && prow.st === 'running' ? true : false;
+  } catch {
+    return null;
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// Pré-voo da limpeza (§7): o turno falho AINDA é a última message da sessão?
+// (Se o runtime gravou algo depois — o usuário mandou outra mensagem — a
+// limpeza cega (revert+DELETE) apagaria turno novo => aborta => failed +
+// notificação.)
+// Retorna {ok, msgId}: ok=true/false/null (null = DB ilegível => indeterminado
+// => prossegue, degradação graciosa); msgId = id da última message (alvo do
+// revert quando o chamador não conhece o assistantMsgId).
+function fallbackIsLatestFailedTurn(sid, dbFile) {
+  if (!sid) return { ok: null, msgId: null };
+  let db = null;
+  try {
+    db = fallbackOpenDb(dbFile);
+    const row = db
+      .prepare('SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 1')
+      .get(sid);
+    if (!row) return { ok: false, msgId: null };
+    const d = fallbackParseData(row.data);
+    return { ok: d.role === 'assistant' && !!d.error, msgId: typeof row.id === 'string' ? row.id : null };
+  } catch {
+    return { ok: null, msgId: null }; // ilegível => indeterminado => prossegue
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// Última mensagem do USUÁRIO da sessão — {id, text} para o reenvio da retentiva
+// (§7: reenviar a última mensagem do usuário). Via DB (funciona offline e nos
+// dois ramos): última role='user' + parts type='text' concatenadas. Null => não
+// há o que reenviar (a retentiva aborta => failed).
+function fallbackLastUserTurn(sid, dbFile) {
+  let db = null;
+  try {
+    db = fallbackOpenDb(dbFile);
+    const row = db
+      .prepare(
+        `SELECT id FROM message
+         WHERE session_id = ? AND json_extract(data, '$.role') = 'user'
+         ORDER BY time_created DESC, id DESC LIMIT 1`
+      )
+      .get(sid);
+    if (!row) return null;
+    const parts = db
+      .prepare(
+        `SELECT data FROM part
+         WHERE message_id = ? AND json_extract(data, '$.type') = 'text'
+         ORDER BY time_created ASC, id ASC`
+      )
+      .all(row.id);
+    const txt = parts
+      .map((p) => {
+        const d = fallbackParseData(p.data);
+        return typeof d.text === 'string' ? d.text : '';
+      })
+      .join(' ');
+    return { id: row.id, text: txt };
+  } catch {
+    return null;
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// ---- helpers de verificação da limpeza (§7) — leitura read-only (AC-22) ----
+// As mensagens do turno falho AINDA existem no DB da sessão após o DELETE?
+// {assistant, user}: true = ainda presente; false = removida; null =
+// indeterminável (sem dbFile/sid/id, ou DB ilegível — degradação graciosa: o
+// chamador confia na semântica HTTP do DELETE). Handle NOVO readOnly por
+// chamada (precedente fallbackIsLatestFailedTurn).
+function fallbackTurnPresence(dbFile, sid, assistantMsgId, userMsgId) {
+  if (!dbFile || !sid) return { assistant: null, user: null };
+  let db = null;
+  try {
+    db = fallbackOpenDb(dbFile);
+    const q = db.prepare('SELECT 1 AS x FROM message WHERE session_id = ? AND id = ?');
+    return {
+      assistant: assistantMsgId ? !!q.get(sid, assistantMsgId) : null,
+      user: userMsgId ? !!q.get(sid, userMsgId) : null,
+    };
+  } catch {
+    return { assistant: null, user: null }; // ilegível => indeterminado
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// Contagem de mensagens da sessão — evidência de limpeza para o log estrutural
+// (apenas CONTAGENS, nunca conteúdo — AC-23). null = DB ilegível.
+function fallbackSessionMsgCount(dbFile, sid) {
+  if (!dbFile || !sid) return null;
+  let db = null;
+  try {
+    db = fallbackOpenDb(dbFile);
+    const row = db.prepare('SELECT COUNT(*) AS n FROM message WHERE session_id = ?').get(sid);
+    return row && typeof row.n === 'number' ? row.n : null;
+  } catch {
+    return null;
+  } finally {
+    if (db) { try { db.close(); } catch { /* já fechado */ } }
+  }
+}
+
+// Limpeza do turno falho (§7) — invariantes (a)/(b)/(c) INEGOCIÁVEIS.
+// Semântica MEDIDA empiricamente no runtime 1.18.18 (evidência do QA — achado
+// F1 desta demanda; ambiente isolado):
+//   - POST /session/{sid}/revert {messageID} => 200 (objeto da sessão;
+//     time.updated/title mudam) MAS NÃO remove mensagens (medido 6→6) — cobre
+//     os patchings de arquivo (invariante c) e deixa o turno no histórico;
+//   - DELETE /session/{sid}/message/{id} => 200 e REMOVE (medido 6→5) — único
+//     mecanismo que de fato apaga mensagens (invariantes a/b).
+// Mecanismo (combinação — a aproximação anterior "revert 2xx cobre as 3
+// invariantes" era FALSA empiricamente e causou o F1: turno falho visível +
+// bolha de usuário duplicada após a retentiva):
+//   (1) REVERT primeiro — patchings de arquivo (invariante c), best-effort:
+//       falha/indisponibilidade NÃO bloqueia o DELETE (patchings perdidos, mas
+//       remoção das mensagens — a/b — tem prioridade);
+//   (2) DUPLO DELETE (assistant + user; 404 = já apagada = OK) — SEMPRE
+//       tentado, mesmo após revert 2xx (revert NÃO remove mensagens);
+//   (3) VERIFICAÇÃO empírica da remoção via releitura do DB (handle NOVO
+//       readOnly; 2ª tentativa após franquia para race de escrita — o QA mediu
+//       6→6 imediatamente após o revert). Mensagem ainda presente => 'failed':
+//       a retentiva aborta (=> failed + notificação — degradação graciosa;
+//       NUNCA reenviar por cima de turno sujo).
+// viaMain=true usa httpCall/OPENCODE_MAIN_SERVE_URL; false usa serveHttp
+// (serve isolado). 'cleaned' => pode reenviar; 'failed' => limpeza impossível.
+async function fallbackCleanupTurn(sid, assistantMsgId, userMsgId, viaMain, dbFile) {
+  const doReq = (method, pathname, body) => {
+    const opts = { timeoutMs: SERVE_CALL_TIMEOUT_MS };
+    if (body !== undefined) opts.body = body;
+    return viaMain
+      ? httpCall(method, OPENCODE_MAIN_SERVE_URL, pathname, opts)
+      : serveHttp(method, pathname, opts);
+  };
+  const n0 = fallbackSessionMsgCount(dbFile, sid); // evidência no log (contagem — AC-23)
+  const fmtN = (n) => (n === null ? '?' : String(n));
+  // (1) REVERT — patchings de arquivo (invariante c). NUNCA curto-circuita o
+  // fluxo: o 200 medido NÃO remove mensagens (F1).
+  let revertOk = false;
+  if (assistantMsgId) {
+    try {
+      const r = await doReq('POST', '/session/' + encodeURIComponent(sid) + '/revert', { messageID: assistantMsgId });
+      revertOk = r.status >= 200 && r.status < 300;
+    } catch { /* revert indisponível — segue para o DELETE */ }
+  }
+  // (2) DUPLO DELETE — remoção real das mensagens (invariantes a/b). 404 = OK.
+  let okAny = false;
+  const del = async (msgId) => {
+    if (!msgId) return;
+    try {
+      const r = await doReq('DELETE', '/session/' + encodeURIComponent(sid) + '/message/' + encodeURIComponent(msgId));
+      if (r.status === 404 || (r.status >= 200 && r.status < 300)) okAny = true;
+    } catch { /* os dois podem falhar — okAny decide */ }
+  };
+  await del(assistantMsgId);
+  await del(userMsgId);
+  if (!okAny) {
+    console.warn('[fallback] cleanup: DELETE do turno falho falhou (sid=' + sid + '; revert=' + (revertOk ? 'ok' : 'falha/ausente') + '; msgs=' + fmtN(n0) + ')');
+    return 'failed';
+  }
+  // (3) VERIFICAÇÃO — releitura do DB: as mensagens foram de fato removidas?
+  // null = indeterminável (DB ilegível) => confia na semântica HTTP do DELETE.
+  let pres = fallbackTurnPresence(dbFile, sid, assistantMsgId, userMsgId);
+  const stillThere = () => pres.assistant === true || pres.user === true;
+  if (stillThere()) {
+    // Franquia p/ race de escrita: reconfere antes de declarar falha.
+    await sleep(FALLBACK_CLEANUP_VERIFY_GRACE_MS);
+    pres = fallbackTurnPresence(dbFile, sid, assistantMsgId, userMsgId);
+  }
+  const n1 = fallbackSessionMsgCount(dbFile, sid);
+  if (stillThere()) {
+    console.warn('[fallback] cleanup: turno falho AINDA presente apos DELETE (sid=' + sid + '; assistant=' + (pres.assistant === true ? 'presente' : 'n/d') + ', user=' + (pres.user === true ? 'presente' : 'n/d') + '; msgs=' + fmtN(n0) + '->' + fmtN(n1) + ')');
+    return 'failed';
+  }
+  const verified = pres.assistant === null && pres.user === null ? 'indeterminada(DB ilegivel - confia HTTP)' : 'DB_ok';
+  console.log('[fallback] cleanup: turno falho removido (sid=' + sid + '; msgs=' + fmtN(n0) + '->' + fmtN(n1) + '; revert=' + (revertOk ? 'ok' : 'falha/ausente') + '; verificacao=' + verified + ')');
+  return 'cleaned';
+}
+
+// Retentiva do turno (§7): pré-voo (turno falho ainda é o último) -> limpeza
+// (REVERT de patchings + DUPLO DELETE verificado na releitura do DB —
+// semântica medida do 1.18.18; ver fallbackCleanupTurn) -> reenvio da ÚLTIMA
+// mensagem do usuário com o modelo injetado (messageID NOVO; o POST de retry
+// NÃO passa por noteModelErrorIn200 — o desfecho da retentiva é decidido aqui,
+// AC-08).
+// Desfecho: {resolved:'active'|'failed'|'aborted', assistantId}. 'aborted' = o
+// usuário parou o turno de retentiva manualmente (borda 5 — o episódio termina
+// e o estado prévio permanece intacto).
+async function fallbackRetryTurn(ctx, ep) {
+  const defId = ctx.agentId;
+  const sid = ctx.sid;
+  // (0) Texto do reenvio: fast-path usa ctx.text (conhecido); scan/test/caixas
+  // extraem do DB (última msg user + parts text — funciona offline).
+  let userTurn = null;
+  if (typeof ctx.text === 'string' && ctx.text.trim()) userTurn = { id: ctx.userMsgId || null, text: ctx.text };
+  else if (sid) userTurn = fallbackLastUserTurn(sid, ctx.dbFile);
+  if (!userTurn || !userTurn.text || !userTurn.text.trim()) {
+    console.warn('[fallback] ' + defId + ': retentiva abortada — sem texto de usuário p/ reenvio (sid=' + (sid || '?') + ')');
+    return { resolved: 'failed', assistantId: null };
+  }
+  // (1) Pré-voo: o turno falho AINDA é o último da sessão (ok=null => ilegível
+  // => prossegue; false => não é mais => aborta). Sem assistantMsgId conhecido,
+  // o id da última message serve de alvo do revert.
+  const latest = fallbackIsLatestFailedTurn(sid, ctx.dbFile);
+  if (latest.ok === false) {
+    console.warn('[fallback] ' + defId + ': retentiva abortada — turno falho não é mais o último (sid=' + sid + ')');
+    return { resolved: 'failed', assistantId: null };
+  }
+  const assistantMsgId = ctx.assistantMsgId || latest.msgId || null;
+  // (2) Limpeza do turno falho (REVERT patchings + DUPLO DELETE + verificação
+  // na releitura do DB — F1: o revert 2xx sozinho NÃO remove mensagens).
+  const cleaned = await fallbackCleanupTurn(sid, assistantMsgId, userTurn.id, ctx.viaMain, ctx.dbFile);
+  if (cleaned !== 'cleaned') {
+    console.warn('[fallback] ' + defId + ': retentiva abortada — limpeza do turno falho falhou (sid=' + sid + ')');
+    return { resolved: 'failed', assistantId: null };
+  }
+  // (3) Reenvio com o modelo injetado (messageID novo — dedupe do runtime).
+  const messageID = 'msg_' + crypto.randomUUID();
+  const body = { messageID, agent: defId, parts: [{ type: 'text', text: userTurn.text }] };
+  if (ep.to && MODEL_ID_RE.test(ep.to)) {
+    const i = ep.to.indexOf('/');
+    body.model = { providerID: ep.to.slice(0, i), modelID: ep.to.slice(i + 1) };
+  }
+  let r;
+  try {
+    r = ctx.viaMain
+      ? await httpCall('POST', OPENCODE_MAIN_SERVE_URL, '/session/' + encodeURIComponent(sid) + '/message', { body })
+      : await serveHttp('POST', '/session/' + encodeURIComponent(sid) + '/message', { body });
+  } catch (err) {
+    // Rede/timeout/serve down (borda 15) — gracioso: failed + notificação.
+    console.warn('[fallback] ' + defId + ': POST de retentiva falhou (' + (err && err.message ? err.message : 'erro') + ')');
+    return { resolved: 'failed', assistantId: null };
+  }
+  if (r.status !== 200 && r.status !== 201) {
+    console.warn('[fallback] ' + defId + ': POST de retentiva status=' + r.status + ' (sid=' + sid + ')');
+    return { resolved: 'failed', assistantId: null };
+  }
+  // (4) Desfecho do turno de Retentiva (mesma leitura do noteModelErrorIn200 —
+  // 200 ≠ sucesso do modelo; conteúdo não logado — AC-23).
+  const info =
+    r.body && typeof r.body === 'object' && !Array.isArray(r.body)
+      ? r.body.info && typeof r.body.info === 'object'
+        ? r.body.info
+        : 'role' in r.body
+          ? r.body
+          : null
+      : null;
+  const assistantId = info && typeof info.id === 'string' ? info.id : null;
+  if (info && info.error && typeof info.error === 'object') {
+    const name = typeof info.error.name === 'string' && info.error.name ? info.error.name : 'Desconhecido';
+    if (name === 'MessageAbortedError' || name === 'AbortError') {
+      return { resolved: 'aborted', assistantId }; // borda 5 — usuário parou a retentiva
+    }
+    console.warn('[fallback] ' + defId + ': turno de retentiva falhou (sid=' + sid + ', error.name=' + name + ')');
+    return { resolved: 'failed', assistantId };
+  }
+  return { resolved: 'active', assistantId };
+}
+
+// ============================================================================
+// Pipeline de episódios (§1/§4-§7) — NUNCA lança (chamadores são fire-and-
+// forget / tick; toda falha vira log estrutural — AC-23).
+// ctx: { agentId(defId), sid?, userMsgId?, text?, assistantMsgId?, errorObj,
+//        observed?, dbFile, viaMain, mode? } — mode 'test-notify' (§9) pula
+// cleanup/retentiva (decide guard/derivação/estado e simula desfecho).
+// ============================================================================
+async function fallbackHandleEpisode(ctx) {
+  const defId = ctx.agentId;
+  try {
+    // (0) Retentativa em voo => erros novos são SUPRIMIDOS (single-flight —
+    // AC-07; o desfecho da retentiva é decidido no fim deste pipeline).
+    if (fallbackRetryInFlight.has(defId)) return;
+    // (1) Classificação por natureza — abort manual NUNCA dispara (§4/decisão 2).
+    const cls = fallbackClassify(ctx.errorObj);
+    if (cls.abort) return;
+    const reason = cls.reason;
+    // (2) Episódio durante `active` (borda 7): erro novo do usuário => SOMENTE
+    // notificação — renova episodeId (+at/razão); from/to/retryOfMessageId
+    // CONGELADOS. dismissedEpisodeId antigo != novo episodeId => bolha do FE
+    // reaparece. Sem novo probe, sem nova retentiva.
+    const prev = fallbackStates.get(defId);
+    if (prev && prev.state === 'active') {
+      fallbackSet(defId, { reason, episodeId: fallbackEpisodeId(), at: new Date().toISOString() });
+      console.log('[fallback] ' + defId + ': episódio active renovado (erro novo do usuário; reason=' + reason + ')');
+      return;
+    }
+    // (3) Derivação from/to a partir do config VIVO (§4/AC-25). Sem alvo ou
+    // from==to (borda 13 — troca às cegas proibida): failed + notificação.
+    const episodeId = fallbackEpisodeId();
+    const { from, to } = fallbackResolveModels(defId, ctx.observed);
+    const base = {
+      reason,
+      episodeId,
+      at: new Date().toISOString(),
+      dismissedEpisodeId: null,
+      sessionId: ctx.sid || undefined,
+      retryOfMessageId: ctx.userMsgId || undefined,
+    };
+    if (!to || !MODEL_ID_RE.test(to) || from === to) {
+      fallbackSet(defId, Object.assign({ state: 'failed', from, to }, base));
+      console.warn('[fallback] ' + defId + ': episódio ' + episodeId + ' => failed (sem alvo ou from==to; reason=' + reason + ')');
+      return;
+    }
+    // (4) Borda 9/AC-10 — filha cujo pai já seguiu em frente: SOMENTE
+    // notificação (sem probe/retentiva). null/true => prossegue.
+    const gate = fallbackChildGate(ctx.sid, ctx.dbFile);
+    if (gate === false) {
+      fallbackSet(defId, Object.assign({ state: 'failed', from, to }, base));
+      console.warn('[fallback] ' + defId + ': episódio ' + episodeId + ' => failed (pai já seguiu — filha órfã; reason=' + reason + ')');
+      return;
+    }
+    // (5) Guard (§5/AC-06): SOMENTE o provider padrão online retenta. Probe
+    // NOVO por episódio (borda 1 — sem cache). offline/parando/iniciando/erro
+    // => blocked + notificação (nunca troca às cegas).
+    let guard = null;
+    try {
+      guard = await modelGetState();
+    } catch {
+      guard = null;
+    }
+    if (!guard || guard.state !== 'online') {
+      fallbackSet(defId, Object.assign({ state: 'blocked', from, to }, base));
+      console.warn('[fallback] ' + defId + ': episódio ' + episodeId + ' => blocked (guard=' + (guard && guard.state ? guard.state : 'erro') + '; reason=' + reason + ')');
+      return;
+    }
+    // (6) §9 test-notify: guard online && from!=to => simula desfecho ativo —
+    // SEM cleanup/retentiva.
+    if (ctx.mode === 'test-notify') {
+      fallbackSet(defId, Object.assign({ state: 'active', from, to }, base));
+      console.log('[fallback] ' + defId + ': episódio ' + episodeId + ' => active (test-notify; reason=' + reason + ')');
+      return;
+    }
+    // (7) Retentiva única (§7) — single-flight por agente.
+    fallbackRetryInFlight.add(defId);
+    let outcome;
+    try {
+      outcome = await fallbackRetryTurn(ctx, { to });
+    } catch (err) {
+      outcome = { resolved: 'failed', assistantId: null };
+      console.warn('[fallback] ' + defId + ': retentiva lançou exceção (' + (err && err.message ? err.message : err) + ')');
+    } finally {
+      fallbackRetryInFlight.delete(defId);
+    }
+    // Borda 5: usuário parou o turno de retentiva => o episódio TERMINA e o
+    // estado prévio permanece intacto (sem notificação; nunca re-dispara).
+    if (outcome.resolved === 'aborted') {
+      console.log('[fallback] ' + defId + ': borda 5 — retentiva abortada pelo usuário; estado prévio preservado');
+      return;
+    }
+    // ids do turno de retentiva => dedupe permanente (AC-08 — erro deles
+    // NUNCA re-dispara; o scan também os pula via fallbackSeen).
+    if (outcome.assistantId) {
+      fallbackRetryGenerated.add(outcome.assistantId);
+      fallbackSeen.add(outcome.assistantId);
+    }
+    fallbackSet(defId, Object.assign({ state: outcome.resolved, from, to }, base));
+    console.log('[fallback] ' + defId + ': episódio ' + episodeId + ' => ' + outcome.resolved + ' (to=' + to + '; reason=' + reason + ')');
+  } catch (err) {
+    // Nunca derruba o site/tick — log estrutural SEM conteúdo de erro (AC-23).
+    console.warn('[fallback] erro inesperado no episódio (agent=' + defId + '): ' + (err && err.message ? err.message : err));
+  }
+}
+
+// ============================================================================
+// Scan dual-read (§4) — o fast-path (noteModelErrorIn200) cobre o POST 200 do
+// chat; o scan cobre o resto (turnos com erro fora do chatMessage: subagentes/
+// task, sessões reais de outros clientes, retentativas de outras superfícies).
+// A cada FALLBACK_SCAN_MS lê os DOIS DBs read-only (site + principal), filtra
+// assistants com data.error mais novos que o cursor (só agentes do site —
+// s.agent IN siteIds), dispara episódios. Resets §1: assistant de SUCESSO
+// (finish != length, sem error) e sessão NOVA top-level limpam o estado do
+// agente. Cursores monotônicos (máximo do time_* visto — nunca rebobinam).
+// DB ilegível/ausente => tick degradado (o seguinte tenta de novo — AC-22:
+// nunca abre os arquivos p/ escrita).
+// ============================================================================
+function fallbackScanTick() {
+  let siteIds = [];
+  try {
+    siteIds = [...siteAgentIds()];
+  } catch {
+    return;
+  }
+  if (!siteIds.length) return;
+  const ph = siteIds.map(() => '?').join(', ');
+  let maxSeen = 0;
+  let maxSessionSeen = 0;
+  const dbs = [
+    { file: fallbackSiteDbFile(), viaMain: false },
+    { file: OPENCODE_MAIN_DB, viaMain: true },
+  ];
+  for (const { file, viaMain } of dbs) {
+    let db = null;
+    try {
+      db = fallbackOpenDb(file);
+    } catch {
+      continue; // DB ilegível/ausente — o tick seguinte tenta de novo
+    }
+    try {
+      // (a) Assistants com erro mais novos que o cursor (agentes do site).
+      const rows = db
+        .prepare(
+          `SELECT m.id AS msg_id, m.session_id, m.time_updated, m.data, s.agent
+           FROM message m JOIN session s ON s.id = m.session_id
+           WHERE s.agent IN (${ph}) AND m.time_updated > ?
+           ORDER BY m.time_updated ASC, m.id ASC
+           LIMIT ${FALLBACK_SCAN_LIMIT}`
+        )
+        .all(...siteIds, fallbackScanCursor);
+      for (const row of rows) {
+        if (typeof row.time_updated === 'number' && row.time_updated > maxSeen) maxSeen = row.time_updated;
+        const defId = typeof row.agent === 'string' ? row.agent.trim() : '';
+        if (!defId || !siteIds.includes(defId)) continue;
+        if (!fallbackCardForDef(defId)) continue; // sem card vivo => poda preguiçosa (AC-28)
+        if (fallbackSeen.has(row.msg_id)) continue; // já processado (fast-path ou tick anterior)
+        if (fallbackRetryInFlight.has(defId)) continue; // retentativa em voo — pipeline decide
+        const data = fallbackParseData(row.data);
+        const errorObj = data.error && typeof data.error === 'object' ? data.error : null;
+        if (errorObj) {
+          // Guard de dedup (§1): estado cujo episódio nasceu DEPOIS do último
+          // update da message já o cobre — não re-dispara.
+          const st = fallbackStates.get(defId);
+          if (st && typeof st.at === 'string' && Date.parse(st.at) >= row.time_updated) {
+            fallbackSeen.add(row.msg_id);
+            continue;
+          }
+          fallbackSeen.add(row.msg_id);
+          if (fallbackClassify(errorObj).abort) continue; // abort manual nunca dispara
+          fallbackHandleEpisode({
+            agentId: defId,
+            sid: typeof row.session_id === 'string' ? row.session_id : null,
+            userMsgId: null,
+            text: null,
+            assistantMsgId: typeof row.msg_id === 'string' ? row.msg_id : null,
+            errorObj,
+            observed: data,
+            dbFile: file,
+            viaMain,
+            mode: 'detect',
+          }).catch(() => { /* pipeline já engole — só defesa */ });
+        } else if (data.role === 'assistant' && data.finish && data.finish !== 'length') {
+          // (b) §1 reset: assistant de SUCESSO => provider voltou a funcionar —
+          // limpa o estado (+ SSE). Turnos de RETENTIVA são pulados
+          // (fallbackRetryGenerated — o desfecho deles é do pipeline, AC-08).
+          if (fallbackRetryGenerated.has(row.msg_id)) continue;
+          fallbackClear(defId);
+        }
+      }
+      // (c) §1 reset — sessão NOVA top-level de agente do site: conversa nova
+      // => estado obsoleto limpo. Filhas (parent_id) FORA — sessão de
+      // subagente não reseta o agente chat-level.
+      const srows = db
+        .prepare(
+          `SELECT id, agent, time_created FROM session
+           WHERE agent IN (${ph}) AND time_created > ? AND (parent_id IS NULL OR parent_id = '')
+           ORDER BY time_created ASC
+           LIMIT ${FALLBACK_SCAN_LIMIT}`
+        )
+        .all(...siteIds, fallbackScanSessionCursor);
+      for (const srow of srows) {
+        if (typeof srow.time_created === 'number' && srow.time_created > maxSessionSeen) maxSessionSeen = srow.time_created;
+        const defId = typeof srow.agent === 'string' ? srow.agent.trim() : '';
+        if (!defId || fallbackRetryInFlight.has(defId)) continue;
+        fallbackClear(defId); // no-op (sem emit) quando não há estado
+      }
+    } catch {
+      /* DB ilegível/erro de query — gracioso; o tick seguinte tenta de novo */
+    } finally {
+      try { db.close(); } catch { /* já fechado */ }
+    }
+  }
+  if (maxSeen > fallbackScanCursor) fallbackScanCursor = maxSeen;
+  if (maxSessionSeen > fallbackScanSessionCursor) fallbackScanSessionCursor = maxSessionSeen;
+}
+
+// AC-27 (borda de restart em voo): restart de sucesso do serve isolado (laço de
+// backoff E restart manual da UI) — episódios em voo perdem contexto: `active`
+// PERMANECE (modelo injetado segue válido p/ novos turnos — config intocada,
+// AC-20), failed/blocked são limpos + SSE. Restart do PROCESSO do site zera o
+// Map naturalmente (estado em memória — AC-27 primário).
+function fallbackResetRuntime() {
+  let cleared = 0;
+  for (const [defId, st] of [...fallbackStates.entries()]) {
+    if (st.state !== 'active') {
+      fallbackStates.delete(defId);
+      fallbackEmit(defId);
+      cleared += 1;
+    }
+  }
+  if (cleared) console.log('[fallback] restart do serve isolado: ' + cleared + ' episódio(s) failed/blocked limpo(s) (active preservado)');
+}
+
+// ============================================================================
+// Rotas /api/fallback (§2 — contrato congelado) + hook de teste (§9)
+// ============================================================================
+// GET  /api/fallback          => 200 {agents:{<uuidDoCard>:state}} — SEMPRE 200;
+//                                poda preguiçosa de defIds sem card vivo (AC-28).
+// POST /api/fallback/dismiss  => {agentId} (uuid do card OU defId) — 200
+//                                {ok:true} IDEMPOTENTE (sem estado => 200 no-op;
+//                                repeat dismiss do mesmo episódio => no-op sem
+//                                novo emit). Desconhecido => 404
+//                                FALLBACK_AGENT_NOT_FOUND; body inválido => 400
+//                                FALLBACK_BODY_INVALID.
+// POST /api/fallback/__test   => SOMENTE com env FALLBACK_TEST_HOOK (gate POR
+//                                requisição; sem env => 404 indistinguível de
+//                                rota inexistente). Modos (§9):
+//   • notify (sem sessionId): decisão do pipeline (guard/derivação/estado) SEM
+//     cleanup/retentiva — espera e responde {ok,mode:'notify',state}.
+//   • cycle  (com sessionId) : pipeline completo (cleanup+retentiva) em
+//     background; responde 200 imediato {ok,mode:'cycle',started:true}.
+// Conteúdo de erro do hook NUNCA é logado (AC-23).
+async function fallbackTestHook(req, res) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    return sendJson(res, 400, { error: 'FALLBACK_BODY_INVALID' });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return sendJson(res, 400, { error: 'FALLBACK_BODY_INVALID' });
+  }
+  const raw = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+  if (!raw) return sendJson(res, 400, { error: 'FALLBACK_BODY_INVALID' });
+  const defId = resolveSiteAgentId(raw);
+  if (!defId) return sendJson(res, 404, { error: 'FALLBACK_AGENT_NOT_FOUND' });
+  // Erro sintetizável (notify) — default: quota simulada (name/data shape do
+  // runtime). Conteúdo nunca logado (AC-23).
+  const errorObj =
+    body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+      ? {
+          name: typeof body.error.name === 'string' ? body.error.name : 'TestError',
+          data: body.error.data !== undefined ? body.error.data : { statusCode: 429, message: 'hook de teste' },
+        }
+      : { name: 'TestQuotaError', data: { statusCode: 429, message: 'hook de teste' } };
+  const sid = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
+  let dbFile = fallbackSiteDbFile();
+  let viaMain = false;
+  if (sid && mainDbHasSession(sid)) {
+    dbFile = OPENCODE_MAIN_DB;
+    viaMain = true;
+  }
+  if (!sid) {
+    // notify: decisão do pipeline sem cleanup/retentiva — espera o desfecho.
+    await fallbackHandleEpisode({
+      agentId: defId,
+      sid: null,
+      userMsgId: null,
+      text: null,
+      assistantMsgId: null,
+      errorObj,
+      observed: body.observed && typeof body.observed === 'object' ? body.observed : null,
+      dbFile,
+      viaMain,
+      mode: 'test-notify',
+    });
+    return sendJson(res, 200, { ok: true, mode: 'notify', state: fallbackStates.get(defId) || null });
+  }
+  // cycle: pipeline completo em background — resposta imediata.
+  const assistantMsgId =
+    typeof body.messageId === 'string' && body.messageId.trim() ? body.messageId.trim() : null;
+  fallbackHandleEpisode({
+    agentId: defId,
+    sid,
+    userMsgId: null,
+    text: null,
+    assistantMsgId,
+    errorObj,
+    observed: null,
+    dbFile,
+    viaMain,
+    mode: 'detect',
+  }).catch(() => { /* pipeline já engole — só defesa */ });
+  return sendJson(res, 200, { ok: true, mode: 'cycle', started: true });
+}
+
+async function handleFallbackApi(req, res, parts) {
+  // parts: ['api','fallback', sub?]
+  if (parts.length === 2) {
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'método não permitido' });
+    const out = {};
+    for (const [defId, st] of [...fallbackStates.entries()]) {
+      const card = fallbackCardForDef(defId);
+      if (!card) {
+        fallbackStates.delete(defId); // poda preguiçosa — sem card vivo (AC-28)
+        continue;
+      }
+      out[card.id] = st; // chave = uuid do card (o FE casa por agent.id)
+    }
+    return sendJson(res, 200, { agents: out });
+  }
+  if (parts.length === 3 && parts[2] === 'dismiss') {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'método não permitido' });
+    let body;
+    try {
+      body = await readBody(req);
+    } catch {
+      return sendJson(res, 400, { error: 'FALLBACK_BODY_INVALID' });
+    }
+    const raw = body && typeof body === 'object' && !Array.isArray(body) && typeof body.agentId === 'string'
+      ? body.agentId.trim()
+      : '';
+    if (!raw) return sendJson(res, 400, { error: 'FALLBACK_BODY_INVALID' });
+    const defId = resolveSiteAgentId(raw);
+    if (!defId) return sendJson(res, 404, { error: 'FALLBACK_AGENT_NOT_FOUND' });
+    const st = fallbackStates.get(defId);
+    // Idempotência: marca o episódio CORRENTE como dispensado; repeat do mesmo
+    // episódio (ou sem estado) => 200 no-op SEM novo emit.
+    if (st && st.episodeId && st.dismissedEpisodeId !== st.episodeId) {
+      fallbackSet(defId, { dismissedEpisodeId: st.episodeId });
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+  if (parts.length === 3 && parts[2] === '__test' && process.env[FALLBACK_TEST_ENV]) {
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'método não permitido' });
+    return fallbackTestHook(req, res);
+  }
+  return sendJson(res, 404, { error: 'rota não encontrada' });
+}
+
 // ---- defs do site (validação de agentId + filtro do assinante SSE) ----
 function siteAgentIds() {
   const now = Date.now();
@@ -3010,6 +3860,7 @@ async function runServeRestartLoop() {
         serveRestarts = 0;
         console.log('[chat] serve religado (porta ' + SERVE_PORT + ')');
         ensureChatSse();
+        fallbackResetRuntime(); // AC-27 — episódios failed/blocked limpos; active preservado
         break;
       }
     }
@@ -3043,6 +3894,7 @@ async function settingsOpencodeRestart() {
       serveFails = 0;
       serveRestarts = 0;
       ensureChatSse();
+      fallbackResetRuntime(); // AC-27 — episódios failed/blocked limpos; active preservado
     } else {
       console.warn('[settings] restart manual: serve não respondeu ao probe (stop.code=' + stop.code + ' start.code=' + start.code + (stop.tail ? ' :: ' + stop.tail : '') + (start.tail ? ' :: ' + start.tail : '') + ')');
     }
@@ -3318,7 +4170,7 @@ async function chatHistory(req, res, url) {
 // segue pelos eventos /stream (bridge.js: finish==='length' => truncated, error =>
 // chip de erro) e pelo last_status do history (chatRotateProbe). Best-effort:
 // nunca lança nem bloqueia a resposta.
-function noteModelErrorIn200(ramo, sid, body) {
+function noteModelErrorIn200(ramo, sid, body, ctx) {
   try {
     const info = body && typeof body === 'object' && !Array.isArray(body)
       ? (body.info && typeof body.info === 'object' ? body.info : ('role' in body ? body : null))
@@ -3327,6 +4179,25 @@ function noteModelErrorIn200(ramo, sid, body) {
     if (info.error && typeof info.error === 'object') {
       const name = typeof info.error.name === 'string' && info.error.name ? info.error.name : 'Desconhecido';
       console.warn('[chat] ' + ramo + ': erro de modelo DENTRO de HTTP 200 (sid=' + sid + ', error.name=' + name + ') — §8 portabilidade; conteúdo não logado (AC-23)');
+      // Fast-path (§4 fallback-provedor-cota): dispara o pipeline de episódio
+      // fire-and-forget (NUNCA bloqueia a resposta; o pipeline engole erros e
+      // tem single-flight próprio). ctx preenchido pelo chamador:
+      // {agentId(defId), messageID, text, dbFile, viaMain} — ramo real => DB
+      // principal + httpCall; ramo chat => DB do site + serveHttp local.
+      if (ctx && typeof ctx.agentId === 'string' && ctx.agentId) {
+        fallbackHandleEpisode({
+          agentId: ctx.agentId,
+          sid: sid || null,
+          userMsgId: typeof ctx.messageID === 'string' ? ctx.messageID : null,
+          text: typeof ctx.text === 'string' ? ctx.text : null,
+          assistantMsgId: typeof info.id === 'string' ? info.id : null,
+          errorObj: info.error,
+          observed: info,
+          dbFile: ctx.dbFile || fallbackSiteDbFile(),
+          viaMain: !!ctx.viaMain,
+          mode: 'detect',
+        }).catch(() => { /* pipeline já engole — só defesa */ });
+      }
       return;
     }
     if (info.finish === 'length') {
@@ -3371,8 +4242,13 @@ async function chatMessage(req, res) {
     try {
       // SEM timeout: turno de modelo pode levar minutos. Rejeição do httpCall
       // (URL inválida/não-http, conexão recusada) cai no MESMO 503 (AC-19).
+      // §8 fallback-provedor-cota: override model POR mensagem quando o agente
+      // está `active` (AC-20 config intocada; AC-21 null => body vigente).
+      const msgBody = { messageID, agent: agentId, parts: [{ type: 'text', text }] };
+      const injModel = fallbackInjectionModel(agentId);
+      if (injModel) msgBody.model = injModel;
       rr = await httpCall('POST', OPENCODE_MAIN_SERVE_URL, '/session/' + encodeURIComponent(sid) + '/message', {
-        body: { messageID, agent: agentId, parts: [{ type: 'text', text }] },
+        body: msgBody,
       });
     } catch (err) {
       console.error('[chat-real] POST message falhou:', err.message);
@@ -3383,7 +4259,9 @@ async function chatMessage(req, res) {
       return chatErr(res, 409, 'busy'); // AC-18 — mesma semântica do ramo chat
     }
     if (rr.status !== 200 && rr.status !== 201) return chatUpstreamErr(res, rr);
-    noteModelErrorIn200('ramo-real', sid, rr.body); // §8 portabilidade (200 ≠ sucesso do modelo)
+    noteModelErrorIn200('ramo-real', sid, rr.body, {
+      agentId, messageID, text, dbFile: OPENCODE_MAIN_DB, viaMain: true,
+    }); // §8 portabilidade (200 ≠ sucesso do modelo) + fast-path do fallback (§4)
     return sendJson(res, 200, { sessionId: sid, messageId: messageID }); // mesmo shape do contrato §4
   }
 
@@ -3437,8 +4315,13 @@ async function chatMessage(req, res) {
   let r;
   try {
     // SEM timeout: turno de modelo pode levar minutos.
+    // §8 fallback-provedor-cota: override model POR mensagem quando o agente
+    // está `active` (AC-20 config intocada; AC-21 null => body vigente).
+    const msgBody = { messageID, agent: agentId, parts: [{ type: 'text', text }] };
+    const injModel = fallbackInjectionModel(agentId);
+    if (injModel) msgBody.model = injModel;
     r = await serveHttp('POST', '/session/' + encodeURIComponent(sid) + '/message', {
-      body: { messageID, agent: agentId, parts: [{ type: 'text', text }] },
+      body: msgBody,
     });
   } catch (err) {
     console.error('[chat] POST message falhou:', err.message);
@@ -3449,7 +4332,9 @@ async function chatMessage(req, res) {
     return chatErr(res, 409, 'busy'); // ocupada sem fila nativa (medido: runtime enfileira; 409 é o caso SessionBusyError)
   }
   if (r.status !== 200 && r.status !== 201) return chatUpstreamErr(res, r);
-  noteModelErrorIn200('ramo-chat', sid, r.body); // §8 portabilidade (200 ≠ sucesso do modelo)
+  noteModelErrorIn200('ramo-chat', sid, r.body, {
+    agentId, messageID, text, dbFile: fallbackSiteDbFile(), viaMain: false,
+  }); // §8 portabilidade (200 ≠ sucesso do modelo) + fast-path do fallback (§4)
   return sendJson(res, 200, { sessionId: sid, messageId: messageID });
 }
 
@@ -4221,6 +5106,14 @@ async function handleApi(req, res, url) {
   // serve_down (settings é file-based — funciona com serve :4096 fora).
   if (parts[0] === 'api' && parts[1] === 'settings') return handleSettingsApi(req, res, parts);
 
+  // ---------- rotas /api/fallback (demanda fallback-provedor-cota) ----------
+  // Dispatcher dedicado (parts[1] === 'fallback') — não colide com /api/chat,
+  // /api/model*, /api/settings nem /api/agents/:id. Contrato congelado:
+  // docs/contrato-api.md — seção "Demanda fallback-provedor-cota" (§2 rotas;
+  // §9 hook de teste gateado por env FALLBACK_TEST_HOOK — sem env => 404
+  // indistinguível de rota inexistente).
+  if (parts[0] === 'api' && parts[1] === 'fallback') return handleFallbackApi(req, res, parts);
+
   if (req.method === 'GET' && parts.length === 2) {
     return sendJson(res, 200, [...agents.values()]);
   }
@@ -4275,6 +5168,9 @@ async function handleApi(req, res, url) {
 
     if (req.method === 'DELETE') {
       agents.delete(id);
+      // AC-28 fallback-provedor-cota: morte do card => limpa o episódio de
+      // fallback (+ SSE — o FE re-consulta GET /api/fallback).
+      if (typeof agent.defId === 'string' && agent.defId) fallbackClear(agent.defId);
       saveAgents();
       broadcast('agent:delete', { id });
       return sendJson(res, 200, { ok: true, id });
@@ -4346,6 +5242,9 @@ function syncAutoAgents() {
     for (const a of [...agents.values()]) {
       if (a.auto === true && a.defId && !defIds.has(a.defId)) {
         agents.delete(a.id);
+        // AC-28 fallback-provedor-cota: morte do card automático => limpa o
+        // episódio de fallback (+ SSE; no-op sem estado).
+        fallbackClear(a.defId);
         changed = true;
         broadcast('agent:delete', { id: a.id });
       }
@@ -4465,6 +5364,12 @@ startSystemMetrics();
 const chatHealthTimer = setInterval(chatHealthCycle, SERVE_HEALTH_MS);
 chatHealthTimer.unref();
 chatHealthCycle().catch(() => {});
+// fallback-provedor-cota (§4): scan dual-read dos DOIS DBs opencode a cada
+// FALLBACK_SCAN_MS — mesmo padrão de timer unref dos acima (agentSyncTimer/
+// chatHealthTimer); o server handle mantém o processo vivo. Cursores nascem em
+// Date.now() (boot) — mensagens antigas ao boot NÃO disparam episódio retroativo.
+const fallbackScanTimer = setInterval(fallbackScanTick, FALLBACK_SCAN_MS);
+fallbackScanTimer.unref();
 if (!process.argv.includes('--no-sim') && agents.size === 0) {
   startSimulator();
 }
