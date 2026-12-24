@@ -141,6 +141,29 @@ function el(tag, className, text) {
   return n;
 }
 
+// ---------- ícones (demanda chat-ui-polish — Lucide vendorizado) ----------
+// <i data-lucide="nome"> vira <svg> no paintIcons() via window.lucide.createIcons
+// (monta o SVG com DOM API — NENHUM innerHTML, invariante de sanitização do
+// módulo intacto). Botões de estado duplo (enviar/cancelar/fullscreen) nascem
+// com os DOIS ícones (.ico-main/.ico-alt) e alternam só via CSS — nenhum
+// repaint dinâmico é necessário. Sem lib carregada (defensivo): os <i>
+// permanecem vazios e o aria-label/title do botão segura a acessibilidade.
+function iconEl(name, cls) {
+  const i = document.createElement('i');
+  i.setAttribute('data-lucide', name);
+  if (cls) i.className = cls;
+  return i;
+}
+
+function paintIcons(root) {
+  try {
+    if (window.lucide && typeof window.lucide.createIcons === 'function') {
+      window.lucide.createIcons({ root: root || document, icons: window.lucide.icons });
+    }
+  } catch { /* defensivo: botão segue legível via aria-label/title */ }
+}
+
+
 function uid() {
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -565,8 +588,20 @@ function buildShell(agentIn, optsIn) {
   // step-finish/context.updated
   const badge = el('span', 'chat-badge');
   badge.hidden = true;
+  // Toggle fullscreen (demanda chat-ui-polish): botão-ícone entre badge e ✕.
+  // Dois ícones Lucide nascem juntos e alternam via CSS (.fs no drawer => classe
+  // .on no botão) — sem repaint. aria-pressed espelha o estado; o rótulo
+  // (aria-label/title) troca junto. O estado vive na classe .fs do <aside>
+  // (elemento criado uma vez no app.js): persiste ao fechar/reabrir o drawer
+  // na mesma página e reseta no reload (sem localStorage — só UI).
+  const fsBtn = el('button', 'chat-fs-btn');
+  fsBtn.type = 'button';
+  fsBtn.appendChild(iconEl('maximize-2', 'ico-main'));
+  fsBtn.appendChild(iconEl('minimize-2', 'ico-alt'));
+  fsBtn.addEventListener('click', toggleFullscreen);
   head.appendChild(chip);
   head.appendChild(badge);
+  head.appendChild(fsBtn);
   head.appendChild(closeBtn);
 
   // Sub-linha do header (spec §2.1/§2.4): "<modelo curto> · <título da sessão>"
@@ -592,6 +627,8 @@ function buildShell(agentIn, optsIn) {
   const newBtn = el('button', 'chat-new-btn', TXT_NEW_SESSION);
   newBtn.type = 'button';
   newBtn.setAttribute('aria-label', TXT_NEW_SESSION_ARIA);
+  // ícone Lucide "+" antes do texto (textContent NÃO muda — literal A.1 intacto)
+  newBtn.insertBefore(iconEl('plus', 'chat-btn-ico'), newBtn.firstChild);
   newBtn.addEventListener('click', rotateSession);
   const histSel = el('select', 'chat-hist-select');
   histSel.setAttribute('aria-label', TXT_HIST_ARIA);
@@ -636,6 +673,29 @@ function buildShell(agentIn, optsIn) {
   });
   hydrateErr.appendChild(hydrateRetryBtn);
   body.appendChild(hydrateErr);
+  // Loading de CONTEÚDO (demanda chat-ui-polish): spinner + texto + skeleton de
+  // bolhas, mostrado enquanto hydrate() busca a conversa (a lista fica oculta
+  // nesse intervalo — evita flash da sessão anterior). role=status anuncia uma
+  // vez; oculto por padrão.
+  const loadEl = el('div', 'chat-load');
+  loadEl.hidden = true;
+  loadEl.setAttribute('role', 'status');
+  const loadHead = el('div', 'chat-load-head');
+  loadHead.appendChild(el('span', 'chat-load-spin'));
+  loadHead.appendChild(el('span', 'chat-load-text', 'Carregando conversa…'));
+  loadEl.appendChild(loadHead);
+  const skelRow1 = el('div', 'chat-skel-row');
+  skelRow1.appendChild(el('span', 'chat-skel-bar w70'));
+  skelRow1.appendChild(el('span', 'chat-skel-bar w45'));
+  const skelRow2 = el('div', 'chat-skel-row right');
+  skelRow2.appendChild(el('span', 'chat-skel-bar w60'));
+  const skelRow3 = el('div', 'chat-skel-row');
+  skelRow3.appendChild(el('span', 'chat-skel-bar w90'));
+  skelRow3.appendChild(el('span', 'chat-skel-bar w55'));
+  loadEl.appendChild(skelRow1);
+  loadEl.appendChild(skelRow2);
+  loadEl.appendChild(skelRow3);
+  body.appendChild(loadEl);
   // Feed contínuo (Decisão 1=A): topo = sessões antigas (divisória por
   // sessão), base = mensagens da sessão ativa (input logo abaixo).
   const list = el('div', 'chat-list');
@@ -643,6 +703,21 @@ function buildShell(agentIn, optsIn) {
   const activeWrap = el('div', 'chat-active-feed');
   list.appendChild(oldWrap);
   list.appendChild(activeWrap);
+  // Indicador de AGUARDO (demanda chat-ui-polish): 3 pontos animados + rótulo,
+  // visível enquanto o turno está em curso e o assistente ainda não produziu
+  // conteúdo (última mensagem = do usuário) e sem ask aberto (o card de ask é
+  // o próprio indicador nesse caso). aria-hidden: o chip do header já comunica
+  // o estado a leitores de tela — sem anúncio duplicado.
+  const waitEl = el('div', 'chat-wait');
+  waitEl.hidden = true;
+  waitEl.setAttribute('aria-hidden', 'true');
+  const waitDots = el('span', 'chat-wait-dots');
+  waitDots.appendChild(el('i'));
+  waitDots.appendChild(el('i'));
+  waitDots.appendChild(el('i'));
+  waitEl.appendChild(waitDots);
+  waitEl.appendChild(el('span', 'chat-wait-text', 'aguardando resposta…'));
+  list.appendChild(waitEl);
   body.appendChild(list);
   const emptyEl = el('div', 'drawer-empty', 'Sem mensagens ainda — envie a primeira mensagem para iniciar a conversa.');
   body.appendChild(emptyEl);
@@ -684,14 +759,27 @@ function buildShell(agentIn, optsIn) {
   ta.placeholder = 'Escreva uma mensagem…';
   ta.setAttribute('aria-label', 'Mensagem para o agente');
   ta.disabled = true; // libera após hidratação (ou nunca, se serviço offline)
-  const sendBtn = el('button', 'chat-send-btn', 'Enviar');
+  // Envio/parada só-ícone (demanda chat-ui-polish): Lucide send/square +
+  // loader-circle de carregamento; rótulo acessível via aria-label/title (o
+  // texto visível sai — decisão de UI pedida pelo usuário). disabled e todos
+  // os guards de estado seguem intocados (spec §6.6).
+  const sendBtn = el('button', 'chat-send-btn');
   sendBtn.type = 'button';
   sendBtn.disabled = true;
+  sendBtn.setAttribute('aria-label', 'Enviar mensagem');
+  sendBtn.title = 'Enviar mensagem';
+  sendBtn.appendChild(iconEl('send', 'ico-main'));
+  sendBtn.appendChild(iconEl('loader-circle', 'ico-load'));
   sendBtn.addEventListener('click', sendMessage);
-  const cancelBtn = el('button', 'chat-cancel-btn', 'Cancelar');
+  const cancelBtn = el('button', 'chat-cancel-btn');
   cancelBtn.type = 'button';
   cancelBtn.hidden = true;
   cancelBtn.disabled = true;
+  cancelBtn.setAttribute('aria-label', 'Parar execução');
+  cancelBtn.title = 'Parar execução';
+  cancelBtn.dataset.state = 'idle';
+  cancelBtn.appendChild(iconEl('square', 'ico-main'));
+  cancelBtn.appendChild(iconEl('loader-circle', 'ico-load'));
   cancelBtn.addEventListener('click', cancelSession);
   row.appendChild(ta);
   row.appendChild(sendBtn);
@@ -707,11 +795,11 @@ function buildShell(agentIn, optsIn) {
   live.setAttribute('aria-atomic', 'true');
 
   els = {
-    head, emoji, nameEl, roleEl, chip, chipText, closeBtn,
+    head, emoji, nameEl, roleEl, chip, chipText, closeBtn, fsBtn,
     titleRow, titleModel, titleSep, titleSession,
     badge,
     controls, newBtn, histSel, rotateWarn,
-    bannerSlot, roBar, body, hydrateErr, hydrateErrText, list, oldWrap, activeWrap, emptyEl, newBelow,
+    bannerSlot, roBar, body, hydrateErr, hydrateErrText, loadEl, list, oldWrap, activeWrap, waitEl, emptyEl, newBelow,
     inputArea, realWarn, sendError, sendErrorText,
     resendBtn, ta, sendBtn, cancelBtn, live,
   };
@@ -724,6 +812,8 @@ function buildShell(agentIn, optsIn) {
   drawerEl.appendChild(body);
   drawerEl.appendChild(inputArea);
   drawerEl.appendChild(live);
+
+  paintIcons(drawerEl); // <i data-lucide> -> <svg> (1x por shell; estado via CSS)
 
   body.addEventListener('scroll', onBodyScroll);
   ta.addEventListener('keydown', (e) => {
@@ -740,9 +830,31 @@ function buildShell(agentIn, optsIn) {
   });
 
   syncHeader();
+  syncFsBtn(); // estado do fullscreen herdado do <aside> (shell reconstruído por abertura)
   renderBanner();
   syncControls(); // linha de controles: oculta até loadActive/loadArchive decidirem (R11/R18)
   syncRoBar();    // faixa read-only: oculta fora do modo (roView null após resetState)
+}
+
+// ---------- fullscreen do drawer (demanda chat-ui-polish) ----------
+// Alterna .fs no <aside class="drawer"> (elemento único do app.js): width 100vw
+// via CSS. Só UI — nenhum estado de negócio/contrato é afetado.
+function toggleFullscreen() {
+  if (!drawerEl) return;
+  const on = drawerEl.classList.toggle('fs');
+  syncFsBtn(on);
+}
+
+// Espelha o estado .fs do drawer nos atributos do botão (aria-pressed,
+// aria-label/title) — chamado no build (shell novo) e no toggle.
+function syncFsBtn(on) {
+  if (!els.fsBtn) return;
+  const isOn = typeof on === 'boolean' ? on : !!(drawerEl && drawerEl.classList.contains('fs'));
+  els.fsBtn.classList.toggle('on', isOn);
+  els.fsBtn.setAttribute('aria-pressed', String(isOn));
+  const label = isOn ? 'Reduzir painel' : 'Expandir para tela cheia';
+  els.fsBtn.setAttribute('aria-label', label);
+  els.fsBtn.title = label;
 }
 
 // ---------- header / badge / chip ----------
@@ -824,6 +936,7 @@ function updateBadge() {
 }
 
 function updateChip() {
+  syncWaiting(); // choke point de estado: chip muda => aguardo do feed recalcula
   if (!els.chip) return;
   if (roView) { els.chip.hidden = true; return; } // R17/E5: chip oculto no read-only (guard .drawer-chip[hidden] no CSS)
   els.chip.hidden = false;
@@ -867,6 +980,26 @@ function openAsks() {
   const out = [];
   for (const a of asks.values()) if (a.state === 'open') out.push(a);
   return out;
+}
+
+// ---------- indicador de aguardo no feed (demanda chat-ui-polish) ----------
+// Mostra os 3 pontos + "aguardando resposta…" quando o turno está em curso e o
+// assistente ainda não tem nada no feed (última mensagem = do usuário, ou feed
+// vazio). Esconde quando: ask aberto (o card É o indicador), read-only, fora de
+// turno, ou assim que a 1ª mensagem assistant aparece (ensureMsg chama aqui).
+// Chamado também via updateChip/refreshControls (envio em voo, idle, erros).
+function syncWaiting() {
+  const w = els.waitEl;
+  if (!w) return;
+  let show = false;
+  if (!closed && !roView && hydrated &&
+      (busy || activeRunning || sendInFlight || creatingSession)) {
+    const lastMid = order.length ? order[order.length - 1] : null;
+    const last = lastMid ? msgs.get(lastMid) : null;
+    show = (!last || last.role === 'user') && openAsks().length === 0;
+  }
+  if (w.hidden === !show) return;
+  w.hidden = !show;
 }
 
 // ---------- banners (delegação > serviço offline) ----------
@@ -1018,6 +1151,8 @@ function ensureMsg(mid, roleHint, info) {
   if (info && info.time && info.time.created) {
     m.row.title = hora(info.time.created);
   }
+  // mensagem nova muda o "último do feed" => indicador de aguardo recalcula
+  syncWaiting();
   return m;
 }
 
@@ -1747,6 +1882,7 @@ let sendFailed = false;
 
 function showHydrateError(msg) {
   hydrateFailed = true;
+  setHydrateLoading(false); // erro encerra qualquer skeleton em voo (choke point)
   if (!els.hydrateErr) return;
   if (els.hydrateErrText) els.hydrateErrText.textContent = msg || TXT_HYDRATE_ERR;
   els.hydrateErr.hidden = false;
@@ -1760,6 +1896,16 @@ function hideHydrateError() {
   if (els.hydrateErrText) els.hydrateErrText.textContent = TXT_HYDRATE_ERR;
   // read-only: o vazio é decidido pelo fim da hidratação (syncEmptyState 'ro')
   if (els.emptyEl) els.emptyEl.hidden = roView ? true : msgs.size > 0;
+}
+
+// Loading de CONTEÚDO (demanda chat-ui-polish): skeleton .chat-load visível +
+// lista oculta durante a busca da conversa (evita flash do conteúdo anterior).
+// Ao desligar, o estado vazio é restaurado pelo chamador (syncEmptyState no
+// sucesso; showHydrateError já esconde o vazio no erro).
+function setHydrateLoading(on) {
+  if (els.loadEl) els.loadEl.hidden = !on;
+  if (els.list) els.list.hidden = on;
+  if (on && els.emptyEl) els.emptyEl.hidden = true;
 }
 
 // Estado vazio (.drawer-empty) por modo (contrato §3.6/R20):
@@ -1870,6 +2016,7 @@ async function loadActive() {
     sessTitle = ''; // re-hidratação: sessão sumiu => título volta ao default
     hydrated = true;
     hideHydrateError();
+    setHydrateLoading(false); // sessão sumiu => para qualquer skeleton em voo
     clearMessages();
     syncEmptyState('cold'); // A.8 (literal existente no buildShell) + visível
     refreshControls();
@@ -1900,6 +2047,7 @@ function markUnknownAgent() {
   busy = false;
   retryInfo = null;
   sendBusy409 = false;
+  setHydrateLoading(false); // 400 nunca hidrata — skeleton não pode ficar preso
   clearMessages();
   showHydrateError(TXT_UNKNOWN_AGENT);
   refreshControls();
@@ -2413,7 +2561,9 @@ function clearMessages() {
   if (els.activeWrap) els.activeWrap.textContent = '';
   if (els.list) {
     for (const n of Array.from(els.list.childNodes)) {
-      if (n !== els.oldWrap && n !== els.activeWrap) n.remove();
+      // waitEl (chat-ui-polish) é filho fixo do feed — preservado junto com os
+      // wraps; seu estado é recalculado por syncWaiting() após o reset.
+      if (n !== els.oldWrap && n !== els.activeWrap && n !== els.waitEl) n.remove();
     }
   }
   // read-only: vazio permanece oculto (decidido no fim da hidratação — 'ro')
@@ -2445,6 +2595,7 @@ async function hydrate(sessionId, source) {
   hydrating = true;
   hydrateBuf = [];
   hideHydrateError();
+  setHydrateLoading(true); // skeleton de conteúdo + lista oculta (chat-ui-polish)
   try {
     const url = isRealSrc
       ? '/api/chat/real-history?sessionId=' + encodeURIComponent(sessionId) + '&limit=' + ACTIVE_PAGE
@@ -2457,7 +2608,7 @@ async function hydrate(sessionId, source) {
     }
     const j = await r.json();
     if (closed || gen !== g || seq !== hydrateSeq) return; // staleness/sobreposição
-    if (sid !== sessionId) { hydrating = false; return; }
+    if (sid !== sessionId) { hydrating = false; setHydrateLoading(false); return; }
     clearMessages();
     // Paginação retroativa (AC-11): só o real-history devolve cursor. A
     // primeira chamada é a página mais recente — `nextBefore` aponta pra ela.
@@ -2511,6 +2662,7 @@ async function hydrate(sessionId, source) {
     }
     hydrated = true;
     hydrating = false;
+    setHydrateLoading(false); // conteúdo renderizado => lista de volta + vazio restaurado abaixo
     refreshControls();
     updateChip();
     syncEmptyState(roView ? 'ro' : 'cold');
@@ -2520,6 +2672,7 @@ async function hydrate(sessionId, source) {
     if (closed || gen !== g || seq !== hydrateSeq) return;
     hydrating = false;
     hydrated = false;
+    setHydrateLoading(false); // erro => lista restaurada; showHydrateError esconde o vazio
     const st = (e && e.status) || 0;
     // 404 (R5/B11): sid inexistente na fonte => 1ª tentativa reavalia o active
     // (a sessão pode ter mudado); persistindo => texto específico + retry.
@@ -2604,17 +2757,20 @@ function refreshControls() {
   const ready = hydrated && (!offline || real);
   els.ta.disabled = !ready;
   els.sendBtn.disabled = !ready || sendInFlight || realWriteBlocked;
+  // spinner no envio enquanto o POST está em voo (chat-ui-polish — visual)
+  els.sendBtn.classList.toggle('is-loading', !!sendInFlight);
   // cancel não existe no ramo real (contrato §4 — sem rota equivalente)
   els.cancelBtn.hidden = !busy || real;
   els.cancelBtn.disabled = offline || cancelInFlight;
   els.sendError.hidden = !(sendFailed || cancelFailed);
   // A.10 (AC-14): título do envio bloqueado por offline — só no fluxo chat
   if (!ready && offline && !real) els.sendBtn.title = TXT_OFFLINE_TITLE;
-  else els.sendBtn.title = '';
+  else els.sendBtn.title = 'Enviar mensagem';
   // AC-19: aviso de escrita indisponível em sessão real (visível, explícito)
   if (els.realWarn) els.realWarn.hidden = !realWriteBlocked;
   if (ready && !sendInFlight && !realWriteBlocked) els.ta.focus({ preventScroll: true });
   syncControls(); // busy/estado muda aqui -> linha de controles reavalia botão/histórico (R8/E3/E8)
+  syncWaiting();   // sendInFlight/estado de envio muda aqui -> indicador de aguardo recalcula
 }
 
 // ---------- rotação + read-only (demanda chat-sqlite-historico, contrato §3) ----------
@@ -3002,6 +3158,16 @@ function resendLast() {
 
 // ---------- cancelar (spec §6.7) ----------
 let cancelFailed = false;
+// Estado textual do botão só-ícone (chat-ui-polish): o rótulo visível sai, o
+// estado passa a viver em data-state (spinner via CSS) + aria-label/title —
+// leitores de tela continuam sabendo "Parar execução" vs "Cancelando…".
+function setCancelLabel(cancelling) {
+  if (!els.cancelBtn) return;
+  els.cancelBtn.dataset.state = cancelling ? 'cancelling' : 'idle';
+  const label = cancelling ? 'Cancelando…' : 'Parar execução';
+  els.cancelBtn.setAttribute('aria-label', label);
+  els.cancelBtn.title = label;
+}
 function cancelSession() {
   // roView: botão oculto (defesa em profundidade). Sessão real: não existe
   // rota de cancel no contrato (§4) — botão também fica oculto.
@@ -3009,7 +3175,7 @@ function cancelSession() {
   const g = gen;
   cancelInFlight = true;
   cancelFailed = false;
-  els.cancelBtn.textContent = 'Cancelando…';
+  setCancelLabel(true); // 'Cancelando…' via aria-label/title + data-state (ícone gira)
   els.cancelBtn.disabled = true;
   postJSON('/api/chat/cancel', { sessionId: sid })
     .then(() => {
@@ -3019,7 +3185,7 @@ function cancelSession() {
       if (closed || gen !== g) return;
       cancelInFlight = false;
       cancelFailed = true;
-      els.cancelBtn.textContent = 'Cancelar';
+      setCancelLabel(false);
       els.sendError.hidden = false;
       els.sendErrorText.textContent = 'Falha ao cancelar — tente novamente' + (e && e.message ? ' (' + trunc(e.message, 60) + ')' : '');
       els.resendBtn.hidden = true;
@@ -3030,7 +3196,7 @@ function cancelSession() {
 function afterIdle() {
   cancelInFlight = false;
   cancelFailed = false;
-  els.cancelBtn.textContent = 'Cancelar';
+  setCancelLabel(false);
   els.sendError.hidden = true;
   els.resendBtn.hidden = true;
   busy = false;
@@ -3268,7 +3434,7 @@ function onSessionError(p) {
   busy = false;
   retryInfo = null;
   cancelInFlight = false;
-  if (els.cancelBtn) { els.cancelBtn.textContent = 'Cancelar'; els.cancelBtn.hidden = true; }
+  if (els.cancelBtn) { setCancelLabel(false); els.cancelBtn.hidden = true; }
   // erro associa-se à última mensagem assistant vista
   let lastAsst = null;
   for (const mid of order) {

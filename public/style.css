@@ -269,7 +269,9 @@ canvas#scene:active { cursor: grabbing; }
   right: 0;
   height: 100vh;
   height: 100dvh;
-  width: 400px;
+  /* chat-ui-polish: 400px -> 460px (+15% horizontal — pedido "um pouco mais
+   * largo"); max-width 94vw já segura telas estreitas. */
+  width: 460px;
   max-width: 94vw;
   z-index: 1000;
   display: flex;
@@ -280,12 +282,30 @@ canvas#scene:active { cursor: grabbing; }
   color: var(--text);
   transform: translateX(110%);
   visibility: hidden;
-  transition: transform 0.25s ease, visibility 0s linear 0.25s;
+  transition: transform 0.25s ease, width 0.3s cubic-bezier(0.4, 0, 0.2, 1),
+    max-width 0.3s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 0.25s;
 }
 .drawer.open {
   transform: translateX(0);
   visibility: visible;
-  transition: transform 0.25s ease;
+  transition: transform 0.25s ease, width 0.3s cubic-bezier(0.4, 0, 0.2, 1),
+    max-width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+/* Fullscreen (demanda chat-ui-polish): classe .fs alternada pelo botão
+ * .chat-fs-btn no header; sobrepõe max-width 94vw (100vw reais). */
+.drawer.fs {
+  width: 100vw;
+  max-width: 100vw;
+  border-left: none;
+  box-shadow: none;
+}
+/* Breakpoints (demanda chat-ui-polish): a base já cobre todos via
+ * width:460px + max-width:94vw (mobile 390 → 366px = 94vw; tablet 768 →
+ * 460px; desktop 1280+ → 460px). Media explícita só no mobile, para deixar
+ * a intenção full-bleed documentada — VALOR IGUAL ao cap da base (zero salto
+ * não-monotônico entre 481px e 480px). */
+@media (max-width: 480px) {
+  .drawer { width: 94vw; }
 }
 
 .drawer-head {
@@ -349,6 +369,32 @@ canvas#scene:active { cursor: grabbing; }
   flex-shrink: 0;
 }
 .drawer-close:hover { color: var(--text); }
+
+/* Toggle fullscreen (demanda chat-ui-polish): botão-ícone Lucide entre o
+ * badge e o ✕; aria-pressed/.on espelham o estado .fs do drawer (ícone
+ * maximize-2 ↔ minimize-2 alternam só via CSS — sem repaint). */
+.chat-fs-btn {
+  background: none;
+  border: 1px solid transparent;
+  padding: 5px;
+  border-radius: 8px;
+  line-height: 0;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+.chat-fs-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+.chat-fs-btn:focus-visible { outline: 2px solid var(--done); outline-offset: 1px; }
+.chat-fs-btn.on {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.chat-fs-btn svg { width: 16px; height: 16px; }
+.chat-fs-btn .ico-alt { display: none; }
+.chat-fs-btn.on .ico-main { display: none; }
+.chat-fs-btn.on .ico-alt { display: block; }
 
 .drawer-title {
   padding: 8px 16px;
@@ -487,6 +533,20 @@ canvas#scene:active { cursor: grabbing; }
 .chat-old-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .chat-old-loading,
 .chat-old-empty { font-size: 12px; color: rgba(255, 255, 255, 0.55); padding: 2px 0; }
+/* Loading de segmento antigo (chat-ui-polish): spinner via ::before — o texto
+ * literal TXT_OLD_LOADING ("Carregando.") permanece intocado no DOM. */
+.chat-old-loading::before {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 6px;
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  border-top-color: rgba(255, 255, 255, 0.75);
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: chat-spin 0.8s linear infinite;
+}
 .chat-old-error {
   display: flex;
   align-items: center;
@@ -855,24 +915,47 @@ canvas#scene:active { cursor: grabbing; }
 }
 .chat-textarea:focus { outline: none; border-color: rgba(255, 255, 255, 0.4); }
 .chat-textarea:disabled { opacity: 0.55; }
-/* P-B (melhorias-ux-chat lote 1) — decisão de UI: o botão passa a compartir a
- * família tipográfica do composer (font-size 13px = mesmo tamanho de texto do
- * .chat-textarea) e o token de altura já existente no repo (min-height 38px =
- * min-height do textarea), com padding 9px 16px (mesma linguagem de padding do
- * campo: 8px vertical). Resultado: caixa do botão ~38px legível ao lado da
- * caixa de texto, sem peso excessivo. SOMENTE visual: cores (--working/--error),
- * border-radius, font-weight, white-space e a semântica de disabled (R11/QC-24)
- * ficam intocadas. */
+/* Envio/parada SÓ-ÍCONE (demanda chat-ui-polish — pedido do usuário:
+ * "simplificar o botão enviar e parar — pode ser apenas ícones"). Caixa
+ * quadrada 38px = altura do composer (token já existente no repo); rótulo
+ * acessível vive em aria-label/title (chat.js), o texto visível sai.
+ * SOMENTE visual: cores (--working/--error), border-radius e a semântica de
+ * disabled (R11/QC-24) ficam intocadas; estados de carregamento trocam o
+ * ícone principal pelo loader-circle via CSS (nenhum repaint em JS). */
 .chat-send-btn, .chat-cancel-btn {
-  font-size: 13px;
-  font-weight: 700;
-  padding: 9px 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  min-width: 38px;
+  height: 38px;
   min-height: 38px;
+  padding: 0;
   border-radius: 10px;
   cursor: pointer;
   border: 1px solid;
-  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 0.15s ease, filter 0.15s ease, background 0.15s ease,
+    border-color 0.15s ease;
 }
+.chat-send-btn svg, .chat-cancel-btn svg { width: 17px; height: 17px; }
+.chat-send-btn .ico-load, .chat-cancel-btn .ico-load { display: none; }
+.chat-send-btn.is-loading .ico-main,
+.chat-cancel-btn[data-state="cancelling"] .ico-main { display: none; }
+.chat-send-btn.is-loading .ico-load,
+.chat-cancel-btn[data-state="cancelling"] .ico-load {
+  display: block;
+  animation: chat-spin 0.8s linear infinite;
+}
+.chat-send-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.chat-cancel-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 70%, transparent);
+}
+.chat-send-btn:active:not(:disabled),
+.chat-cancel-btn:active:not(:disabled) { transform: scale(0.93); }
+.chat-send-btn:focus-visible,
+.chat-cancel-btn:focus-visible { outline: 2px solid var(--done); outline-offset: 2px; }
 .chat-send-btn {
   color: #17122b;
   background: var(--working);
@@ -911,10 +994,112 @@ canvas#scene:active { cursor: grabbing; }
   white-space: nowrap;
 }
 
-/* responsividade fina: em telas estreitas os botões do input ocupam a linha */
+/* ---------- estados de loading / aguardo (demanda chat-ui-polish) ----------
+ * Três níveis: (1) .chat-load = skeleton de CONTEÚDO durante hydrate();
+ * (2) .chat-wait = aguardo do TURNO no fim do feed (dots animados);
+ * (3) ::before em .chat-old-loading = segmento antigo em voo (regra acima).
+ * Autorais com par [hidden]{display:none} — precedente .chat-hydrate-error
+ * (author display:flex venceria o [hidden] da UA). */
+.chat-load {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 6px 0 4px;
+}
+.chat-load[hidden] { display: none; }
+.chat-load-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.chat-load-spin {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.18);
+  border-top-color: var(--done);
+  animation: chat-spin 0.8s linear infinite;
+}
+.chat-skel-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 82%;
+}
+.chat-skel-row.right { align-self: flex-end; align-items: flex-end; }
+.chat-skel-bar {
+  height: 10px;
+  border-radius: 6px;
+  background: linear-gradient(90deg,
+    rgba(255, 255, 255, 0.05) 25%,
+    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.05) 75%);
+  background-size: 200% 100%;
+  animation: chat-shimmer 1.4s ease-in-out infinite;
+}
+.chat-skel-bar.w45 { width: 45%; }
+.chat-skel-bar.w55 { width: 55%; }
+.chat-skel-bar.w60 { width: 60%; }
+.chat-skel-bar.w70 { width: 70%; }
+.chat-skel-bar.w90 { width: 90%; }
+.chat-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 2px 0;
+}
+.chat-wait[hidden] { display: none; }
+.chat-wait-dots { display: inline-flex; align-items: center; gap: 4px; }
+.chat-wait-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--thinking);
+  animation: chat-bounce 1.1s ease-in-out infinite;
+}
+.chat-wait-dots i:nth-child(2) { animation-delay: 0.15s; }
+.chat-wait-dots i:nth-child(3) { animation-delay: 0.3s; }
+
+/* keyframes locais (chat-ui-polish) — nomes namespaced p/ não colidir com
+ * blink/hud-pulse existentes */
+@keyframes chat-spin { to { transform: rotate(360deg); } }
+@keyframes chat-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+@keyframes chat-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+/* acessibilidade básica: respeita movimento reduzido (novo + chips já
+ * existentes do chat que também animam) */
+@media (prefers-reduced-motion: reduce) {
+  .chat-load-spin,
+  .chat-skel-bar,
+  .chat-wait-dots i,
+  .chat-old-loading::before,
+  .chat-send-btn.is-loading .ico-load,
+  .chat-cancel-btn[data-state="cancelling"] .ico-load,
+  .drawer-chip .dot {
+    animation: none;
+  }
+  .drawer { transition-duration: 0.01ms; }
+}
+
+/* responsividade fina: em telas estreitas os botões do input crescem para
+ * alvo de toque (44px) continuando quadrados — o textarea segue flex:1 na
+ * mesma linha (botões-ícone cabem mesmo a 360px) */
 @media (max-width: 480px) {
   .chat-input-row { flex-wrap: wrap; }
-  .chat-send-btn, .chat-cancel-btn { flex: 1; }
+  .chat-send-btn, .chat-cancel-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    flex: 0 0 auto;
+  }
   .chat-msg-user { max-width: 94%; }
 }
 
@@ -943,7 +1128,15 @@ canvas#scene:active { cursor: grabbing; }
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.18);
   flex-shrink: 0;
+  /* chat-ui-polish: ícone Lucide "+" antes do texto (literal A.1 intacto) */
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
+.chat-new-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); }
+.chat-new-btn:focus-visible { outline: 2px solid var(--done); outline-offset: 1px; }
+.chat-new-btn .chat-btn-ico { width: 13px; height: 13px; }
 .chat-new-btn:disabled { opacity: 0.5; cursor: default; }
 /* Seletor: mesmo padrão visual dos selects do repo, com largura fluida —
  * opções longas "<resumo> · dd/mm hh:mm · <status>" (A.3) encolhem sem
@@ -1015,7 +1208,14 @@ canvas#scene:active { cursor: grabbing; }
 .chat-robar[hidden],
 .chat-rotate-warn[hidden],
 .drawer-chip[hidden],
-.chat-input-area[hidden] { display: none; }
+.chat-input-area[hidden],
+/* chat-ui-polish: botões agora têm display:inline-flex autoral — sem esta
+ * guarda o [hidden] da UA seria vencido e "Nova sessão"/"Parar" apareciam;
+ * idem .chat-list (display:flex), ocultado durante a hidratação. */
+.chat-send-btn[hidden],
+.chat-cancel-btn[hidden],
+.chat-new-btn[hidden],
+.chat-list[hidden] { display: none; }
 
 /* ---------- HUD de consumo do PC ---------- */
 /* Terceira linha do header .hud: chips + botão de expansão + gráfico (colapsável). */
