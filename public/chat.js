@@ -38,6 +38,11 @@ let retryInfo = null;       // {attempt, message} — session.status retry (§6.
 let sendInFlight = false;   // POST em voo até ACEITE (admitted/prompted ou 200)
 let pendingSends = new Map(); // messageID → texto aguardando aceite do runtime
 let lastSend = null;        // {messageID, text} — base do Reenviar (AC-24)
+// R2 (melhorias-ux-chat lote 1): o usuário digitou algo (evento `input`) desde a
+// limpeza/restauração programática mais recente do campo? Atribuição via JS NÃO
+// dispara `input` — flag só reflete digitação real. Base do ACEITE não destruir
+// rascunho novo (QC-7); resetada em toda atribuição programática.
+let taTypedSinceClear = false;
 let queuedMids = new Set(); // selo "Na fila" por messageID (AC-21)
 let seenEvts = new Set();   // dedupe por id de evento (contrato §3/D4)
 let ctxPct = null;          // % de contexto (parser defensivo — desvio registrado)
@@ -728,6 +733,8 @@ function buildShell(agentIn, optsIn) {
     }
   });
   ta.addEventListener('input', () => {
+    // R2: digitação real do usuário (atribuição programática não dispara input)
+    taTypedSinceClear = true;
     ta.style.height = 'auto';
     ta.style.height = Math.min(160, ta.scrollHeight) + 'px';
   });
@@ -1146,15 +1153,21 @@ function createPartEl(m, part) {
 }
 
 // --- raciocínio: toggle "+ Thought: <n>s" / "+ Pensando… <n>s", corpo mono ---
+// P-C (melhorias-ux-chat lote 1, R17): o toggle fica EMBAIXO do corpo — com o
+// streaming crescendo o conteúdo, o controle de colapsar continua operável com
+// UM clique sem precisar voltar ao topo do bloco (pedido explícito do usuário).
+// Visível também com o corpo colapsado (único controle nesse estado).
 function createReasoningEl(m, part) {
   const key = m.mid + '|' + part.id;
   const block = el('div', 'chat-reasoning');
   const btn = el('button', 'chat-reasoning-toggle drawer-toggle');
   btn.type = 'button';
-  const bodyEl = el('div', 'drawer-think');
-  bodyEl.hidden = true;
+  btn.setAttribute('aria-expanded', 'false'); // R18/QC-23: reflete `hidden` do corpo
+  const bodyEl = el('div', 'drawer-think chat-reasoning-body');
+  bodyEl.hidden = true; // R13: default colapsado (durante o streaming e após a conclusão)
   btn.addEventListener('click', () => {
     bodyEl.hidden = !bodyEl.hidden;
+    btn.setAttribute('aria-expanded', String(!bodyEl.hidden));
     if (bodyEl.hidden) openParts.delete(key); else openParts.add(key);
   });
   let latest = part;
@@ -1168,16 +1181,20 @@ function createReasoningEl(m, part) {
       const label = end ? '+ Thought: ' + secs + 's' : '+ Pensando… ' + secs + 's';
       btn.textContent = label;
       btn.title = label;
+      // R15: colapsar ESCONDE, nunca descarta — o texto continua sendo
+      // atualizado em background com o corpo oculto; reexpandir mostra o
+      // conteúdo completo e atual.
       bodyEl.textContent = typeof p.text === 'string' ? p.text : '';
       // estado expandido/recolhido persiste por mensagem entre re-renders (§3.2)
       bodyEl.hidden = !openParts.has(key);
+      btn.setAttribute('aria-expanded', String(!bodyEl.hidden)); // R18/QC-23
       if (end) reasoningLive.delete(key);
       else reasoningLive.set(key, () => { const cur = m.parts.find((x) => x.id === part.id); if (cur) entry.render(cur); });
       ensureThinkTimer();
     },
   };
-  block.appendChild(btn);
-  block.appendChild(bodyEl);
+  block.appendChild(bodyEl); // corpo primeiro…
+  block.appendChild(btn);    // …toggle DEBAIXO do corpo (P-C/R17)
   return entry;
 }
 
@@ -2255,11 +2272,13 @@ function staticPartEl(part, key) {
       const block = el('div', 'chat-reasoning');
       const btn = el('button', 'chat-reasoning-toggle drawer-toggle');
       btn.type = 'button';
-      const bodyEl = el('div', 'drawer-think');
+      const bodyEl = el('div', 'drawer-think chat-reasoning-body');
       const ck = key + '|' + part.id;
       bodyEl.hidden = !openParts.has(ck);
+      btn.setAttribute('aria-expanded', String(!bodyEl.hidden)); // R18/QC-23
       btn.addEventListener('click', () => {
         bodyEl.hidden = !bodyEl.hidden;
+        btn.setAttribute('aria-expanded', String(!bodyEl.hidden));
         if (bodyEl.hidden) openParts.delete(ck); else openParts.add(ck);
       });
       const start = part.time && part.time.start;
@@ -2270,8 +2289,8 @@ function staticPartEl(part, key) {
       btn.textContent = label;
       btn.title = label;
       bodyEl.textContent = typeof part.text === 'string' ? part.text : '';
-      block.appendChild(btn);
-      block.appendChild(bodyEl);
+      block.appendChild(bodyEl); // corpo primeiro…
+      block.appendChild(btn);    // …toggle DEBAIXO do corpo (P-C/R17 — mesmo padrão do render AO VIVO)
       return block;
     }
     case 'tool': {
@@ -2787,24 +2806,41 @@ function syncRoBar() {
   els.roBar.appendChild(btn);
 }
 
-// ---------- envio (spec §6.6/AC-04/AC-24) ----------
+// ---------- envio (spec §6.6/AC-04/AC-24 + melhorias-ux-chat lote 1 R1-R7) ----------
 // messageID do cliente (D4): aceito = POST 200 OU prompt.admitted/prompted do
-// mesmo messageID (o primeiro que chegar). Textarea só limpa no ACEITE.
+// mesmo messageID (o primeiro que chegar). Com a LIMPEZA OTIMISTA (R1) o campo
+// limpa no instante do envio (mesmo instante da bolha otimista) — o POST não tem
+// timeout e o turno pode levar minutos, então esperar o ACEITE deixava o texto
+// enviado no campo por todo o turno (causa-raiz de P-A). Em falha, o texto volta
+// ao campo SOMENTE se ele estiver vazio (R3 — colisão com rascunho novo é
+// impossível); "Reenviar" reenvia a mensagem SEM tocar no campo (R6/D1).
 function sendMessage() {
   // roView: conversa arquivada é estática (R5). realWriteBlocked: escrita em
   // sessão real indisponível (AC-19 — aviso visível no input, campo não morto).
+  // activeReadOnly (sessão subagente "filha"): acompanhamento somente-leitura —
+  // área de input oculta; envio impossível (E6 — limpeza otimista nunca dispara).
   if (closed || !agentId || !hydrated || roView || activeReadOnly || realWriteBlocked) return;
   // D5/AC-14: serve `:4096` down NÃO bloqueia o envio na sessão real — o
   // offline (A.10) vale só para o fluxo do chat do site.
   if (serveDown && activeSource !== 'real') return;
   const text = (els.ta.value || '').trim();
-  if (!text) return;
-  const g = gen;
+  if (!text) return; // R8/E1: vazio ou só whitespace = no-op (campo intocado)
+  // R9/E15: texto idêntico ao último envio com POST ainda em voo = ignorado
+  // silenciosamente (guard ANTES da limpeza — o campo permanece com o texto).
   // Reenviar reutiliza o messageID quando o texto NÃO mudou (AC-24 — sem
-  // duplicação no runtime); texto editado => messageID novo.
+  // duplicação no runtime); texto editado => messageID novo (R7/E14).
   const reuse = sendFailed && lastSend && lastSend.text === text;
   if (!reuse && pendingSends.size && lastSend && lastSend.text === text) return;
   const mid = reuse ? lastSend.messageID : uid();
+  doSend(text, mid, { clearField: true });
+}
+
+// Núcleo de envio compartilhado (manual e Reenviar). `opts.clearField`: R1 —
+// limpeza otimista no instante do envio SOMENTE no caminho manual; Reenviar
+// (R6/D1) NUNCA toca no campo (nem aqui, nem no sucesso, nem na falha).
+function doSend(text, mid, opts) {
+  const o = opts || {};
+  const g = gen;
   pendingSends.set(mid, text);
   sendInFlight = true;
   sendFailed = false;
@@ -2812,7 +2848,11 @@ function sendMessage() {
   lastSend = { messageID: mid, text };
   hideSendError();
   if (!sid) creatingSession = true;
-  // mensagem otimista (some se o POST falhar — texto volta pro campo)
+  // R1: limpeza OTIMISTA no instante do envio (mesmo instante da bolha
+  // otimista) — não se espera o ACEITE do POST. A flag de digitação (R2) é
+  // resetada: a atribuição programática NÃO conta como digitação do usuário.
+  if (o.clearField) clearTaInput();
+  // mensagem otimista (some se o POST falhar)
   const m = ensureMsg(mid, 'user', { role: 'user', time: { created: Date.now() } });
   if (m) {
     upsertPart(mid, { id: mid + '|opt', type: 'text', text, messageID: mid });
@@ -2845,16 +2885,25 @@ function sendMessage() {
       pendingSends.delete(mid);
       sendInFlight = pendingSends.size > 0;
       sendFailed = true;
-      // desfaz a otimista: a mensagem permanece no campo (spec §6.6)
+      // desfaz a otimista (vigente): conteúdo de assistente já streamado
+      // permanece (é mensagem real da sessão — E3)
       const m = msgs.get(mid);
       if (m && m.row && m.row.parentNode) m.row.remove();
       msgs.delete(mid);
       const i = order.indexOf(mid);
       if (i >= 0) order.splice(i, 1);
+      // R3: restauração segura — o texto enviado volta ao campo SOMENTE se ele
+      // estiver vazio no instante da falha; texto mais novo do usuário vence
+      // (nunca sobrescrever). Vale também com a área de input oculta (E6 — o
+      // texto reaparece quando a área voltar a ficar visível). No caminho
+      // Reenviar o campo nunca foi limpo: restauração só se ele esvaziou.
+      const restored = restoreTaIfEmpty(text);
       const msg = (e && e.message) || 'falha ao enviar';
       // AC-19: escrita em sessão real indisponível => aviso EXPLÍCITO no input
       // (nunca silencioso, nunca "offline"); o campo continua visível/editável
       // e o envio fica bloqueado até "Tentar novamente" (ou reabrir o drawer).
+      // Sem Reenviar (sendFailed=false) — o caminho de recuperação é o retry e
+      // o texto estará restaurado no campo (R4/E11).
       if (e && e.status === 503 && /escrita_em_sessao_real_indisponivel/.test(msg)) {
         realWriteBlocked = true;
         sendFailed = false;
@@ -2863,17 +2912,42 @@ function sendMessage() {
         // AC-18/B13: 409 => aviso A.4 existente na linha de controles
         sendBusy409 = true;
         if (activeSource === 'real') { activeRunning = true; updateChip(); nudgeRealPoll(2000); }
-        showSendError(TXT_BUSY_WARN);
+        showSendError(TXT_BUSY_WARN, restored); // R4: + restauração R3
       } else {
-        // o campo NUNCA foi limpo durante o envio: o texto preservado já está lá
-        showSendError(msg);
+        showSendError(msg, restored);
       }
       refreshControls();
     });
 }
 
+// R1/R2:limpeza programática do campo (otimista no envio e no ACEITE protetivo).
+// Atribuição via JS NÃO dispara o evento `input` — a flag de digitação é
+// resetada aqui explicitamente (a flag só reflete input real do usuário).
+function clearTaInput() {
+  if (!els.ta) return;
+  els.ta.value = '';
+  els.ta.style.height = 'auto';
+  taTypedSinceClear = false;
+}
+
+// R3: restaura `text` no campo SOMENTE se ele estiver vazio (colisão com
+// rascunho novo é impossível — o texto mais novo vence). Retorna true quando a
+// restauração de fato ocorreu (base da cópia honesta de showSendError).
+function restoreTaIfEmpty(text) {
+  if (!els.ta) return false;
+  if ((els.ta.value || '').trim() !== '') return false;
+  els.ta.value = text;
+  els.ta.style.height = 'auto';
+  taTypedSinceClear = false;
+  return true;
+}
+
 function ackMessage(mid) {
-  // aceite: limpa o campo SOMENTE se o texto não mudou desde o envio
+  // R2: ACEITE nunca destrói rascunho novo — limpa o campo SOMENTE se X é o
+  // último envio E o campo ainda contém exatamente o texto enviado E o usuário
+  // NÃO digitou nada desde a limpeza otimista do R1 (flag via evento `input`;
+  // atribuição programática não conta). Caso contrário (campo vazio — já limpo
+  // pela otimista — ou com texto diferente/editado): campo intocado.
   if (!pendingSends.has(mid)) return;
   const sentText = pendingSends.get(mid);
   pendingSends.delete(mid);
@@ -2881,19 +2955,25 @@ function ackMessage(mid) {
   if (closed) return;
   const isLast = lastSend && lastSend.messageID === mid;
   if (isLast) {
-    if (els.ta.value.trim() === sentText) {
-      els.ta.value = '';
-      els.ta.style.height = 'auto';
-    }
+    if (!taTypedSinceClear && (els.ta.value || '').trim() === sentText) clearTaInput();
     sendFailed = false;
     hideSendError();
   }
   refreshControls();
 }
 
-function showSendError(msg) {
+// Linha de erro de envio + Reenviar (sempre disponível quando há falha com
+// sendFailed). R3: a copy "preservada no campo" só aparece quando a restauração
+// de fato ocorreu; caso contrário a linha não pode afirmar preservação — e não
+// faz NENHUMA afirmação sobre o estado do campo (invariante "nada de falso":
+// ex. reenvio falhando de novo com o texto ainda no campo por restauração
+// anterior). A copy neutra orienta para o Reenviar, que sempre funciona.
+function showSendError(msg, restored) {
   els.sendError.hidden = false;
-  els.sendErrorText.textContent = 'Falha ao enviar — sua mensagem foi preservada no campo.' + (msg ? ' (' + trunc(msg, 80) + ')' : '');
+  const base = restored
+    ? 'Falha ao enviar — sua mensagem foi preservada no campo.'
+    : 'Falha ao enviar — sua mensagem não foi restaurada no campo; use Reenviar para reenviá-la.';
+  els.sendErrorText.textContent = base + (msg ? ' (' + trunc(msg, 80) + ')' : '');
   els.resendBtn.hidden = false;
 }
 
@@ -2903,11 +2983,21 @@ function hideSendError() {
   els.sendErrorText.textContent = '';
 }
 
+// R6/D1: "Reenviar" reenvia AQUELA mensagem — lastSend.text com o MESMO
+// messageID (AC-24) — INDEPENDENTEMENTE do conteúdo atual do campo e SEM
+// tocá-lo em nenhum instante (antes, no sucesso ou na falha). E4: mesmo mid já
+// em voo => ignorado (sem POST duplicado); E5: clique defensivo em estado
+// obsoleto reenvia (runtime deduplica) e não altera o campo.
 function resendLast() {
   if (!lastSend) return;
-  // o campo já contém o texto preservado; reenvia com o mesmo messageID
-  els.ta.value = lastSend.text;
-  sendMessage();
+  // guards vigentes de envio (defesa em profundidade — o botão some nestes
+  // modos, cf. refreshControls; E5: clique defensivo não altera o campo)
+  if (closed || !agentId || !hydrated || roView || activeReadOnly || realWriteBlocked) return;
+  if (serveDown && activeSource !== 'real') return;
+  const mid = lastSend.messageID;
+  const text = lastSend.text;
+  if (pendingSends.has(mid)) return; // E4: reenvio já em voo — sem duplicação
+  doSend(text, mid, { clearField: false });
 }
 
 // ---------- cancelar (spec §6.7) ----------
@@ -3366,6 +3456,7 @@ function resetState() {
   sendFailed = false;
   cancelInFlight = false;
   cancelFailed = false;
+  taTypedSinceClear = false; // R16: estado novo a cada abertura/troca de agente
   ctxPct = null;
   lastTokens = null;
   followEnd = true;
