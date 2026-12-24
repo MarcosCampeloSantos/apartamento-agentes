@@ -51,6 +51,17 @@
     }
   },
   "model": "basalt/qwen4",
+  "permission": {
+    "external_directory": {
+      "*": "ask",
+      "C:\\Users\\marco\\Documents\\Projetos\\**": "allow",
+      "C:\\IAs\\**": "allow",
+      "E:\\Obsidian\\**": "allow",
+      "C:\\Users\\marco\\AppData\\Local\\Temp\\opencode\\**": "allow",
+      "**\\.env": "deny",
+      "**\\.env.*": "deny"
+    }
+  },
   "agent": {
     "tech-lead": {
       "model": "google/gemini-helium"
