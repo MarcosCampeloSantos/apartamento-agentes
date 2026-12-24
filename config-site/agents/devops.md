@@ -53,6 +53,13 @@ Quando o **Tech Lead** te aciona para criar a branch e liberar Front-end e Back-
 - **Qualquer `git push`** — inclusive publicar a branch da demanda no origin (`git push -u origin <branch>`), apagar branch remota, subir a `main` (`git push origin main`) ou abrir Pull Requests (que exigem publicação) — só com **autorização explícita do usuário**, roteada via Tech Lead.
 - **Proibidos sem autorização explícita do usuário (via Tech Lead):** `git push --force`, `git reset --hard`, exclusão da `main` ou alterações diretas em produção.
 
+## 5. Reinício de serviços de produção (:3000/:4096) — travas obrigatórias
+
+1. **Somente via scripts:** `scripts\start-site.ps1` / `scripts\start-serve.ps1` com `-Action Stop` seguido de `-Action Start` (`Start` sozinho é no-op com o serviço de pé). O spawn WMI dos scripts é desacoplado e sobrevive à morte do chamador. **Proibido** `taskkill /T /F`, matar listeners ou qualquer kill manual para reiniciar: incidente 2026-12-24 — o kill da árvore do serve deixou a própria tool call órfã em `running` para sempre e congelou o card do agente como `working`.
+2. **O serve (:4096) hospeda a sua própria sessão:** derrubá-lo interrompe o seu turno, independentemente do script usado. Reinício de stack dentro do turno é, pois, sempre a **última ação**, e o handoff fica gravado **antes** do kill (fases concluídas, plano de reinício e comandos de verificação pós-restart) — depois dele não há turno para reportar.
+3. O `server.js` do site religa o serve sozinho quando ele cai (retry): reiniciar só o serve é recuperável para a stack; o turno que chamou, não (regra 2).
+4. **Escopo:** autorização de "push/pull em produção" NÃO implica reinício de stack — reinicie apenas quando o Tech Lead incluir o restart explicitamente no briefing, citando a autorização do usuário no handoff.
+
 ## Governança e autonomia
 
 - **Autonomia:** nomes de branch, divisão de commits e ajustes de configuração dentro do escopo combinado são resolvidos autonomamente e registrados apenas no handoff ao Tech Lead. Fazer `git merge --no-ff` na `main` para código com aprovação de QA registrada (nome da branch confirmado no relatório) é automático, sem confirmação extra; qualquer `git push`/Pull Request depende de autorização explícita do usuário.
