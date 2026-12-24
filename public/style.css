@@ -833,7 +833,12 @@ canvas#scene:active { cursor: grabbing; }
   cursor: pointer;
   white-space: nowrap;
 }
-.chat-input-row { display: flex; gap: 8px; align-items: flex-end; }
+/* P-B (melhorias-ux-chat lote 1): centralização vertical — com o textarea em
+ * rows=2 (~56px) o botão ancorado no fim (flex-end) parecia um chip perdido no
+ * canto da caixa; center mantém o bloco de ações proporcional ao composer tanto
+ * em repouso quanto expandido (o textarea cresce até 160px e os botões
+ * acompanham centralizados). Em ≤480px o wrap já existente continua valendo. */
+.chat-input-row { display: flex; gap: 8px; align-items: center; }
 .chat-textarea {
   flex: 1;
   resize: none;
@@ -850,10 +855,19 @@ canvas#scene:active { cursor: grabbing; }
 }
 .chat-textarea:focus { outline: none; border-color: rgba(255, 255, 255, 0.4); }
 .chat-textarea:disabled { opacity: 0.55; }
+/* P-B (melhorias-ux-chat lote 1) — decisão de UI: o botão passa a compartir a
+ * família tipográfica do composer (font-size 13px = mesmo tamanho de texto do
+ * .chat-textarea) e o token de altura já existente no repo (min-height 38px =
+ * min-height do textarea), com padding 9px 16px (mesma linguagem de padding do
+ * campo: 8px vertical). Resultado: caixa do botão ~38px legível ao lado da
+ * caixa de texto, sem peso excessivo. SOMENTE visual: cores (--working/--error),
+ * border-radius, font-weight, white-space e a semântica de disabled (R11/QC-24)
+ * ficam intocadas. */
 .chat-send-btn, .chat-cancel-btn {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
-  padding: 8px 14px;
+  padding: 9px 16px;
+  min-height: 38px;
   border-radius: 10px;
   cursor: pointer;
   border: 1px solid;
