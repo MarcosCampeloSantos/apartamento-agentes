@@ -2585,6 +2585,13 @@ async function handleSettingsApi(req, res, parts) {
 // nunca são logados nem ecoados em resposta — em erro de upstream registra-se
 // apenas status/_tag estrutural.
 const SERVE_PORT = Number(process.env.OPENCODE_SITE_PORT) || 4096;
+// Guard anti-respingo dev->prod (2026-12-24): instância com PORT != 3000 NUNCA
+// pode gerenciar o serve da produção (4096) — default ausente de OPENCODE_SITE_PORT
+// cairia nele e spawnServeScript/health-restart derrubaria o serve da prod.
+if (PORT !== 3000 && SERVE_PORT === 4096) {
+  console.error('[serve-guard] PORT!=3000 com OPENCODE_SITE_PORT ausente/4096 — recusando gerenciar o serve da produção. Set OPENCODE_SITE_PORT.');
+  process.exit(1);
+}
 const SERVE_HOST = '127.0.0.1';
 const SERVE_HEALTH_MS = 15000; // ciclo de health-check (§1: ~15 s)
 const SERVE_DOWN_AFTER = 3; // falhas consecutivas => estado serveDown (§1)
@@ -2935,6 +2942,12 @@ function sleep(ms) {
 // passa ['-Action','Stop'] para o shutdown escopado antes do Start padrão.
 function spawnServeScript(extraArgs = []) {
   return new Promise((resolve) => {
+    // Guard anti-respingo: instância dev não pode spawnar/restartar o serve da prod.
+    if (PORT !== 3000 && SERVE_PORT === 4096) {
+      console.error('[serve-guard] spawnServeScript recusado: PORT!=3000 e SERVE_PORT=4096 (produção).');
+      resolve({ code: -1, tail: 'spawnServeScript recusado: SERVE_PORT=4096 em instância não-prod' });
+      return;
+    }
     const script = path.join(ROOT, 'scripts', 'start-serve.ps1');
     let cp;
     try {

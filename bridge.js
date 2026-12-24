@@ -12,6 +12,16 @@ const { scanDefs, nameFor } = require('./agent-defs');
 // (comportamento atual idêntico; precedentes de env da casa: BRIDGE_IDLE_SECONDS,
 // SERVE_SITE_DIR — tabela de envs docs/contrato-api.md:665-668).
 const API = process.env.BRIDGE_SITE_API || 'http://localhost:3000';
+// Guard anti-respingo dev->prod (2026-12-24): API default :3000 só é segura
+// rodando do repo de produção. Fora dele (dev/QA/cópia de harness) sem
+// BRIDGE_SITE_API explícito => aborta em vez de PATCH nos cards da prod.
+if (API === 'http://localhost:3000') {
+  const repoDir = __dirname.replace(/\\/g, '/');
+  if (!repoDir.endsWith('/apartamento-agentes')) {
+    console.error('[bridge-guard] API :3000 fora do repo de produção (' + __dirname + ') — abortando. Set BRIDGE_SITE_API.');
+    process.exit(1);
+  }
+}
 // DB principal (instancia TUI do usuario): resolvido por OPENCODE_MAIN_DB ou,
 // no default, pelo diretorio global do opencode no home do usuario
 // (~/.local/share/opencode/opencode.db) — MESMA env e MESMO default do
