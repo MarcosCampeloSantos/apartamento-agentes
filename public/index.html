@@ -104,6 +104,12 @@
        18.4.4; precedente de vendorização local: Three.js via importmap; zero
        CDN/rede). O renderer do chat é sanitizado por construção (sem innerHTML). -->
   <script src="vendor/marked/marked.umd.js"></script>
+  <!-- Ícones vendorizados (demanda `chat-ui-polish`): Lucide UMD LOCAL
+       (public/vendor/lucide/lucide.min.js + LICENSE, precedente zero CDN do
+       marked/Three.js). Script CLÁSSICO antes do módulo app.js — window.lucide
+       fica disponível para chat.js. createIcons monta os SVGs via DOM API
+       (zero innerHTML — invariante de sanitização do módulo intacto). -->
+  <script src="vendor/lucide/lucide.min.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>
