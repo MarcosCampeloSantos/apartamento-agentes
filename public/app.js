@@ -406,6 +406,9 @@ function openDrawer(agent) {
     horaLocal,
     onClose: closeDrawer,
   });
+  // Banner de fallback (§6.2): empurra o estado vigente do agente recém-aberto
+  // (o chat ignora se não for o dele) — F5 com drawer aberto reexibe certo.
+  pushFallbackToDrawer();
   drawer.classList.add('open');
   drawer.setAttribute('aria-hidden', 'false');
   const closeBtn = drawer.querySelector('.drawer-close');
@@ -2893,6 +2896,9 @@ function agDoSaveAgent() {
         if (patch.model !== undefined) entry.model = patch.model;
         if (patch.prompt !== undefined) entry.prompt = patch.prompt;
       }
+      // Mudança manual de modelo (§3.7/borda 10): servidor limpa o estado de
+      // fallback + emite SSE clear; aqui o balão/banner somem na hora.
+      if (patch.model !== undefined) clearFallbackAgent(id);
       agStaged.delete(id);
       agSaveNote = r.data && typeof r.data.note === 'string' ? r.data.note : '';
       const snap = agSnapshot();
@@ -2924,6 +2930,7 @@ function agDoRestore() {
     if (r.ok) {
       const entry = agAgents.find((x) => x.id === id);
       if (entry) entry.model = null; // otimista: override limpo
+      clearFallbackAgent(id); // restauração manual ⇒ servidor limpa o estado (§3.7/borda 10)
       agStaged.delete(id);
       agRestoreDone = true;
       const snap = agSnapshot();
@@ -2967,6 +2974,182 @@ function renderCardStats(statsEl, stats) {
     statsEl.textContent = txt;
     statsEl.hidden = false;
     statsEl.title = STATS_TITLE;
+  }
+}
+
+// ============ Fallback de provedor (demanda fallback-provedor-cota, §6) ============
+// Estado por agente vindo de GET /api/fallback (contrato §1/§2 — ZERO cache no
+// FE: o servidor é a verdade; consultado no boot do connect() e re-consultado
+// a cada evento SSE `fallback`). TODO texto visível é montado AQUI a partir de
+// state/reason/from/to (borda 11 — o servidor nunca envia texto pronto).
+const fallbackMap = new Map();       // agentId → entrada crua do servidor
+const fallbackHidden = new Map();    // agentId → episodeId oculto localmente (dismiss clique ou auto-clear)
+const fallbackShownTask = new Map(); // agentId → task registrada na exibição (base do auto-clear AC-15)
+
+// Último segmento do model id (padrão modelShort do chat.js L895): qwen4, etc.
+function fallbackModelShort(m) {
+  return typeof m === 'string' && m ? (m.split('/').pop() || m) : '';
+}
+
+// Variantes do balão (§6.1 — 4 textos pt-BR congelados) + tooltip `title`
+// com a frase completa (padrão title dos cards). Ícone+texto sempre juntos
+// (⚡ quota / ⚠ demais) — a cor de estado é reforço, nunca o único portador.
+function fallbackBalloonCopy(entry) {
+  const to = fallbackModelShort(entry.to);
+  const from = fallbackModelShort(entry.from);
+  if (entry.state === 'active' && entry.reason === 'quota') {
+    return {
+      icon: '⚡',
+      text: 'Cota esgotada — seguindo com ' + to,
+      full: 'A cota do provedor original (' + from + ') esgotou. O agente segue com o provider padrão (' + to + ') até você definir outro modelo em Configurações.',
+    };
+  }
+  if (entry.state === 'active') {
+    return {
+      icon: '⚠',
+      text: 'Erro de provider — seguindo com ' + to,
+      full: 'Erro de provider no provedor original (' + from + '). O agente segue com o provider padrão (' + to + ') até você definir outro modelo em Configurações.',
+    };
+  }
+  if (entry.state === 'failed') {
+    return {
+      icon: '⚠',
+      text: 'Retomada falhou — agente em erro',
+      full: 'Não foi possível retomar com o provider padrão (' + to + '). O agente permanece em erro — reenvie a mensagem ou ajuste o modelo nas Configurações.',
+    };
+  }
+  return {
+    icon: '⚠',
+    text: to + ' indisponível — sem troca',
+    full: 'O provider padrão (' + to + ') está indisponível — o agente permanece em erro, sem troca. Nova tentativa no próximo erro.',
+  };
+}
+
+// AC-26: aparição/atualização do balão anunciada em live region polite —
+// REUSA o #chip-model-live existente (index.html L63, padrão §6.3).
+function fallbackAnnounce(text) {
+  chipModelLive.textContent = text;
+}
+
+// Re-consultar GET /api/fallback (boot + evento SSE — contrato §3, zero cache).
+function fetchFallback() {
+  fetch('/api/fallback')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => { if (d) applyFallback(d); })
+    .catch(() => {});
+}
+
+// Aplica o snapshot do servidor (substituição total) e repinta todos os cards.
+function applyFallback(data) {
+  const agents = data && typeof data.agents === 'object' && data.agents ? data.agents : {};
+  fallbackMap.clear();
+  for (const id of Object.keys(agents)) {
+    const v = agents[id];
+    if (v && typeof v === 'object') fallbackMap.set(id, v);
+  }
+  // servidor confirmou dismissal vigente ⇒ marcador local obsoleto é descartado
+  for (const [id, entry] of fallbackMap) {
+    if (entry.dismissedEpisodeId === entry.episodeId) fallbackHidden.delete(id);
+  }
+  for (const agent of list) renderBalloon(agent);
+  pushFallbackToDrawer();
+}
+
+// Empurra o estado do agente aberto no drawer para o chat.js (banner §6.2).
+// O chat ignora ids diferentes do agente dele (§6.2 — SOMENTE no drawer afetado).
+function pushFallbackToDrawer() {
+  if (drawerAgentId === null) return;
+  chat.syncFallback(drawerAgentId, fallbackMap.get(drawerAgentId) || null);
+}
+
+// Oculta o balão do agentId se ele estiver no board.
+function renderFallbackById(id) {
+  const agent = currentAgent(id);
+  if (agent) renderBalloon(agent);
+}
+
+// Dismiss (§6.1/AC-12/13): marca oculto LOCALMENTE por episodeId (resposta
+// imediata, sem esperar rede) e registra no servidor — idempotente (contrato
+// §2). Falha de rede ⇒ some na hora e reaparece só no próximo F5 (degradado
+// aceitável). NÃO toca o banner do drawer (§6.2 — superfícies distintas).
+function dismissFallback(agentId, episodeId) {
+  if (typeof episodeId === 'string' && episodeId) fallbackHidden.set(agentId, episodeId);
+  renderFallbackById(agentId);
+  fetch('/api/fallback/dismiss', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agentId }),
+  }).catch(() => {});
+}
+
+// Escrita manual em settings (§3.7/borda 10): o servidor limpa o estado e
+// emite SSE `fallback` (clear) — aqui o balão/banner somem de forma otimista
+// (o re-consult do evento confirma). Só para patch com `model` (agDoSaveAgent)
+// ou restauração DELETE; globalModel não limpa (contrato §6).
+function clearFallbackAgent(id) {
+  fallbackMap.delete(id);
+  fallbackHidden.delete(id);
+  fallbackShownTask.delete(id);
+  renderFallbackById(id);
+  pushFallbackToDrawer();
+}
+
+// Render do balão do card (§6.1): 1 balão por agente, UPDATE NO LUGAR (AC-16 —
+// nunca empilha; o <button> é reutilizado e só o conteúdo muda). Visível
+// enquanto o episodeId vigente não foi dismissed (servidor) nem ocultado
+// localmente (dismiss/auto-clear). Chamado no updateCard de cada agente e no
+// applyFallback do snapshot completo.
+function renderBalloon(agent) {
+  const node = nodes.get(agent.id);
+  if (!node) return;
+  const refs = node.refs;
+  const entry = fallbackMap.get(agent.id);
+  const ep = entry && typeof entry.episodeId === 'string' && entry.episodeId ? entry.episodeId : null;
+  const hiddenLocal = !!ep && fallbackHidden.get(agent.id) === ep;
+  const visible = !!ep && entry.dismissedEpisodeId !== ep && !hiddenLocal;
+
+  // Auto-clear "próximo trabalho" (AC-15/§6.1): a task do agente mudou para
+  // texto DIFERENTE (e não vazio) do registrado na exibição ⇒ limpa. A MESMA
+  // task (retentiva ou conclusão do mesmo trabalho) NÃO limpa; task vazia
+  // (transição) também não — só texto novo de trabalho.
+  if (refs.balloonShown && ep && refs.balloonEpisode === ep && !hiddenLocal) {
+    const t = (agent.task || '').trim();
+    const reg = fallbackShownTask.get(agent.id);
+    if (t && reg !== undefined && t !== reg) {
+      dismissFallback(agent.id, ep); // oculta + registra no servidor (persiste entre F5)
+      return;
+    }
+  }
+
+  if (!visible) {
+    if (refs.balloonShown) {
+      refs.balloon.hidden = true;
+      refs.balloonShown = false;
+      refs.balloonEpisode = null;
+      refs.balloonSig = '';
+    }
+    return;
+  }
+
+  const copy = fallbackBalloonCopy(entry);
+  const sig = ep + '|' + entry.state + '|' + entry.reason + '|' + (entry.from || '') + '|' + (entry.to || '');
+  if (refs.balloonShown && refs.balloonSig === sig) return; // nada mudou: sem DOM, sem anúncio
+
+  refs.balloonIcon.textContent = copy.icon;
+  refs.balloonText.textContent = copy.text;
+  refs.balloon.title = copy.full; // tooltip frase completa (padrão title dos cards)
+  refs.balloon.setAttribute('aria-label', 'Fechar aviso de fallback do ' + (agent.name || 'agente') + ': ' + copy.text);
+  refs.balloon.classList.toggle('fb-err', entry.state !== 'active'); // failed/blocked ⇒ --error; active ⇒ âmbar
+  refs.balloon.hidden = false;
+  const wasShown = refs.balloonShown;
+  refs.balloonShown = true;
+  refs.balloonEpisode = ep;
+  refs.balloonSig = sig;
+  fallbackShownTask.set(agent.id, agent.task || ''); // base do auto-clear
+  // AC-26: aparição (e atualização de texto) anunciada em live region polite
+  if (!wasShown || refs.balloonAnnounced !== copy.text) {
+    refs.balloonAnnounced = copy.text;
+    fallbackAnnounce('Aviso de fallback do ' + (agent.name || 'agente') + ': ' + copy.text);
   }
 }
 
@@ -3019,9 +3202,32 @@ function createCard(agent) {
   const fill = document.createElement('i');
   bar.appendChild(fill);
 
-  card.append(head, status, statsEl, task, histEl, bar);
+  // Balão de fallback (demanda fallback-provedor-cota, §6.1): filho do .card,
+  // posicionado sobre a borda superior (position:absolute no CSS — herda
+  // transform/z-index do card, sem novo loop de layout). <button> REAL
+  // (AC-26): Tab + Enter funcionam; aria-label pt-BR; texto montado no FE.
+  const balloon = document.createElement('button');
+  balloon.type = 'button';
+  balloon.className = 'card-fallback-balloon';
+  balloon.hidden = true;
+  const balloonIcon = document.createElement('span');
+  balloonIcon.className = 'card-fallback-ico';
+  balloonIcon.setAttribute('aria-hidden', 'true'); // ícone redundante: live region/label já falam
+  const balloonText = document.createElement('span');
+  balloonText.className = 'card-fallback-text';
+  balloon.append(balloonIcon, balloonText);
+  balloon.addEventListener('click', () => {
+    // dismiss idempotente (contrato §2) + ocultação local; o guard do card
+    // acima impede abrir o drawer.
+    const entry = fallbackMap.get(agent.id);
+    if (entry && typeof entry.episodeId === 'string' && entry.episodeId) {
+      dismissFallback(agent.id, entry.episodeId);
+    }
+  });
+
+  card.append(head, status, statsEl, task, histEl, bar, balloon);
   overlay.appendChild(card);
-  const refs = { card, emoji, nameEl, roleEl, statusEl: status, statsEl, statusLabel, task, fill, histBtn, histEl, hover: false };
+  const refs = { card, emoji, nameEl, roleEl, statusEl: status, statsEl, statusLabel, task, fill, histBtn, histEl, hover: false, balloon, balloonIcon, balloonText, balloonShown: false, balloonEpisode: null, balloonSig: '', balloonAnnounced: '' };
   card.addEventListener('mouseenter', () => { refs.hover = true; });
   card.addEventListener('mouseleave', () => { refs.hover = false; });
   if (expanded.has(agent.id)) card.classList.add('expanded');
@@ -3033,6 +3239,12 @@ function createCard(agent) {
   });
   card.addEventListener('click', (e) => {
     if (e.target.closest('.card-hist-btn')) return;
+    // Balão de fallback (demanda fallback-provedor-cota, §6.1/AC-12): o
+    // dismiss é do próprio <button> do balão; o click NUNCA abre o drawer —
+    // mesmo precedente do hist-btn, + stopPropagation (não chega a nenhum
+    // listener de documento). Esc NÃO fecha o balão (prioridade congelada
+    // config > popover > drawer permanece intacta).
+    if (e.target.closest('.card-fallback-balloon')) { e.stopPropagation(); return; }
     if (drawerAgentId === agent.id) closeDrawer();
     else openDrawer(agent);
   });
@@ -3068,6 +3280,10 @@ function updateCard(refs, agent) {
   refs.task.title = agent.task || '';
   refs.fill.style.width = (agent.progress || 0) + '%';
   if (refs.card.classList.contains('expanded')) renderHistorico(refs, agent.id);
+  // Balão de fallback: repinta aqui para (a) aparecer quando o estado chega
+  // depois do card e (b) rodar o auto-clear "próximo trabalho" (AC-15) a cada
+  // atualização de task do agente.
+  renderBalloon(agent);
 }
 
 function addAgent(agent) {
@@ -3096,6 +3312,12 @@ function removeAgent(id) {
   node.refs.card.remove();
   nodes.delete(id);
   prevTasks.delete(id);
+  // NOTA fallback-provedor-cota: o estado NÃO é limpo aqui — rebuild() chama
+  // removeAgent para todos os cards a cada reconexão/SSE `init` e o snapshot de
+  // fallbackMap (verdade do servidor) deve sobreviver a esse ciclo. A limpeza
+  // por remoção real de roster está no listener agent:delete (borda 14/AC-28);
+  // applyFallback substitui o mapa inteiro a cada re-consult, descartando
+  // entradas órfãs.
 }
 
 function layoutCards() {
@@ -3147,6 +3369,9 @@ function connect() {
       .then((r) => r.json())
       .then(rebuild)
       .catch(() => {});
+    // Fallback de provedor (contrato §2/AC-13/14): snapshot no boot junto do
+    // GET /api/agents — balão/banner persistem entre F5 (decisão 5).
+    fetchFallback();
   };
   es.onerror = () => {
     setConn(false, 'reconectando…');
@@ -3163,6 +3388,11 @@ function connect() {
     const { id } = JSON.parse(e.data);
     list = list.filter((a) => a.id !== id);
     removeAgent(id);
+    // Remoção real do roster (borda 14/AC-28): estado e marcadores de
+    // fallback descartados junto com o card — nenhuma notificação órfã.
+    fallbackMap.delete(id);
+    fallbackHidden.delete(id);
+    fallbackShownTask.delete(id);
   });
   es.addEventListener('system', onSystemEvent);
   // Evento proxyado `chat` (contrato §3 da demanda chat-agentes): envelope
@@ -3171,6 +3401,11 @@ function connect() {
   es.addEventListener('chat', (e) => {
     try { chat.onEvent(JSON.parse(e.data)); } catch { /* envelope malformado */ }
   });
+  // Evento SSE `fallback` (contrato §3 — payload {type:'fallback',agentId}):
+  // RE-CONSULTA GET /api/fallback (zero cache: o servidor é a verdade) ⇒
+  // balão/banner em tempo real sem F5 (AC-22). O payload não é consumido —
+  // qualquer mudança do agente refaz o snapshot inteiro.
+  es.addEventListener('fallback', () => fetchFallback());
 }
 
 function resize() {

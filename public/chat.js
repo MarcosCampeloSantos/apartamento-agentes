@@ -13,7 +13,8 @@
 //   construção sanitizada: NENHUM innerHTML; token html vira texto literal;
 //   esquemas não-HTTP rebaixados a texto (spec §3.1/§7.5, AC-10).
 // - Superfície pública (app.js): open/close/syncAgent/onEvent/onReconnect/
-//   isOpenFor. Timers e estado são resetados em open/close (spec §5.7).
+//   isOpenFor/syncFallback. Timers e estado são resetados em open/close
+//   (spec §5.7).
 // ============================================================================
 
 // ---------- estado do módulo (resetado em open()/close()) ----------
@@ -1002,10 +1003,39 @@ function syncWaiting() {
   w.hidden = !show;
 }
 
-// ---------- banners (delegação > serviço offline) ----------
+// ---------- banners (delegação > serviço offline > fallback) ----------
 let bannerKind = null;
 let bannerPaintAt = 0;
 let bannerTimer = null;
+
+// Fallback de provedor (demanda fallback-provedor-cota, §6.2): estado do
+// agente ABERTO neste drawer, empurrado pelo app.js via syncFallback() (fonte
+// única = GET /api/fallback — o chat nunca busca sozinho). kind de MENOR
+// prioridade na fila: filha > deleg > offline > fallback (AC-18 — cede o slot).
+let fallbackState = null;    // {state, from, to, reason} | null
+let fallbackAnnounced = '';  // último texto anunciado (evita re-anúncio)
+
+// Último segmento do model id (padrão modelShort — chat.js modelFromSession).
+function fallbackModelShort(m) {
+  return typeof m === 'string' && m ? (m.split('/').pop() || m) : '';
+}
+
+// Textos do banner (§6.2 — 4 variantes pt-BR de frase completa; montados no
+// FE a partir de state/reason/to — servidor nunca envia texto pronto).
+function fallbackBannerText(s) {
+  if (!s || typeof s !== 'object') return '';
+  const to = fallbackModelShort(s.to);
+  if (s.state === 'active' && s.reason === 'quota') {
+    return 'Cota do provedor original esgotada. Este agente segue com o provider padrão (' + to + ') até você definir outro modelo nas Configurações.';
+  }
+  if (s.state === 'active') {
+    return 'Erro de provider na conversa. Este agente segue com o provider padrão (' + to + ') até você definir outro modelo nas Configurações.';
+  }
+  if (s.state === 'failed') {
+    return 'Não foi possível retomar com o provider padrão (' + to + '). O agente permanece em erro — reenvie a mensagem ou ajuste o modelo nas Configurações.';
+  }
+  return 'O provider padrão (' + to + ') está indisponível — o agente permanece em erro. Nova tentativa no próximo erro.';
+}
 
 function renderBanner() {
   if (!els.bannerSlot) return;
@@ -1022,8 +1052,9 @@ function renderBanner() {
   const slot = els.bannerSlot;
   const active = delegOrder.map((k) => delegs.get(k)).find((d) => d && d.state === 'active');
   // filha (subagente Task) tem prioridade: o drawer acompanha a sessão do
-  // filho, não o fluxo de delegação deste agente.
-  const kind = activeReadOnly ? 'filha' : (active ? 'deleg' : (serveDown ? 'offline' : null));
+  // filho, não o fluxo de delegação deste agente. Fallback é a kind de MENOR
+  // prioridade (informativa — AC-18): cede o slot a qualquer banner maior.
+  const kind = activeReadOnly ? 'filha' : (active ? 'deleg' : (serveDown ? 'offline' : (fallbackState ? 'fallback' : null)));
   if (kind !== bannerKind) {
     bannerKind = kind;
     slot.textContent = '';
@@ -1033,6 +1064,8 @@ function renderBanner() {
     else if (kind === 'offline') {
       slot.appendChild(el('div', 'chat-banner chat-banner-offline', 'Serviço de chat offline. Tentando reconectar…'));
     }
+    else if (kind === 'fallback') slot.appendChild(el('div', 'chat-banner chat-banner-fallback'));
+    fallbackAnnounced = ''; // kind trocou ⇒ texto atual (se for fallback) será anunciado
   }
   if (kind === 'deleg') {
     const bar = slot.firstChild;
@@ -1045,6 +1078,40 @@ function renderBanner() {
     label.textContent = full ? active.name + ' — ' + trunc(full, 100) : active.name;
     label.title = full || active.name;
   }
+  if (kind === 'fallback') {
+    // Texto reavaliado a cada render (estado pode mudar sem trocar de kind —
+    // mesmo padrão do texto da delegação). Puro informativo: NUNCA desabilita
+    // input, NUNCA marca serveDown (AC-17).
+    const bar = slot.firstChild;
+    if (bar) {
+      const txt = fallbackBannerText(fallbackState);
+      if (bar.textContent !== txt) bar.textContent = txt;
+      // active ⇒ âmbar (aviso); failed/blocked ⇒ --error — o texto já carrega
+      // o significado (cor nunca é o único portador).
+      bar.classList.toggle('fb-err', !!fallbackState && fallbackState.state !== 'active');
+      // AC-26: texto anunciado na live region do drawer (precedente offline).
+      if (txt && txt !== fallbackAnnounced) {
+        fallbackAnnounced = txt;
+        announce(txt);
+      }
+    }
+  }
+}
+
+// Empurrado pelo app.js (fonte única GET /api/fallback): define o estado do
+// agente aberto aqui. Id diferente do agente deste drawer ⇒ ignorado
+// (§6.2 — banner SOMENTE no drawer do agente afetado). Sem mudança de
+// estado ⇒ no-op (não repinta nem re-anuncia).
+function syncFallback(id, info) {
+  if (typeof id !== 'string' || id !== agentId) return;
+  const next = info && typeof info === 'object' ? info : null;
+  const same = (!next && !fallbackState) ||
+    (next && fallbackState && next.state === fallbackState.state &&
+      next.reason === fallbackState.reason && next.to === fallbackState.to &&
+      next.from === fallbackState.from);
+  fallbackState = next;
+  if (same || closed || !drawerEl) return;
+  renderBanner();
 }
 
 function scheduleBannerRepaint() {
@@ -3629,6 +3696,10 @@ function resetState() {
   pendingNew = false;
   serveDown = false;
   bannerKind = null;
+  // fallback-provedor-cota: estado/banner voltam ao default a cada abertura
+  // (o app.js re-empurra via syncFallback logo após open()).
+  fallbackState = null;
+  fallbackAnnounced = '';
   // demanda chat-sqlite-historico: estado do ciclo rotação/read-only volta ao
   // default (E6/R15: troca de agente/reabertura descartam read-only — nada lê
   // do modo anterior)
@@ -3728,4 +3799,4 @@ function onReconnect() {
   startHealth();
 }
 
-export { open, close, syncAgent, isOpenFor, onEvent, onReconnect };
+export { open, close, syncAgent, isOpenFor, onEvent, onReconnect, syncFallback };
