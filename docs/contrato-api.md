@@ -1544,3 +1544,56 @@ Consome (read-only) `GET http://127.0.0.1:{OPENCODE_SITE_PORT||4096}/session/sta
 - Tiebreaker canônico "último part": `ORDER BY time_updated DESC, id DESC` APENAS nas queries de part (`isLastPartInFinalizedMessage`, `globalState`, `agentState`); queries de sessão inalteradas.
 - `server.js`, rotas e endpoints: NENHUMA mudança (contrato.md v1.0 — bridge-only). Diff da demanda: `bridge.js` + esta seção.
 - QA: instância isolada portas 3125 (site) / 3128 (stub serve+mapa); bridge SEMPRE via cópia com API reescrita (`make-bridge-copy.js` ⇒ `bridge-harness.js`) ou `BRIDGE_SITE_API` setada — NUNCA o `bridge.js` do repo direto (default `:3000` = produção; incidente de contaminação 2026-12-24 registrado no handoff da demanda). Gates: `verify-string` (núcleo byte a byte), `decision-rrec` (26 casos), `run-legacy` (regressão ≡ baseline), `run-live` (P0–P7/AC1–AC8).
+
+## Demanda fallback-provedor-cota (2026-12-24) — seção vigente
+
+Nota: fallback de provedor/cota POR agente. O site detecta erro de provedor/quota em turnos de chat (fast-path no `POST /api/chat/message` + scan read-only dos DOIS DBs opencode), deriva `from`→`to` do config vivo, consulta o guard (`modelGetState`) e decide o estado do agente: `active` (retentiva única com injeção `model:{providerID,modelID}`), `failed` (sem alvo: `from==to`/sem `to` — borda 13; retentiva falhou; ou filha órfã — borda 9/AC-10: pai já seguiu, sem probe/retentiva) ou `blocked` (guard não-`online`). Estado em memória (`Map<defId,state>` — zerado em restart de processo). Rotas novas `GET /api/fallback` e `POST /api/fallback/dismiss`; evento SSE `fallback`. Diff da demanda: `server.js` + esta seção (contrato FE congelado no handoff front-end da demanda).
+
+### 1. Estado e máquina de episódios (§1)
+
+- Shape por defId: `{state, from, to, reason:'quota'|'provider', episodeId:'fb_'+uuid, at:ISO8601, dismissedEpisodeId, sessionId?, retryOfMessageId?}` — `state∈{active,failed,blocked}`; `from`/`to` `string|null`.
+- Classificação (§4 decisão 4 — NUNCA depende de string exata de cota): `MessageAbortedError`/`AbortError` ⇒ NUNCA dispara (abort manual — decisão 2); `reason='quota'` quando o haystack (`error.name` + `data.message` + `status:<code>`, lowercased) casa `/quota|rate.?limit|too many requests|\b429\b/`; senão `'provider'`. `finish=length` NÃO é erro.
+- Derivação (`fallbackResolveModels` — config vivo, nunca hardcode): `to` = `json.model` global (precedência `OPENCODE_CONFIG_FILE` > instância > global); `from` = `observed.model ?? observed.providerID+'/'+observed.modelID ?? agent.<defId>.model ?? global`. Sem `to`, `from==to` ou shape inválido (reprovado em `MODEL_ID_RE`) ⇒ episódio `failed` (borda 13 — troca às cegas proibida). Config ilegível/malformado ⇒ mesma borda 13.
+- Single-flight por agente (`fallbackRetryInFlight`): erro DURANTE retentiva é suprimido (AC-07); ids das mensagens geradas pela retentiva entram em `fallbackSeen`/`fallbackRetryGenerated` (FIFO cap 2000 — AC-08: erro da retentiva nunca re-dispara; o scan os pula).
+- Borda 7 (erro novo do usuário durante `active`): renova `episodeId`+`at`+`reason`; `from`/`to`/`retryOfMessageId` CONGELADOS; `dismissedEpisodeId` antigo ≠ novo `episodeId` ⇒ bolha do FE reaparece; sem novo probe/retentiva.
+- Borda 1: probe do guard NOVO por episódio (sem cache). Borda 5 (usuário parou a retentiva): episódio TERMINA; estado prévio permanece intacto; sem notificação; nunca re-dispara.
+
+### 2. Rotas (§2)
+
+- `GET /api/fallback` — SEMPRE 200 `{agents:{<uuidDoCard>:state}}` (chave = uuid do card — o FE casa por `agent.id`); poda preguiçosa de defIds sem card vivo (AC-28).
+- `POST /api/fallback/dismiss` — corpo `{agentId}` (uuid do card OU defId — `resolveSiteAgentId`): 200 `{ok:true}` IDEMPOTENTE; sem estado ⇒ 200 no-op; dismiss marca o episódio CORRENTE em `dismissedEpisodeId`; repeat do mesmo episódio ⇒ no-op SEM novo emit. Desconhecido ⇒ 404 `FALLBACK_AGENT_NOT_FOUND`; corpo ausente/malformado ou `agentId` não-string ⇒ 400 `FALLBACK_BODY_INVALID`.
+- `POST /api/fallback/__test` — SOMENTE com a env `FALLBACK_TEST_HOOK` setada (gate POR requisição; sem env ⇒ 404 `rota não encontrada` — indistinguível de rota inexistente). Modos (§9): `notify` (sem `sessionId`) — pipeline SEM cleanup/retentiva (guard+derivação+estado; guard online ∧ from≠to simula `active`), ESPERA e responde `{ok:true,mode:'notify',state}`; `cycle` (com `sessionId`) — pipeline completo (cleanup+retentiva) em background, responde imediata `{ok:true,mode:'cycle',started:true}`. Opcionais: `messageId`, `error{name,data}` (erro sintetizado — default quota). Conteúdo do erro do hook NUNCA é logado (AC-23).
+- `POST /api/fallback` ⇒ 405 `{error:'método não permitido'}`; demais não casadas ⇒ 404 `{error:'rota não encontrada'}`.
+
+### 3. SSE `fallback` (§3)
+
+- Evento `fallback` no `/stream`: payload mínimo `{type:'fallback', agentId}` — uuid do card quando resolvível, senão o defId. O FE NÃO consome o payload (re-consulta `GET /api/fallback`). Emitido em QUALQUER mudança (set/update/clear/dismiss/reset/restart).
+
+### 4. Detecção — fast-path + scan dual-read (§4)
+
+- Fast-path: `noteModelErrorIn200` (ponto de checagem estrutural já existente — portabilidade-instancia §6) passa a disparar `fallbackHandleEpisode` fire-and-forget no `info.error` nos DOIS ramos do `POST /api/chat/message` (ramo-real: DB principal/`httpCall`; ramo-chat isolado: DB do site/`serveHttp`). ctx = `{agentId, messageID, text, dbFile, viaMain}`; `observed` = info da mensagem assistant; `assistantMsgId` = `info.id`.
+- Scan (`fallbackScanTick`, timer unref a cada `FALLBACK_SCAN_MS=3000`): lê os DOIS DBs read-only (site `<SERVE_SITE_DIR>/data/opencode/opencode.db` + `OPENCODE_MAIN_DB`), só agentes do site (`JOIN session` — `session.agent IN defs`), `time_updated` > cursor, teto `FALLBACK_SCAN_LIMIT=500` por DB/tick. Cursores MONOTÔNICOS (máximo do `time_*` visto), nascem em `Date.now()` no boot — mensagens antigas NÃO disparam episódio retroativo.
+- Resets (§1) no scan: assistant de SUCESSO (`data.role='assistant'` ∧ `data.finish` presente ∧ `finish!=='length'`, sem erro, NÃO em `fallbackRetryGenerated`) limpa o estado do defId; sessão NOVA top-level criada após o boot (`parent_id` vazio; cursor próprio `fallbackScanSessionCursor`) limpa o estado do agente.
+- DB ilegível/ausente ⇒ tick degradado (o seguinte tenta de novo) — nunca derruba o site; handle NOVO readOnly por chamada (AC-22: arquivo NUNCA aberto p/ escrita).
+
+### 5. Guard + retentiva única (§5/§7)
+
+- Guard (AC-06): `modelGetState()` NOVO por episódio; SOMENTE `online` retenta — `offline`/`parando`/`iniciando`/`erro`/falha ⇒ `blocked` (nunca troca às cegas).
+- Retentiva (§7): cleanup do turno falhado — (1) `revert` da mensagem (best-effort, cobre patchings de arquivo; falha/indisponibilidade NÃO bloqueia o passo seguinte), (2) DUPLO `DELETE` assistant+user via serve, 404=OK (semântica real do 1.18.18 MEDIDA pelo QA — o 2xx do `revert` NÃO remove mensagens; achado F1), (3) verificação empírica da remoção via releitura read-only do DB (Franquia p/ race de escrita; mensagem ainda presente ⇒ `failed` — nunca reenviar por cima de turno sujo); `viaMain` seleciona o endpoint. Depois: reenvio do ÚLTIMO turno do usuário com `model:{providerID,modelID}` injetado; o desfecho decide `active`/`failed` (cleanup falho ⇒ `failed` + notificação). `providerID`/`modelID` = split de `to` no PRIMEIRO `/` (revalidado em `MODEL_ID_RE` na injeção).
+- Injeção (§8/AC-21): POST de mensagem com estado `active` ganha `model` no body nos DOIS ramos; fora do fallback o body segue INALTERADO. A precedência do runtime faz o override vencer SEM tocar config (AC-20 — o site NUNCA escreve no config do opencode).
+
+### 6. Hooks de ciclo de vida (AC-27/AC-28)
+
+- `PUT /api/settings/agents`: entradas com `model` DEFINIDO (`e.model!==undefined`) limpam o estado do defId (troca de modelo derruba o episódio — prompt-only/globalModel-only NÃO limpam).
+- `DELETE /api/settings/agents/<agent_id>` + remoção no loop do `syncAutoAgents`: purge do estado + emit (AC-28).
+- Restart do serve (`runServeRestartLoop` e `settingsOpencodeRestart`, ramo up): `fallbackResetRuntime()` — mantém `active`, deleta `failed`/`blocked` + emit. Restart de PROCESSO zera o Map naturalmente.
+
+### 7. Envs e constantes
+
+- NOVA: `FALLBACK_TEST_HOOK` (liga o `__test` por requisição). Consumidas (existentes): `OPENCODE_MAIN_DB`, `OPENCODE_CONFIG_FILE`, `SERVE_SITE_DIR`, `OPENCODE_SITE_PORT`. Constantes internas: `FALLBACK_SCAN_MS=3000`, `FALLBACK_SCAN_LIMIT=500`, `FALLBACK_DEDUP_CAP=2000`.
+
+### 8. QA — pontos de verificação
+
+- Smoke BE executado (2026-12-24, isolado: porta 3199, envs temp — `AGENTS_DATA_FILE`/`SETTINGS_DATA_FILE`/`CHAT_DB_FILE`/`SERVE_SITE_DIR`/`OPENCODE_CONFIG_FILE` SEM BOM/`OPENCODE_MAIN_DB` inexistente — `--no-sim`, `FALLBACK_TEST_HOOK=1`): (a) GET vazio ⇒ 200 `{agents:{}}`; (b) `dismiss {}` ⇒ 400 `FALLBACK_BODY_INVALID`; desconhecido ⇒ 404 `FALLBACK_AGENT_NOT_FOUND`; `POST /api/fallback` ⇒ 405; (c) `__test notify` (guard online; global `acme/model-a` ≠ agent `acme/model-b`) ⇒ `active` com shape completo (§1); dismiss por uuid ⇒ 200; 2º notify ⇒ renovação borda 7 (`from/to` congelados, novo `episodeId`, `dismissedEpisodeId` antigo ⇒ bolha reaparece); (d) config COM BOM (parse falha) ⇒ `failed` borda 13 (`from/to:null`) — degradação correta; (e) logs `[fallback]` sem conteúdo de erro (AC-23); (f) sem processos órfãos nas portas ao fim.
+- Pendente QA (requer serve+sessão reais — ciclo completo): cleanup/revert (body do revert + `DELETE`), nomes de campo REAIS da mensagem falha (`data.model`/`providerID`/`modelID` consumidos via `observed`), forma dos parts (`tool`/`tool.name`), sinal de sucesso do scan (`finish` vs `time.completed`), modo `cycle` com `sessionId` real, injeção real nos dois ramos do POST 200, SSE+FE end-to-end, purge com card real removido.
+- Limitações conhecidas (registros p/ QA): (1) erros ANTERIORES ao boot não disparam (cursor nasce em `Date.now()`) — por design; (2) reset de sessão nova cobre apenas sessões top-level (filhas não resetam — borda 9); (3) `__test cycle` com `sessionId` inexistente ⇒ `failed` no pré-voo (sem crash).
