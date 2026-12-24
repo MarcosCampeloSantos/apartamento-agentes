@@ -1540,6 +1540,7 @@ Consome (read-only) `GET http://127.0.0.1:{OPENCODE_SITE_PORT||4096}/session/sta
 ### 2. Comportamento (R-REC) e QA
 
 - Precedência unificada em `decideLastPart`: 1 `truncated` > 2 R-REC > 3 (R5 ∨ R4) > 4 `esperando` > 5 R2 > 6 `done`/`idle`. `busy`/`retry` nunca reconcilia (AC5b); terminal não é sticky — recuperação natural no tick seguinte, sem marcador persistido (R-REC5/AC7); determinismo (R-REC12).
+- Gate busy no R4 (demanda fix-travado-busy-gate, 2026-12-24): com o mapa vivo disponível, sessão `busy`/`retry` NÃO dispara `Travado — ...` em R4 (cai em `esperando`/R2); entry ausente/idle/outro tipo ou mapa indisponível (falha/timeout ⇒ null) ⇒ R4 legacy idêntico a 3de4a9e. Strings normativas, tetos e precedência inalterados; R5 intocado.
 - Tiebreaker canônico "último part": `ORDER BY time_updated DESC, id DESC` APENAS nas queries de part (`isLastPartInFinalizedMessage`, `globalState`, `agentState`); queries de sessão inalteradas.
 - `server.js`, rotas e endpoints: NENHUMA mudança (contrato.md v1.0 — bridge-only). Diff da demanda: `bridge.js` + esta seção.
 - QA: instância isolada portas 3125 (site) / 3128 (stub serve+mapa); bridge SEMPRE via cópia com API reescrita (`make-bridge-copy.js` ⇒ `bridge-harness.js`) ou `BRIDGE_SITE_API` setada — NUNCA o `bridge.js` do repo direto (default `:3000` = produção; incidente de contaminação 2026-12-24 registrado no handoff da demanda). Gates: `verify-string` (núcleo byte a byte), `decision-rrec` (26 casos), `run-legacy` (regressão ≡ baseline), `run-live` (P0–P7/AC1–AC8).

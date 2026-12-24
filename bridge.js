@@ -363,9 +363,18 @@ function decideLastPart(db, opts) {
   // 2b) R4 — último part NÃO-terminal com quiet > teto do tipo: 'error'
   //     stuck (strings EXATAS da spec §4/R4; N = floor dos minutos). Tool
   //     'completed' não é stuck-eligible (status terminal recuperável).
+  //     Gate busy/retry (demanda fix-travado-busy-gate, spec §3 — D1/D2): mapa
+  //     disponível (opts.map != null) E entry da sessão busy/retry ⇒ sessão
+  //     VIVA ⇒ NÃO disparar R4 ('Travado — ...' seria falso-positivo; o pai
+  //     busy aguardando tarefas dos filhos é o caso real do incidente) — cair
+  //     na próxima prioridade (esperando §2b+R3 → R2 thinking/working). Entry
+  //     ausente/idle/outro tipo do mapa, ou mapa null/undefined (fetch falhou/
+  //     timeout) ⇒ R4 legacy INTACTO: sem prova de vivência a detecção é
+  //     preservada (jamais "desligar tudo"); isBusyOrRetry já é false para
+  //     entry não-objeto/ausente (mesma função do gate R-REC acima — D2).
   if (isStuckEligiblePart(db, info, sessionId)) {
     const stuck = stuckDetailOf(info, quiet);
-    if (stuck) return { status: 'error', task: fmt.errR4(stuck) };
+    if (stuck && !(map && isBusyOrRetry(map[sessionId]))) return { status: 'error', task: fmt.errR4(stuck) };
   }
   // Detail fino do último part (detailFromPartData) — base das montagens de
   // 'esperando' (produto §3.3 — a decisão de espera não altera a montagem) e
