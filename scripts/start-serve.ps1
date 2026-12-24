@@ -85,6 +85,16 @@ try { $RepoDir = [System.IO.Path]::GetFullPath($RepoDir) } catch {
   Write-Output ('ERRO: repo dir invalido: ' + $RepoDir)
   exit 1
 }
+# Guard anti-respingo dev->prod (2026-12-24): porta 4096 e da producao.
+# Instancia dev/QA aborta ANTES do Invoke-Shutdown - nunca matar listeners
+# do serve da prod (start-serve mataria todos os listeners da porta).
+if ($PortNum -eq 4096) {
+  $repoLeaf = Split-Path -Leaf $RepoDir
+  if ($repoLeaf -ne 'apartamento-agentes') {
+    Write-Output ('ERRO: porta 4096 reservada para a producao (repo=apartamento-agentes); repo atual=' + $RepoDir + ' - abortando sem tocar listeners.')
+    exit 1
+  }
+}
 
 # SERVE_SITE_DIR: override do dir XDG (QA usa temp isolado). Default: .instance
 # (instancia autocontida - contrato sec. 5/D5; mudou de .opencode-site na F2).

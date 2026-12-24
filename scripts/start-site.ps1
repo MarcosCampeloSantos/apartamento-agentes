@@ -46,6 +46,19 @@ if (-not [int]::TryParse($SitePort, [ref]$PortNum) -or $PortNum -lt 1 -or $PortN
   Write-Output ('ERRO: SITE_PORT invalido: ' + $SitePort)
   exit 1
 }
+# Guard anti-respingo dev->prod (2026-12-24): em porta != 3000 o serve NUNCA
+# pode cair no default 4096 (serve da producao). Exige env explicita.
+if ($PortNum -ne 3000 -and -not $env:OPENCODE_SITE_PORT) {
+  Write-Output ('ERRO: OPENCODE_SITE_PORT obrigatorio em SITE_PORT=' + $PortNum + ' (default 4096 seria o serve da producao)')
+  exit 1
+}
+# Resolve a porta do serve uma unica vez (server + bridge usam o mesmo valor).
+$ServePortNum = 4096
+if ($PortNum -eq 3000) {
+  if ($env:OPENCODE_SITE_PORT) { $ServePortNum = 0; if (-not [int]::TryParse($env:OPENCODE_SITE_PORT, [ref]$ServePortNum)) { $ServePortNum = 4096 } }
+} else {
+  [void][int]::TryParse($env:OPENCODE_SITE_PORT, [ref]$ServePortNum)
+}
 try { $SiteDir = [System.IO.Path]::GetFullPath($SiteDir) } catch {
   Write-Output ('ERRO: SITE_DIR invalido: ' + $SiteDir)
   exit 1
@@ -129,12 +142,15 @@ function Start-SiteService([string]$Name, [string]$Script) {
   $lines = @('@echo off', ('cd /d "' + $SiteDir + '"'))
   if ($Name -eq 'server') {
     $lines += ('set "PORT=' + $PortNum + '"')
+    $lines += ('set "OPENCODE_SITE_PORT=' + $ServePortNum + '"')
     $lines += ('set "XDG_CONFIG_HOME=' + (Join-Path $inst 'config') + '"')
     $lines += ('set "XDG_DATA_HOME=' + (Join-Path $inst 'data') + '"')
     $lines += ('set "XDG_STATE_HOME=' + (Join-Path $inst 'state') + '"')
     $lines += ('set "OPENCODE_MODELS_CMD=' + $modelsCmd + '"')
     $lines += ('set "OPENCODE_MAIN_DB=' + $mainDbDisabled + '"')
   } else {
+    $lines += ('set "OPENCODE_SITE_PORT=' + $ServePortNum + '"')
+    $lines += ('set "BRIDGE_SITE_API=http://localhost:' + $PortNum + '"')
     $lines += ('set "OPENCODE_MAIN_DB=' + $mainDbDisabled + '"')
   }
   # Pass-through AGENTS_DATA_FILE: instancia de teste isolada (contrato secao 5 QA).
