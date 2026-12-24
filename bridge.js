@@ -6,7 +6,12 @@ const os = require('os');
 const path = require('path');
 const { scanDefs, nameFor } = require('./agent-defs');
 
-const API = 'http://localhost:3000';
+// BRIDGE_SITE_API (demanda reconciliacao-estado-orfao, contrato §6 — opção A
+// aprovada pelo TL/Q1): override mínimo da base da API do site para instâncias
+// isoladas de teste (porta >= 3123). DEFAULT INVARIANTE: sem env => :3000
+// (comportamento atual idêntico; precedentes de env da casa: BRIDGE_IDLE_SECONDS,
+// SERVE_SITE_DIR — tabela de envs docs/contrato-api.md:665-668).
+const API = process.env.BRIDGE_SITE_API || 'http://localhost:3000';
 // DB principal (instancia TUI do usuario): resolvido por OPENCODE_MAIN_DB ou,
 // no default, pelo diretorio global do opencode no home do usuario
 // (~/.local/share/opencode/opencode.db) — MESMA env e MESMO default do
@@ -51,6 +56,49 @@ const STUCK_MIN_GEN = 20; // reasoning/text em geração — DB real: geração 
 const STUCK_MS_TASK = STUCK_MIN_TASK * 60 * 1000;
 const STUCK_MS_TOOL = STUCK_MIN_TOOL * 60 * 1000;
 const STUCK_MS_GEN = STUCK_MIN_GEN * 60 * 1000;
+
+// ---------- R-REC: reconciliação de estado órfão (demanda reconciliacao-estado-orfao) ----------
+// Contrato §3/§4 (TL v1.0 — prevalece; handoff Produto §2.5/§2.6/§4.1). O mapa
+// vivo {sid: entry} é buscado no serve do opencode (mesmo env do site:
+// OPENCODE_SITE_PORT — espelho de server.js:2587; instâncias isoladas do QA já
+// setam essa env — docs/contrato-api.md:787-790). Shape congelado (chat §2,
+// server.js:3531-3533): ocioso ⇒ chave AUSENTE (server.js:3542-3551); busy ⇒
+// {type:'busy'}; retry ⇒ {type:'retry', attempt, message, action, next}.
+// O mapa NUNCA emite status de card diretamente (handoff §2.1): busy/retry ⇒
+// sessão viva ⇒ vale a derivação atual; sid ausente alimenta SOMENTE a
+// reconciliação (R-REC, §4).
+const SERVE_STATUS_URL = 'http://127.0.0.1:' + (Number(process.env.OPENCODE_SITE_PORT) || 4096) + '/session/status';
+// Franquia da reconciliação (handoff §2.5): env nova BRIDGE_ZOMBIE_GRACE_SECONDS
+// sobrepõe; inválida (NaN/ausente) ou ≤0 ⇒ default — e o default É o próprio
+// BRIDGE_IDLE_SECONDS (120 s quando ausente). Padrão de env da casa (Number(env)
+// || default) + precedente de teste T19 (env inválida ⇒ 120 s).
+const GRACE_S_RAW = Number(process.env.BRIDGE_ZOMBIE_GRACE_SECONDS);
+const ZOMBIE_GRACE_MS =
+  (Number.isFinite(GRACE_S_RAW) && GRACE_S_RAW > 0 ? GRACE_S_RAW : Math.max(1, Number(process.env.BRIDGE_IDLE_SECONDS) || 120)) * 1000;
+// Busca do mapa UMA vez por tick (contrato §3; R-REC4 §4). Timeout 4 s — dentro
+// da faixa recomendada no handoff §2.6 (3–5 s; o site usa 10 s p/ controle,
+// server.js:2596). Serve fora do ar, timeout, HTTP ≠ 200 ou body não-objeto ⇒
+// NULL: a reconciliação NÃO roda naquele tick; nada muda; R2–R5 e os tetos R4
+// seguem como fallback independente de mapa (handoff §2.6). NUNCA lança — a
+// camada corretiva não pode quebrar o loop nem espiar estados.
+const SERVE_STATUS_TIMEOUT_MS = 4000;
+async function fetchServeStatusMap() {
+  try {
+    const res = await fetch(SERVE_STATUS_URL, { signal: AbortSignal.timeout(SERVE_STATUS_TIMEOUT_MS) });
+    if (res.status !== 200) return null;
+    const data = await res.json();
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+// Sessão VIVA segundo o mapa (R-REC3/AC5b): entry com type 'busy' ou 'retry' —
+// nunca reconcilia (handoff §4.1 R-REC3). Entry não-objeto/ausente ⇒ false:
+// sid ausente = idle (§2.1 — alimenta SOMENTE a reconciliação).
+function isBusyOrRetry(entry) {
+  return !!entry && typeof entry === 'object' && (entry.type === 'busy' || entry.type === 'retry');
+}
 
 // Conjunto de sessões que alimenta o card 'global' (mode primary): o mesmo
 // filtro que globalState já usa para escolher a sessão de exibição.
@@ -224,24 +272,55 @@ function isStuckEligiblePart(db, info, sessionId) {
   return true; // reasoning, step-start, desconhecido
 }
 
-// ---------- núcleo de decisão compartilhado (R1–R5, tabela unificada) ----------
-// Aplica a ordem de precedência OBRIGATÓRIA (spec §4) sobre o último part de
-// UMA sessão: 1 truncado > 2 error (R5 tool-error ∨ R4 stuck) > 3 esperando
-// (§2b + R3) > 4 thinking/working (R2) > 5 done/idle. Usado por globalState
+// ---------- reconciliação de estado órfão (R-REC — handoff Produto §4.1) ----------
+// Detail canônico (handoff §2.3 — string NORMATIVA; o harness de teste extrai o
+// núcleo do §2.3 e compara bytes com este arquivo — verify-string.js). A
+// montagem segue o padrão do path de card (handoff §2.3), resolvida pelo fmt
+// do chamador (fmt.rec): byAgent 'Sessão "<título>" — <núcleo>'; global
+// '<núcleo> — sessão "<título>"'. Status de saída: 'error' existente
+// (VALID_STATUS server.js:33 — handoff §2.2; 'truncated' NÃO é reutilizado).
+// Estado terminal de reconciliação NUNCA carrega waitingFor (handoff §2.4 —
+// push() só inclui o campo quando truthy; FE exibido apenas p/ esperando).
+const RECONCILED_DETAIL = 'Interrompida por restart do servidor — re-delegação necessária';
+// Elegibilidade (R-REC1(i)): último part NÃO-terminal — MESMA definição de
+// isStuckEligiblePart (spec §4: step-start, reasoning, text em mensagem não
+// finalizada, tool running/pending/sem status, ilegível), EXCETO a tool em
+// 'error': R5 exige part terminal-erro e R-REC1 exige part não-terminal — são
+// MUTUAMENTE EXCLUSIVOS (handoff §4.2, colisão): tool 'error' desce para o R5
+// (2a). Tool 'completed' é status terminal recuperável (limbo — fora;
+// R-REC6: part terminal nunca é alvo da reconciliação).
+function isReconcileEligiblePart(db, info, sessionId) {
+  if (!info || !info.type) return true; // ilegível/vazio — não-terminal pela definição §4
+  if (info.type === 'step-finish') return false;
+  if (info.type === 'text') return !isLastPartInFinalizedMessage(db, sessionId);
+  if (info.type === 'tool') return info.toolStatus !== 'completed' && !info.toolError;
+  return true; // reasoning, step-start, desconhecido
+}
+
+// ---------- núcleo de decisão compartilhado (R1–R5 + R-REC, tabela unificada) ----------
+// Aplica a ordem de precedência OBRIGATÓRIA (spec §4 + R-REC — handoff §4.1/§4.2)
+// sobre o último part de UMA sessão: 1 truncado > 2 R-REC (reconciliação de
+// órfã — exige mapa) > 3 error (R5 tool-error ∨ R4 stuck) > 4 esperando
+// (§2b + R3) > 5 thinking/working (R2) > 6 done/idle. R5 e R-REC são
+// mutuamente exclusivos (R-REC exclui tool 'error'). Usado por globalState
 // (ramos ativo E morto — R1) e agentState (ramos 1/2/3) — os ramos do global
 // espelham a MESMA tabela (nota 1 da formalização da spec).
 // Parâmetros:
 // - db, sessionId: leitura read-only;
 // - raw/quiet/info: linha do último part (data bruta + idade + partInfo);
-// - fmt: { trunc, errR5(detail), errR4(detail), work(detail), done(detail),
-//   idle } — strings de task por classe de decisão, montadas pelo chamador no
-//   padrão do path (byAgent: 'Sessão "<título>" — <detail>'; global:
+// - map: mapa vivo de status {sid: entry} buscado por tick (R-REC — contrato
+//   §3). OPCIONAL: undefined/null ⇒ R-REC morto por construção (retrocompat —
+//   contrato §5; chamadas legadas sem o argumento não reconciliam);
+// - fmt: { trunc, errR5(detail), errR4(detail), rec(detail), work(detail),
+//   done(detail), idle } — strings de task por classe de decisão, montadas pelo
+//   chamador no padrão do path (byAgent: 'Sessão "<título>" — <detail>'; global:
 //   '<detail> — sessão "<título>"'). `done` recebe o detail do último part
 //   (global monta com ele — R1; byAgent mantém a string fixa 'concluída').
+//   `rec` (R-REC) recebe o núcleo canônico (§2.3 — RECONCILED_DETAIL).
 // Retorno: o state final ({ status, task[, waitingFor] }) — todos os overlays
 // (esperando do ramo morto, limiar) são resolvidos AQUI, não pelo chamador.
 function decideLastPart(db, opts) {
-  const { sessionId, raw, quiet, info, fmt } = opts;
+  const { sessionId, raw, quiet, info, fmt, map } = opts;
   // 1) truncated — sempre vence (interseção 'esperando + truncated').
   //    Sinal 1: último part step-finish reason='length'. Sinal 2: última
   //    mensagem finish='length' — APLICADO EM TODAS AS JANELAS E SEM GATE por
@@ -250,6 +329,26 @@ function decideLastPart(db, opts) {
   //    comportamento atual intacto citado pelo critério 22).
   if (isTruncatedPart(info) || lastMessageFinish(db, sessionId) === 'length') {
     return { status: 'truncated', task: fmt.trunc };
+  }
+  // 2-R) R-REC — reconciliação de estado órfão (contrato §4.1 precedência 2;
+  //      handoff Produto §4.1 R-REC1/2). Gates: (i) mapa obtido neste tick
+  //      (opts.map — null/undefined ⇒ bloco morto, R-REC4/§2.6: sem falso-
+  //      positivo com causa não verificável); (ii) último part NÃO-terminal
+  //      (isReconcileEligiblePart — tool 'error' fora: esse sinal é do R5,
+  //      mutuamente exclusivos §4.2); (iii) sessão SEM entry busy/retry no
+  //      mapa (sid ausente = idle §2.1) — busy/retry ⇒ viva ⇒ derivação atual
+  //      (AC5b/R-REC3); (iv) quiet > franquia (ZOMBIE_GRACE_MS — §2.5: part não
+  //      atualiza durante execução; medição idêntica à de R2/R4). Resultado:
+  //      'error' + núcleo canônico (§2.3) via fmt.rec — waitingFor NUNCA (§2.4).
+  //      Precedência: depois do truncated, ANTES do R5/R4 — causa mais
+  //      específica vence (R-REC prova a ausência da sessão no mapa; R4 segue
+  //      como fallback independente de mapa — §2.6). Boot sweep de graça:
+  //      tick() roda imediato no startup + a cada LOOP_MS (R-REC9).
+  if (map && isReconcileEligiblePart(db, info, sessionId)) {
+    const recEntry = map[sessionId];
+    if (!isBusyOrRetry(recEntry) && quiet > ZOMBIE_GRACE_MS) {
+      return { status: 'error', task: fmt.rec(RECONCILED_DETAIL) };
+    }
   }
   // 2a) R5 — tool com state.status='error': sinal terminal (vence espera e
   //     atividade; vale dentro e além do limiar — critério 16). Mensagem
@@ -369,11 +468,13 @@ function lastMessageFinish(db, sessionId) {
 // Sem vínculo recuperável (message_id null/ausente, mensagem não encontrada)
 // ou erro de leitura → assume FINALIZADA (conservador = comportamento antigo:
 // suprime a espera). A query do último part espelha a ordenação dos chamadores
-// (globalState/agentState: ORDER BY time_updated DESC).
+// (globalState/agentState: ORDER BY time_updated DESC, id DESC — tiebreaker
+// canônico R-REC: empate de time_updated não pode deixar a helper e o
+// chamador apontando para parts diferentes).
 function isLastPartInFinalizedMessage(db, sessionId) {
   try {
     const row = db
-      .prepare('SELECT message_id AS mid FROM part WHERE session_id = ? ORDER BY time_updated DESC LIMIT 1')
+      .prepare('SELECT message_id AS mid FROM part WHERE session_id = ? ORDER BY time_updated DESC, id DESC LIMIT 1')
       .get(sessionId);
     if (!row || !row.mid) return true;
     const m = db
@@ -1077,13 +1178,16 @@ function latestActivity(db, agentId) {
 // Sem siteDb => comportamento IDÊNTICO ao anterior (só DB principal).
 // Sem mainDb (degradação §5 - máquina nova): só o DB do site; sem nenhum dos
 // dois => res null (nenhum card a publicar neste tick - o tick já ter saído).
-function pickByAgent(mainDb, siteDb, agentId) {
-  if (!mainDb) return siteDb ? { db: siteDb, res: agentState(siteDb, agentId) } : { db: null, res: null };
-  if (!siteDb) return { db: mainDb, res: agentState(mainDb, agentId) };
+// statusMap (R-REC): mapa vivo {sid: entry} do serve, threadado para o
+// agentState da fonte VENCEDORA — OPCIONAL (undefined ⇒ reconciliação off;
+// contrato §5 retrocompat — assinatura legada de 3 args intacta).
+function pickByAgent(mainDb, siteDb, agentId, statusMap) {
+  if (!mainDb) return siteDb ? { db: siteDb, res: agentState(siteDb, agentId, statusMap) } : { db: null, res: null };
+  if (!siteDb) return { db: mainDb, res: agentState(mainDb, agentId, statusMap) };
   const tMain = latestActivity(mainDb, agentId);
   const tSite = latestActivity(siteDb, agentId);
-  if (tSite > tMain) return { db: siteDb, res: agentState(siteDb, agentId) };
-  return { db: mainDb, res: agentState(mainDb, agentId) };
+  if (tSite > tMain) return { db: siteDb, res: agentState(siteDb, agentId, statusMap) };
+  return { db: mainDb, res: agentState(mainDb, agentId, statusMap) };
 }
 
 // União de stats por agente (§1): sessionCount SOMA os dois DBs; peakTokens é
@@ -1116,15 +1220,22 @@ function mergeAgentStats(a, b) {
 // Montagem global (spec §4/R4): '<detail> — sessão "<título>"'; a string de
 // idle do ramo morto ('Sessão ociosa — aguardando comandos') permanece para o
 // caso limbo (tool completed além do limiar — precedência 5).
-function globalState(db) {
+// statusMap (R-REC): mapa vivo {sid: entry} do serve — OPCIONAL (undefined ⇒
+// reconciliação morta por construção; contrato §5 retrocompat).
+function globalState(db, statusMap) {
   const ph = GLOBAL_ORIGIN_AGENTS.map(() => '?').join(', ');
   const live = db
     .prepare(`SELECT id FROM session WHERE agent IN (${ph}) ORDER BY time_updated DESC LIMIT 1`)
     .get(...GLOBAL_ORIGIN_AGENTS);
   if (!live) return null;
+  // Tiebreaker canônico R-REC (handoff §4.1 R-REC1(i) — ORDER BY time_updated
+  // DESC, id DESC): empate de time_updated não pode deixar ambíguo qual é o
+  // último part da sessão de exibição (p.id qualificado — a query tem JOIN com
+  // session, que também tem coluna id). A query da SESSÃO de exibição
+  // permanece INTACTA (o contrato congelou apenas a do part).
   const row = db
     .prepare(
-      'SELECT p.time_updated AS t, p.data AS d, s.title AS title FROM part p LEFT JOIN session s ON s.id = p.session_id WHERE p.session_id = ? ORDER BY p.time_updated DESC LIMIT 1'
+      'SELECT p.time_updated AS t, p.data AS d, s.title AS title FROM part p LEFT JOIN session s ON s.id = p.session_id WHERE p.session_id = ? ORDER BY p.time_updated DESC, p.id DESC LIMIT 1'
     )
     .get(live.id);
   if (!row) return { state: null, sessionId: live.id };
@@ -1134,10 +1245,12 @@ function globalState(db) {
     raw: row.d,
     quiet: Date.now() - row.t,
     info: partInfo(row.d),
+    map: statusMap,
     fmt: {
       trunc: 'Sessão truncada — teto de output atingido',
       errR5: (detail) => detail + title,
       errR4: (detail) => detail + title,
+      rec: (detail) => detail + title,
       work: (detail) => detail + title,
       done: (detail) => detail + title,
       idle: 'Sessão ociosa — aguardando comandos',
@@ -1154,13 +1267,18 @@ function globalState(db) {
 // no handoff BE): ramo 1 (≤10 s) passa a publicar done para último part
 // terminal (espelho da tabela — R1) e o sinal lastMessageFinish='length'
 // passa a valer também nessa janela.
-function agentState(db, agentId) {
+// statusMap (R-REC): mapa vivo {sid: entry} do serve — OPCIONAL (undefined ⇒
+// reconciliação morta por construção; contrato §5 retrocompat); threadado por
+// pickByAgent a partir de tick().
+function agentState(db, agentId, statusMap) {
   const s = db
     .prepare('SELECT id, title, time_updated FROM session WHERE agent = ? ORDER BY time_updated DESC LIMIT 1')
     .get(agentId);
   if (!s) return { state: { status: 'idle', task: 'Subagente ainda não executado' }, sessionId: null };
+  // Tiebreaker canônico R-REC (handoff §4.1 R-REC1(i) — ORDER BY time_updated
+  // DESC, id DESC; coluna id do schema part). Query da SESSÃO INTACTA.
   const p = db
-    .prepare('SELECT time_updated AS t, data AS d FROM part WHERE session_id = ? ORDER BY time_updated DESC LIMIT 1')
+    .prepare('SELECT time_updated AS t, data AS d FROM part WHERE session_id = ? ORDER BY time_updated DESC, id DESC LIMIT 1')
     .get(s.id);
   if (!p) return { state: { status: 'idle', task: 'Sessão "' + (s.title || agentId) + '" registrada, sem atividade' }, sessionId: s.id };
   const title = 'Sessão "' + (s.title || agentId) + '"';
@@ -1169,10 +1287,12 @@ function agentState(db, agentId) {
     raw: p.d,
     quiet: Date.now() - p.t,
     info: partInfo(p.d),
+    map: statusMap,
     fmt: {
       trunc: title + ' truncada — teto de output atingido',
       errR5: (detail) => title + ' — ' + detail,
       errR4: (detail) => title + ' — ' + detail,
+      rec: (detail) => title + ' — ' + detail,
       work: (detail) => title + ' — ' + detail,
       done: () => title + ' concluída',
       idle: title + ' encerrada',
@@ -1268,6 +1388,13 @@ async function tick() {
     siteDb = null;
   }
   if (!db && !siteDb) return;
+  // R-REC (contrato §3): o mapa vivo {sid: entry} é buscado UMA vez por tick
+  // (fetchServeStatusMap nunca lança — falha ⇒ null ⇒ reconciliação não roda
+  // neste tick, R-REC4/§2.6) e é threadado via pickByAgent/globalState para os
+  // dois paths de decisão. O tick() imediato do startup (bloco require.main
+  // abaixo) + o ciclo LOOP_MS dão o boot sweep de graça (R-REC9 — convergência
+  // em < 1 tick após o serve subir, sem intervenção manual).
+  const statusMap = await fetchServeStatusMap();
   try {
     const sources = buildSources();
     for (const src of sources) {
@@ -1278,12 +1405,12 @@ async function tick() {
       // atividade do drawer (antes ficava congelado no último valor).
       const kind = (!db && src.kind === 'global') ? 'byAgent' : src.kind;
       if (kind === 'byAgent') {
-        const picked = pickByAgent(db, siteDb, src.agent);
+        const picked = pickByAgent(db, siteDb, src.agent, statusMap);
         dbUse = picked.db;
         res = picked.res;
       } else {
         // R1: fonte global espelha o DB principal (GLOBAL_ORIGIN_AGENTS).
-        res = globalState(db);
+        res = globalState(db, statusMap);
       }
       if (!res) continue;
       // userEvents somente para fonte global (spec §4.5 — cards de subagente
@@ -1365,6 +1492,15 @@ module.exports = {
   latestActivity,
   pickByAgent,
   mergeAgentStats,
+  // demanda reconciliacao-estado-orfao (reconciliação de órfã — testáveis
+  // isoladamente; constantes leem env no load do módulo — re-require com env
+  // alterado refaz a config, padrão do harness de decisão):
+  fetchServeStatusMap,
+  isBusyOrRetry,
+  isReconcileEligiblePart,
+  RECONCILED_DETAIL,
+  ZOMBIE_GRACE_MS,
+  SERVE_STATUS_URL,
   DB,
   SITE_DB,
 };

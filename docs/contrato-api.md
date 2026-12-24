@@ -1523,3 +1523,23 @@ PUT (nunca sobrescritos/modificados/apagados):
   preservado); (c) PUT obsidian cria a estrutura no vault temp; re-PUT após
   edição do usuário preserva o conteúdo existente byte a byte; (d) produção
   3000/4096 intacta antes/depois; portas de teste livres ao fim.
+
+## Demanda reconciliacao-estado-orfao (2026-12-24) — seção vigente
+
+Nota: o bridge passa a emitir `status: "error"` com detail de reconciliação — núcleo EXATO `Interrompida por restart do servidor — re-delegação necessária` (montagem byAgent `Sessão "<título>" — <núcleo>`; global `<núcleo> — sessão "<título>"`) — quando a sessão do card está AUSENTE do mapa vivo do serve (ocioso), o último part é não-terminal e `quiet` (último part) excede a franquia (R-REC); shape do payload inalterado (`{status, task, waitingFor?, insights?, stats?}`), `'error'` já consta em `VALID_STATUS`, e o estado reconciliado NUNCA carrega `waitingFor` (omissão no push — o FE guarda com `status==='esperando' && waitingFor`, `public/app.js:3048-3052`; o merge do server preserva valor antigo por design, `server.js:248-258` — campo zumbi invisível, AC6).
+
+### 1. Envs novas (bridge)
+
+| Env | Default | Uso |
+|---|---|---|
+| `BRIDGE_SITE_API` | `http://localhost:3000` (invariante) | base da API do site consumida pelo bridge; override SOMENTE para instâncias isoladas de teste (precedente QA: porta ≥ 3123) — Q1 (handoff Produto §5.2) |
+| `BRIDGE_ZOMBIE_GRACE_SECONDS` | resolvida de `BRIDGE_IDLE_SECONDS` (default 120), mín. 1s | franquia R-REC em segundos; ausente/NaN/≤0 ⇒ fallback (AC8, padrão T19) |
+
+Consome (read-only) `GET http://127.0.0.1:{OPENCODE_SITE_PORT||4096}/session/status` — mapa vivo do serve (shape congelado no contrato chat §2: ocioso ⇒ chave ausente; `busy`/`retry` ⇒ entrada); timeout interno 4000 ms; qualquer falha (≠200, formato inválido, rede, timeout) ⇒ reconciliação OFF (R-REC4 — sem causa verificável, sem falso-positivo).
+
+### 2. Comportamento (R-REC) e QA
+
+- Precedência unificada em `decideLastPart`: 1 `truncated` > 2 R-REC > 3 (R5 ∨ R4) > 4 `esperando` > 5 R2 > 6 `done`/`idle`. `busy`/`retry` nunca reconcilia (AC5b); terminal não é sticky — recuperação natural no tick seguinte, sem marcador persistido (R-REC5/AC7); determinismo (R-REC12).
+- Tiebreaker canônico "último part": `ORDER BY time_updated DESC, id DESC` APENAS nas queries de part (`isLastPartInFinalizedMessage`, `globalState`, `agentState`); queries de sessão inalteradas.
+- `server.js`, rotas e endpoints: NENHUMA mudança (contrato.md v1.0 — bridge-only). Diff da demanda: `bridge.js` + esta seção.
+- QA: instância isolada portas 3125 (site) / 3128 (stub serve+mapa); bridge SEMPRE via cópia com API reescrita (`make-bridge-copy.js` ⇒ `bridge-harness.js`) ou `BRIDGE_SITE_API` setada — NUNCA o `bridge.js` do repo direto (default `:3000` = produção; incidente de contaminação 2026-12-24 registrado no handoff da demanda). Gates: `verify-string` (núcleo byte a byte), `decision-rrec` (26 casos), `run-legacy` (regressão ≡ baseline), `run-live` (P0–P7/AC1–AC8).
