@@ -240,6 +240,10 @@ usuário tem turns recentes (margem do SELECT = 16 mensagens DESC por tick).
 
 ## Demanda model_toggle (2026-12-22)
 
+> [2026-12-25 — config-provedores] A UI deste toggle saiu do chip `#chip-model`
+> (HUD) e migrou para o card `basalt` em Configurações → Provedores; as rotas
+> `/api/model*` desta seção permanecem INTACTAS. Ver seção config-provedores.
+
 Toggle do modelo Qwen4 no site (chip `#chip-model` + popover no FE; BE =
 `server.js`): API de controle do processo do modelo. Polling puro — bridge/SSE
 **não** mudam (arbitragens D1–D5 do TL, opção (a): popover inline; `iniciando`
@@ -1597,3 +1601,454 @@ Nota: fallback de provedor/cota POR agente. O site detecta erro de provedor/quot
 - Smoke BE executado (2026-12-24, isolado: porta 3199, envs temp — `AGENTS_DATA_FILE`/`SETTINGS_DATA_FILE`/`CHAT_DB_FILE`/`SERVE_SITE_DIR`/`OPENCODE_CONFIG_FILE` SEM BOM/`OPENCODE_MAIN_DB` inexistente — `--no-sim`, `FALLBACK_TEST_HOOK=1`): (a) GET vazio ⇒ 200 `{agents:{}}`; (b) `dismiss {}` ⇒ 400 `FALLBACK_BODY_INVALID`; desconhecido ⇒ 404 `FALLBACK_AGENT_NOT_FOUND`; `POST /api/fallback` ⇒ 405; (c) `__test notify` (guard online; global `acme/model-a` ≠ agent `acme/model-b`) ⇒ `active` com shape completo (§1); dismiss por uuid ⇒ 200; 2º notify ⇒ renovação borda 7 (`from/to` congelados, novo `episodeId`, `dismissedEpisodeId` antigo ⇒ bolha reaparece); (d) config COM BOM (parse falha) ⇒ `failed` borda 13 (`from/to:null`) — degradação correta; (e) logs `[fallback]` sem conteúdo de erro (AC-23); (f) sem processos órfãos nas portas ao fim.
 - Pendente QA (requer serve+sessão reais — ciclo completo): cleanup/revert (body do revert + `DELETE`), nomes de campo REAIS da mensagem falha (`data.model`/`providerID`/`modelID` consumidos via `observed`), forma dos parts (`tool`/`tool.name`), sinal de sucesso do scan (`finish` vs `time.completed`), modo `cycle` com `sessionId` real, injeção real nos dois ramos do POST 200, SSE+FE end-to-end, purge com card real removido.
 - Limitações conhecidas (registros p/ QA): (1) erros ANTERIORES ao boot não disparam (cursor nasce em `Date.now()`) — por design; (2) reset de sessão nova cobre apenas sessões top-level (filhas não resetam — borda 9); (3) `__test cycle` com `sessionId` inexistente ⇒ `failed` no pré-voo (sem crash).
+
+## Demanda config-provedores (2026-12-25) — seção vigente
+
+Entrega 3 — Configurações → Provedores: CRUD de provedores + gestão segura de
+chaves em 3 camadas (base versionada / overrides / segredos `.env`) + migração do
+controle do Qwen4 do chip do HUD (`#chip-model`) para o card `basalt`. Contrato
+congelado pelo Tech Lead com base na spec do Produto (44 ACs) e nas decisões do
+usuário de 2026-12-25: gate **P1 — opção A** (+ 3 ajustes obrigatórios:
+`DisableDelayedExpansion`, saneamento de valores no BE, gerador do `.cmd`
+respeitando `PROVIDER_SECRETS_FILE`), **P2** (+ invalidação do cache de modelos
+em PUT/DELETE de provedor), **P3** (manter `#chip-model-live` intacto) e
+**D1–D9 aprovados** (+ detalhe D2: npm pré-preenchido no form do FE; detalhe D5:
+chave curta no jsonc ↔ id completo na API). **Fora de escopo:**
+`E:\Obsidian\Cofre-opencode\`, `AGENTS.md` global, `git push`, edição direta na
+`main`, produção (`:3000`/`:4096`/`:8080` — QA jamais aciona o Basalt real).
+
+### 0. Convenções transversais (literais congelados — precedentes do repo)
+
+- Rotas novas vivem DENTRO de `handleSettingsApi` (`parts[1] === 'settings'`); SEM
+  guard 503 de serve (settings é file-based — funciona com serve `:4096` fora do
+  ar). Literais do dispatcher: método errado ⇒ 405 `método não permitido`; rota
+  inexistente / partes ≥ 5 com travessias ⇒ 404 `rota não encontrada`.
+- Corpo via `readBody`: JSON malformado ⇒ 400 `JSON inválido`; > 1 MB ⇒ 400
+  `payload muito grande`.
+- **Lock de escrita ÚNICO compartilhado** `configWriteLock` (settings/agents/
+  providers): ocupado ⇒ 409 `operação de configuração em andamento — aguarde`
+  (adquirido ANTES do primeiro await). GETs e `POST .../test` são read-only, SEM
+  lock. O lock do engine (`modelState.phase`, rotas `/api/model*`) é
+  INDEPENDENTE — nenhum 409 cruzado entre engine e settings.
+- **Segredo**: o valor de chave NUNCA aparece em resposta de API, log, erro ou
+  Obsidian — apenas nomes de variável de ambiente e booleanos (`hasKey`).
+- Config ilegível ⇒ 500 `não foi possível ler a configuração do opencode:
+  <motivo ≤120>` (mesmo literal do `GET /api/model-config`; variantes existentes:
+  `JSON malformado`, `formato inesperado`). Falha de ESCRITA ⇒ 500 `não foi
+  possível gravar a configuração: <motivo ≤120>` (precedente `modelConfigWriteErr`).
+- **Id de provedor**: `^[a-z0-9][a-z0-9-]{0,63}$` (minúsculo; sem
+  underscore/ponto/barra/`..`); segmento CRU da URL, jamais compõe caminho;
+  inválido ⇒ 400 `provedor desconhecido: <id>` (não diferencia "inválido" de
+  "inexistente" — não vaza informação).
+- **Id de modelo**: `MODEL_ID_RE = /^[a-z0-9-]+\/[a-z0-9._-]+$/` — forma COMPLETA
+  `provider/model` (mesma forma dos `items` de `/api/model-config`).
+
+### 1. `GET /api/settings/providers` (nova — read-only, SEM lock)
+
+**200**:
+
+```json
+{
+  "providers": [
+    {
+      "id": "basalt",
+      "name": "Basalt (local)",
+      "npm": "@ai-sdk/openai-compatible",
+      "baseURL": "http://127.0.0.1:8080/v1",
+      "models": ["basalt/qwen4"],
+      "hasKey": false,
+      "isLocalManaged": true,
+      "custom": false,
+      "overridden": false
+    }
+  ]
+}
+```
+
+- Campos por item: `id` (string); `name` (string — display; default do config ou do
+  override); `npm` (string|null — null quando o provedor base não declara);
+  `baseURL` (string|null); `models` (array de strings na forma COMPLETA
+  `provider/model` — D5); `hasKey` (bool — D8: `true` somente quando há variável
+  NÃO-VAZIA `APART_PROV_<ID>_KEY` no `.env` resolvido; `basalt` local ⇒ `false`);
+  `isLocalManaged` (bool — `true` apenas para o provedor casado com o engine local
+  gerenciado pelo site, hoje `basalt`); `custom` (bool — `true` para provedores
+  criados via UI/override); `overridden` (bool — `true` para provider da base
+  patcheado por `provider-overrides.json`).
+- **Composição da lista (determinística)**: (a) providers resolvidos via
+  `opencodeConfigFile()` (resolução de 3 níveis existente — em operação normal, a
+  instância ⇒ `basalt`), na ordem do config; depois (b) customs de
+  `data\provider-overrides.json` em ordem ALFABÉTICA por id.
+- O GET NUNCA expõe `apiKey`, valor de chave ou referência `{env:...}` resolvida
+  (expor a forma `{env:APART_PROV_<ID>_KEY}` — nome de variável — é aceitável; o
+  valor, jamais).
+- **Erros / degradação**: config ilegível ⇒ 500 literal do §0;
+  `provider-overrides.json` ausente/corrompido/ilegível ⇒ degradação silenciosa
+  para "sem overrides" (precedente EB14 de `agent-overrides.json` — NUNCA 500, o
+  site continua respondendo com a base); `.env` ausente/ilegível ⇒ `hasKey:false`
+  para todos (silencioso — ausência é estado legítimo).
+
+### 2. `PUT /api/settings/providers/:id` (nova — upsert: patch de conhecido, criação de custom)
+
+**Corpo** (todos os campos opcionais; ao menos UM presente — caso contrário 400
+estrutural):
+
+```json
+{
+  "name": "string (display, ≤ 120 chars)",
+  "npm": "string (pacote, ≤ 200 chars)",
+  "baseURL": "string (URL http/https, ≤ 2048 chars)",
+  "models": ["provider/model", "..."],
+  "apiKey": "string (segredo, ≤ 4096 chars) — opcional",
+  "clearKey": true — opcional
+}
+```
+
+**Regras de campo**:
+- `:id` fora da regex do §0 ⇒ 400 `provedor desconhecido: <id>` (segmento cru).
+- `:id` conhecido (base ou custom) ⇒ PATCH (gravado em `data\provider-overrides.json`);
+  id novo ⇒ **criação** — D2: exige `baseURL` E `npm` não-vazios (`models`
+  opcional). PUT com id válido inexistente CRIA (não há 404 nesta rota).
+- `apiKey` omitida OU string vazia/de espaços ⇒ **PRESERVA** o segredo existente
+  (não grava, não apaga). Válida não-vazia ⇒ grava var `.env` + referência jsonc.
+- `clearKey:true` + `apiKey` no mesmo corpo ⇒ 400 `clearKey não pode ser combinado
+  com apiKey` (D4) — NENHUM arquivo tocado (validação estrutural antes de escrita).
+- `clearKey:true` sozinho, sem var no `.env` ⇒ etapa no-op; se nada mais mudou ⇒
+  200 SEM `note` e SEM tocar arquivo (precedente `modelConfigPut`).
+- Patch de `baseURL` em `isLocalManaged` ⇒ 400 `baseURL do provedor local
+  gerenciado não pode ser alterada` (D1 estendido — engine é infra do site).
+  `name`/`models` de basalt: patch permitido (vai para override).
+- `baseURL`: http/https obrigatório, parseável, ≤ 2048, path permitido (ex. `/v1`);
+  **credencial embutida (`userinfo@`) REJEITADA** (D3). `npm`: chars
+  `[A-Za-z0-9@._/-]` (suporta `@scope/name`), ≤ 200, não-vazio. `name`: ≤ 120,
+  sem exigência de charset (display); ausente não toca.
+- `models`: cada item casa com `MODEL_ID_RE` E o segmento provedor DEVE igualar
+  `:id` (senão 400 `modelo indisponível: <modelo>` — precedente C18: o erro leva o
+  MODELO); dedup preservando primeira ocorrência/ordem; array vazio válido (limpa
+  os models — assignment órfão visível na UI, EB7, sem cascata silenciosa).
+
+**D5 execução (usuário 2026-12-25) — chave curta no jsonc ⇄ id completo na API**:
+`opencode.jsonc` e `provider-overrides.json` guardam as **chaves curtas** em
+`provider.<id>.models` (ex.: default `qwen4`); a API (GET `providers.models`,
+merge de `/api/model-config`, seletor da seção Agentes) emite sempre o **completo**
+`<id>/<chave>`. Escrita (BE): item recebido que já começa com `<id>/` tem o
+prefixo REMOVIDO uma única vez antes de gravar. Leitura (BE): prefixo `<id>/`
+ACRESCENTADO uma única vez. **Proibida duplicação de prefixo**
+(`provider/provider/model` — validar nos dois sentidos).
+
+**Saneamento de valores do `.env` (ajuste obrigatório do usuário — gate P1)**: ao
+gravar `apiKey` em `.instance\secrets\.env`, o BE **rejeita com 400**
+`apiKey inválida — informe uma string até 4096 caracteres` valor contendo aspas
+duplas (`"` — quebraria o parsing `set "%%K=%%V"` do `.cmd`), CR (`\r`), LF
+(`\n`) ou qualquer caractere de controle (< 0x20 ou 0x7F); estourar 4096 cai no
+mesmo literal. Chave da linha casa com a regex estrita `^APART_PROV_[A-Z0-9_]+_KEY$`.
+
+**Literais 400 congelados (PT-BR, padrão do repo)**:
+
+| Situação | Status | Literal |
+|---|---|---|
+| corpo/tipos inválidos ou nenhum campo | 400 | `corpo inválido — envie ao menos um de: name, npm, baseURL, models, apiKey, clearKey` |
+| id fora da regex/allowlist | 400 | `provedor desconhecido: <id>` |
+| criação sem `baseURL` ou `npm` | 400 | `criação de provedor exige baseURL e npm` |
+| `baseURL` não http/https ou inválida | 400 | `baseURL inválida — use http:// ou https:// com endereço válido` |
+| `baseURL` com credencial embutida | 400 | `baseURL inválida — não é permitido credencial na URL` |
+| `npm` vazio/inválido (chars fora de `[A-Za-z0-9@._/-]`) | 400 | `npm inválido — informe o pacote do provedor` |
+| item de `models` fora de `MODEL_ID_RE` ou segmento ≠ `:id` | 400 | `modelo indisponível: <modelo>` |
+| `apiKey` com `"`/CR/LF/controle ou > 4096 | 400 | `apiKey inválida — informe uma string até 4096 caracteres` |
+| `clearKey` + `apiKey` combinados | 400 | `clearKey não pode ser combinado com apiKey` |
+| `baseURL` patch em `isLocalManaged` | 400 | `baseURL do provedor local gerenciado não pode ser alterada` |
+| JSON inválido / payload grande | 400 | via `readBody` (`JSON inválido` / `payload muito grande`) |
+
+**Ordem de execução CONGELADA** (precedente `modelConfigPut`/`agentsSettingsPut`):
+lock (antes do primeiro await) ⇒ `readBody` ⇒ FASE A estrutural (tipos/limites) ⇒
+FASE B semântica (id, baseURL, npm, models, saneamento de apiKey) ⇒ (1) escrita em
+`data\provider-overrides.json` (persistence-first; `mkdirSync recursive` + `.tmp` +
+rename; auto-limpeza quando o estado fica no-op) ⇒ (2) escrita da key no `.env`
+quando `apiKey` não-vazia fornecida (var `APART_PROV_<ID>_KEY`; diretório criado
+com `mkdirSync recursive`) ⇒ (3) merge cirúrgico no jsonc DA INSTÂNCIA
+(`.instance\config\opencode\opencode.jsonc`): entrada do provider com
+`"apiKey": "{env:APART_PROV_<ID>_KEY}"` quando `hasKey`, valor base caso
+contrário; `clearKey` REMOVE a referência (volta ao estado sem-chave) ⇒ (4)
+**invalidação do cache de sucesso de `listOpenCodeModels`** (`modelsCache = null`
+— P2/usuário 2026-12-25: modelo recém-cadastrado aparece IMEDIATAMENTE em
+Configurações → Agentes, sem depender de `?refresh=1`) ⇒ `200`.
+
+**Respostas de sucesso**: `200 { "ok": true, "note": "Provedores salvos. As mudanças valem após reiniciar o opencode do site — use o botão do bloco \"Runtime opencode\" ou reinicie o serve do site (scripts\\start-serve.ps1)." }` SEM
+echo (o FE refaz o GET). Sem ação efetiva ⇒ `200 { "ok": true }` SEM `note` e SEM
+tocar arquivo. **NUNCA há auto-restart** (o site não reinicia opencode/serve após
+escrita de provedor).
+
+**Erros de escrita**: falha em qualquer etapa ⇒ 500 `não foi possível gravar a
+configuração: <motivo ≤120>`; etapas já gravadas PERMANECEM (retry idempotente —
+mesmo padrão da Entrega 2). Concorrente ⇒ 409 lock compartilhado.
+
+**O que NUNCA é tocado**: `config-site\opencode.jsonc` (base versionada — camada 1
+só muda via fluxo git humano), `~\.config\opencode\**` (global — bloqueio
+explícito; escrita SEMPRE na instância sob lock), `AGENTS.md` da instância (bloco
+`apart-obsidian`), `auth.json`. O deny `**\.env` / `**\.env.*` em
+`permission.external_directory` (presente na base versionada) DEVE ser preservado
+pelo `Sync-Config`/merge — nunca removido.
+
+### 3. `DELETE /api/settings/providers/:id` (nova)
+
+- `:id` fora da regex/allowlist ⇒ 400 `provedor desconhecido: <id>`.
+- Provider `isLocalManaged` (basalt) ⇒ 400 `provedor local gerenciado — não pode
+  ser removido` (D1).
+- **Em uso** (modelo padrão global OU qualquer um dos 7 agents com modelo efetivo
+  `<id>/...` — enumeração pela MESMA cadeia de resolução do `GET /api/model-config`:
+  `agent-overrides.json` > `agent.<id>.model` do config resolvido > padrão global;
+  sem hardcode novo) ⇒ **409-em-uso** com enumeração (D9 — literais congelados):
+  - com agentes: `409 { "error": "provedor em uso por: <id1>, <id2> — remova o uso antes de excluir." }` (ids ALFABÉTICOS);
+  - só o padrão global: `409 { "error": "provedor em uso pelo modelo padrão global — remova o uso antes de excluir." }`;
+  - agentes TÊM precedência sobre a menção ao global (lista de agentes quando ≥ 1).
+- Lock compartilhado ocupado ⇒ 409 `operação de configuração em andamento — aguarde` (distinto do 409-em-uso pelo literal).
+- **Etapas de remoção (ordem)**: lock ⇒ whitelist ⇒ trava isLocalManaged ⇒ trava
+  em-uso ⇒ (1) remove entrada de `data\provider-overrides.json` (+ auto-limpeza:
+  arquivo removido quando fica no-op — precedente EB14) ⇒ (2) remove a var
+  `APART_PROV_<ID>_KEY` do `.env` ⇒ (3) merge cirúrgico remove a entrada do
+  provider no jsonc da instância SOMENTE se existir ⇒ (4) **invalida o cache de
+  `listOpenCodeModels`** (P2) ⇒ `200 { "ok": true, "note": "<mesmo hint do PUT>" }`
+  SEM echo.
+- Regra dura de remoção: DELETE só remove o que a UI criou ou patcheou. Provider
+  da base NÃO patcheado (não-local) ⇒ tratado como inexistente na lista de
+  remoção ⇒ 400 `provedor desconhecido: <id>` (a base versionada NUNCA é apagada
+  por API — camada 1 só muda via git). Id conhecido sem nada a remover (custom já
+  ausente do override) ⇒ mesmo 400. NÃO há caso 200-idempotente nesta rota.
+- Falhas de escrita ⇒ 500 `não foi possível gravar a configuração: <motivo ≤120>`
+  (etapas anteriores podem já ter gravado — retry idempotente).
+
+### 4. `POST /api/settings/providers/:id/test` (nova — read-only, SEM lock; probe com timeout)
+
+- Corpo: NÃO exigido (testa o estado SALVO — escopo mínimo; diferente do
+  `/obsidian/test`, que testa valores do form).
+- `:id` desconhecido ⇒ 400 `provedor desconhecido: <id>`.
+- Probe: `GET <baseURL>/models` com normalização de barra final (`http://x/v1` e
+  `http://x/v1/` ⇒ `http://x/v1/models`), timeout **4000 ms**. SEM lock (operação
+  imutável — precedente `settingsObsidianTest`). `baseURL` com query string:
+  validação aceita; probe usa a URL como informada + `/models` (comportamento
+  honesto do serviço — sem regra adicional).
+- **SEMPRE 200** para request bem-formado: falha de conexão é RESULTADO, não erro
+  HTTP (precedente obsidian/test). Shape:
+  `{ "ok": <bool>, "status": <int|null>, "latencyMs": <int|null>, "message": "<literal>" }`.
+- **Literais por cenário (congelados — PT-BR; sem corpo de erro do upstream; sem
+  qualquer traço de chave)**:
+  - Sucesso (2xx/3xx): `ok:true`, `status` e `latencyMs` preenchidos —
+    `Conexão OK (<status> em <latencyMs> ms).`
+  - Conexão recusada/DNS/ilegível: `ok:false, status:null` —
+    `Não foi possível conectar — verifique o endereço e se o serviço está no ar.`
+  - Timeout (> 4 s): `ok:false, status:null` —
+    `Tempo esgotado (> 4 s) — o serviço não respondeu.` (probe abortado — nada pendurado)
+  - HTTP 4xx/5xx (inclui 401/403 por chave errada/ausente): `ok:false,
+    status:<código>` — `O serviço respondeu <status> — verifique a URL e a chave.`
+- Autenticação do probe: quando o provider tem chave resolvida, o probe PODE usá-la
+  para validar auth real; a resposta NUNCA ecoa a chave (apenas status/latency/
+  message) e o probe nunca loga a chave.
+- `basalt` com engine desligado ⇒ cenário "conexão recusada" (mensagem honesta — o
+  card mostra o estado do engine via `GET /api/model`, não via teste).
+
+### 5. Rotas PRESERVADAS INTACTAS (única mudança: merge/invalidação indicados)
+
+- `GET /api/model`, `POST /api/model/start|stop` — shapes/literais/locks da seção
+  model_toggle + extensão `progress` do agent-model-config PERMANECEM: start com
+  probe já online ⇒ no-op de sucesso (NÃO reinicia); 409 `Operação em andamento no
+  Qwen4 — aguarde.` (`MODEL_LOCK_MSG`); 500 `não foi possível iniciar o Qwen4:
+  <motivo>.` / `não foi possível encerrar o Qwen4: <motivo>.`; stop com nada vivo
+  ⇒ no-op. Lock do engine INDEPENDENTE do `configWriteLock`.
+- `GET /api/model-config(?refresh=1)` — shape inalterado
+  `{ globalModel, agents: [{id, model}|null ... ordem alfabética], models: { items, error, cachedAt } }`. **ÚNICA mudança desta entrega (F6/D5 + P2/usuário)**:
+  (i) `models.items` passa à união DETERMINÍSTICA — saída da CLI primeiro (ordem
+  existente), depois os modelos dos providers resolvidos na instância
+  (`provider-overrides.json` + jsonc da instância) que NÃO estejam na CLI, dedup
+  por string exata, lado instância em ordem alfabética por `provider/model`
+  (chave curta → id completo conforme D5-execução); (ii) o cache de SUCESSO (TTL
+  10 min, single-flight, `?refresh=1` ignora; falha nunca cacheia — `items:null` +
+  `error` PT-BR) é **invalidado** em PUT/DELETE de provedor com sucesso (§2/§3
+  etapa final) — modelo recém-cadastrado aparece imediatamente em Configurações →
+  Agentes sem `?refresh=1`. Itens continuam filtrados por `MODEL_ID_RE`;
+  consumidor congelado `chat.js` (D2-A) não sabe da mudança.
+- `POST /api/settings/opencode/restart` (409 `Reinício do opencode já em
+  andamento — aguarde.`; backoff `[5000, 10000, 20000, 30000, 30000]`;
+  single-flight com o laço de health), `GET /api/fallback`, `POST /api/fallback/dismiss`, SSE `fallback` (payload mínimo `{type:'fallback',agentId}` — FE
+  re-consulta), `GET|PUT /api/settings/agents`, `DELETE /api/settings/agents/<id>`,
+  `GET /api/settings`, `POST /api/settings/obsidian/test`, `PUT /api/settings/obsidian` — INTACTAS (Entregas 1/2). Compartilham o `configWriteLock`
+  com as rotas novas de providers (409 cruzado é ESPERADO e correto).
+
+### 6. Persistência — 3 camadas (regra central)
+
+| Camada | Arquivo | Env de QA | Conteúdo | Regra |
+|---|---|---|---|---|
+| 1. Base versionada | `config-site\opencode.jsonc` | — (via `Sync-Config`) | Providers SEM segredo (dummy não-secreto, ex. basalt `"local"`); deny `**\.env` / `**\.env.*` em `permission.external_directory` | A UI JAMAIS escreve aqui. Template clonado para a instância a cada boot (`Sync-Config` — clobber intencional). Mudanças só via fluxo git humano. |
+| 2. Overrides/metadados | `data\provider-overrides.json` | `PROVIDERS_OVERRIDES_FILE` (trim; vazia/ausente ⇒ `<repo>\data\provider-overrides.json`) | Patches de providers da base (name/models — chaves CURTAS, D5-exec) + entries completas de customs (id, name, npm, baseURL, models) — SEM segredo | `mkdirSync recursive` + `.tmp` + rename (precedente `agent-overrides.json`). Auto-limpeza quando no-op. Ausente/corrompido ⇒ degrada em silêncio ("sem overrides", EB14 — NUNCA 500). Gitignored via `data/`. |
+| 3. Segredos | `.instance\secrets\.env` | `PROVIDER_SECRETS_FILE` (trim; vazia/ausente ⇒ `<repo>\.instance\secrets\.env`) | Linhas dotenv `APART_PROV_<ID>_KEY=<valor>` (`#` comentário, linha em branco ignorada) | `mkdirSync recursive` no primeiro `apiKey`. Gitignored (`.instance/` já coberto pelo `.gitignore` do repo — confirmado). Valores saneados conforme §2 (sem `"`/CR/LF/controle). Valor JAMAIS logado/ecoado/errado/Obsidian. |
+
+- **Nome da variável**: `APART_PROV_` + id em UPPER com `-`→`_` + `_KEY`
+  (regex `^APART_PROV_[A-Z0-9_]+_KEY$`). Mapeamento INJETIVO — ids não contêm `_`,
+  logo não há colisão entre ids distintos (ex. `my-prov` vs `my-prov-x` ⇒ vars
+  próprias).
+- **Referência no jsonc da instância** (`.instance\config\opencode\opencode.jsonc`)
+  para provider com chave (`hasKey:true`): `"apiKey": "{env:APART_PROV_<ID>_KEY}"`
+  — NUNCA plaintext. `{env:VAR}` é SUPORTADO no binário vendorizado 1.18.18
+  (regex `/\{env:([^}]+)\}/g`, ordem `o.env?.[n] ?? process.env[n]`, alcança
+  `options.apiKey` de `@ai-sdk/openai-compatible`; `${VAR}` estilo shell NÃO é
+  substituído — irrelevante). Sem chave: valor base (ex. dummy `"local"`) ou
+  ausente.
+- **Degradação honesta**: `.env` (ou a var) faltando no boot ⇒ opencode resolve
+  `{env:VAR}` como string vazia ⇒ provider inutilizável até a chave ser definida — o
+  site NÃO quebra; `/test` reporta honestamente (401/403 ou conexão). `start-serve.ps1` emite WARNING com nome de var apenas (nunca valor).
+- **Proibido expressamente**: gravar segredo em camada 1/2; escrever em
+  `~\.config\opencode\**` (global); ecoar/chavear valor em GET, PUT, DELETE, test,
+  logs ou Obsidian; tocar `AGENTS.md` (bloco `apart-obsidian`) e `auth.json`.
+
+### 7. Pipeline `scripts\start-serve.ps1` (ordem congelada — **P1 opção A aprovada pelo usuário**)
+
+`Invoke-Start`: shutdown escopado → `Ensure-Runtime` (pin `version.lock.json` =
+opencode-ai@1.18.18) → `Sync-Config` (reseta a instância a partir de
+`config-site\` — clobber intencional) → **`Apply-Provider-Overrides` (NOVA)** →
+`Apply-Agent-Overrides` (existente) → geração do `.cmd` (com o loader de segredos
+— abaixo) → spawn do serve `:4096` → `Wait-ServeReady` (≤ 15 s).
+
+**Por que o loader vive DENTRO do `.cmd` (achado do gate P1)**: a cadeia de spawn é
+`.cmd`+`.vbs` → `Invoke-CimMethod Win32_Process.Create` (WMI) → `wscript.exe //B`
+→ `WScript.Shell.Run "cmd /c"` — o env do PowerShell chamador NÃO propaga pela
+cadeia WMI (evidência: o próprio script repõe as XDG dentro do `.cmd`
+— `start-serve.ps1` L679-681 — porque os `$env:` de L654-656 não alcançam o
+processo detached). O restart in-app (`spawnServeScript`, que passa
+`env:{...process.env}`) é cortado pelo mesmo salto WMI. ⇒ "carregar `.env` no
+ambiente antes do spawn" NÃO funciona literalmente; a opção A carrega o arquivo em
+runtime no `.cmd` gerado (cobre os DOIS caminhos de start — o `.cmd` é regenerado
+em todo Start, inclusive no restart via UI).
+
+**`.cmd` gerado (congelado)** — linhas na ordem:
+1. `@echo off` (impede vazamento em stdio/logs — `spawnServeScript` captura o tail
+   para log; "o script nunca imprime segredos");
+2. `setlocal DisableDelayedExpansion` (**ajuste obrigatório do usuário** —
+   delayed expansion DESLIGADA protege `!` em valores de chave: `for /f` + `set`
+   com `!` intacto);
+3. `cd /d "<repo>"`;
+4. `set "XDG_CONFIG_HOME=..."` / `XDG_DATA_HOME` / `XDG_STATE_HOME` (existentes ×3);
+5. **Loader de segredos** (caminho resolvido em TEMPO DE GERAÇÃO: env
+   `PROVIDER_SECRETS_FILE` com trim — QA — senão default `<repo>\.instance\secrets\.env`):
+   `if exist "<caminho>" for /f "usebackq eol=# tokens=1,* delims==" %%K in ("<caminho>") do set "%%K=%%V"`
+   — o `.cmd` leva APENAS O CAMINHO do arquivo, nunca os valores; ausente ⇒ no-op
+   limpo (zero warnings — estado legítimo);
+6. linha serve (existente, `> "<out.log>" 2> "<err.log>"`).
+
+- **Cross-check de referências (WARNING por NOME apenas)**: para cada referência
+  `{env:VAR}` presente no jsonc da instância cuja VAR não exista como chave no
+  `.env` ⇒ WARNING `chave <VAR> ausente para o provedor <id>` e segue (opencode
+  resolve como vazio — §6). Linha inválida no `.env` (chave fora de
+  `^[A-Z][A-Z0-9_]*$`) ⇒ WARNING (só o nome) + skip. **Valor jamais impresso.**
+- **`Apply-Provider-Overrides`** (espelha `Apply-Agent-Overrides`): lê
+  `data\provider-overrides.json` (MESMA resolução de env do BE); AUSENTE ⇒
+  silêncio total (no-op, zero escrita); CORROMPIDO ⇒ WARNING alto + start SEGUE
+  com a base versionada (nunca lança; conteúdo jamais impresso); ids fora de
+  `^[a-z0-9-]+$` ⇒ WARNING + skip (guard de path-safety, precedente
+  agent-overrides); entries custom ⇒ cria/injeta o bloco provider no jsonc da
+  instância (`npm`, `options.baseURL`, `models` — chaves CURTAS, `apiKey:
+  "{env:APART_PROV_<ID>_KEY}"` quando houver key esperada); patches de base ⇒
+  aplicados por cima do que o Sync acabou de clonar; escrita jsonc:
+  `ConvertTo-Json -Depth 32` + `\n` final, UTF8 SEM BOM, `.tmp` + `Move-Item -Force`;
+  NUNCA altera `SyncOk`; NUNCA toca `AGENTS.md`/`auth.json`; preserva o deny
+  `**\.env`/`**\.env.*` do `permission.external_directory`.
+- **`scripts\start-site.ps1`**: acrescentar pass-through de `PROVIDERS_OVERRIDES_FILE`
+  e `PROVIDER_SECRETS_FILE` ao `.cmd` do server (precedente L157 `AGENTS_DATA_FILE`:
+  `if ($env:PROVIDER_SECRETS_FILE) { $lines += ('set "PROVIDER_SECRETS_FILE=...') }`)
+  — isolam o harness QA (as envs são lidas direto do environment do processo node;
+  harness que sobe o site via `start-site.ps1` depende do pass-through).
+- Restart do serve via UI (`/api/settings/opencode/restart`) reexecuta Stop+Start ⇒
+  pipeline completo roda de novo (estado convergente via `Sync-Config` +
+  reaplicação — padrão validado na Entrega 2).
+
+### 8. Front-end — migração do controle Qwen4 + painel Provedores (regras de negócio; UI/UX é do Front-end)
+
+- **Remoção do HUD**: botão `#chip-model` (`public\index.html` L43), popover e
+  `hudModelLine` (`public\app.js` L498-501, inserida em `#hud-metrics`) MIGRAM para
+  o card `basalt`. **`#chip-model-live` (`index.html` L63) PERMANECE INTACTO**
+  (P3/usuário) — é compartilhado por `modelAnnounce` (`app.js` L526-528) e
+  `fallbackAnnounce` (L3029-3032, AC-26 da demanda fallback-provedor-cota);
+  removê-lo silenciaria os announcements de a11y do fallback.
+- **`chat.js`/fallback/SSE NÃO afetados**: o chip não tem referências no `chat.js`;
+  o fallback chega por push do app.js (`chat.syncFallback` L3060-3063; SSE
+  `fallback` L3408 → `fetchFallback()`). Bloco de fallback (app.js L2980+) e rotas
+  `/api/fallback*` preservados.
+- **Card `basalt`** (seção Provedores do painel de Configurações): estado do motor
+  em tempo real via `GET /api/model` (mesma máquina de estados
+  offline/online/iniciando/parando/erro + `message` + `progress.percent`);
+  Iniciar/Parar reaproveitam `POST /api/model/start|stop` (NENHUMA rota nova;
+  restart = stop→start, ou start se offline).
+- **D7 — confirmação explícita nos DOIS botões** antes do POST: Iniciar ⇒ aviso de
+  carregamento do modelo local na GPU (~25–60 s, consumo de GPU); Parar ⇒ aviso de
+  encerramento do processo local e de que turnos em andamento podem ser
+  interrompidos — no site E em outros consumidores do engine local (TUI). Redação
+  exata é do FE; a semântica é regra de negócio. Cancelar ⇒ nenhum POST.
+- **409 do engine**: ao receber `409 { error: 'Operação em andamento no Qwen4 — aguarde.' }` o card exibe a literal do BE (sem mensagem própria) e NÃO dispara segunda operação.
+- **D6 — polling**: `GET /api/model` é polled SOMENTE com a seção Provedores
+  ABERTA (abrir ⇒ consulta imediata + ritmo 5 s estável / 2 s transitório —
+  precedentes do chip: 5000/2000 ms; fechar ⇒ para). Zero polling em background
+  com seção fechada.
+- **Timeouts de segurança preservados** (constantes FE existentes): start 120 s,
+  stop 10 s, tolerância de falha de consulta 3 GETs — mesma semântica do chip
+  anterior, relocada para o card.
+- **Hint de reinício**: PUT/DELETE retornam `note` (§2/§3) — o card/hint informa
+  que as mudanças valem após reinício (botão do bloco "Runtime opencode" já existe
+  na seção Agentes — reaproveitado); o site NUNCA reinicia opencode/serve
+  automaticamente após escrita de provedor.
+- **D2 execução (usuário 2026-12-25)**: o formulário de criação de provedor
+  PRÉ-PREENCHE o pacote `npm` com `@ai-sdk/openai-compatible` (editável).
+- **A11y/console**: announcements do drawer/fallback inalterados; zero erros de
+  console desktop/mobile; hierarquia/espaçamento/contraste/seguem os padrões reais
+  do repo (critério binário C1/C6 do §11).
+
+### 9. Envs novas + QA (isolamento obrigatório)
+
+- `PROVIDERS_OVERRIDES_FILE` — caminho do override (BE + `Apply-Provider-Overrides`);
+  `PROVIDER_SECRETS_FILE` — caminho do `.env` (BE + gerador do `.cmd` + cross-check
+  do PS1). Trim; vazia/ausente ⇒ defaults da tabela do §6. Pass-through no
+  `.cmd` do `start-site.ps1` para o harness (§7).
+- **QA 100%% isolado**: harness sobe site/serve em portas e arquivos temporários
+  (precedentes Entrega 1/2: `AGENTS_DATA_FILE`, `SETTINGS_DATA_FILE`, `CHAT_DB_FILE`,
+  `SERVE_SITE_DIR`, `OPENCODE_CONFIG_FILE`, `OPENCODE_MAIN_DB`, stubs de models);
+  rotas `/api/settings/providers*` testadas com stubs/probes locais.
+- **PRODUÇÃO INTOCADA**: QA JAMIS aciona o Basalt real (`:8080`), o serve de
+  produção (`:4096`) nem o site de produção (`:3000`); reinício de stack de
+  produção só com autorização explícita do usuário. `git push` VEDADO nesta
+  demanda; merge na `main` somente via DevOps após aprovação do QA.
+
+### 10. Ajustes de Contrato (registro do congelamento — 2026-12-25)
+
+- [AJUSTE] Seção **model_toggle** (2026-12-22): UI do toggle migrada do chip
+  `#chip-model` (HUD) para o card `basalt` (Configurações → Provedores); anotado no
+  topo da seção histórica. Rotas `/api/model*` INTACTAS.
+- [AJUSTE] Seção **agent-model-config** (2026-12-22) §2 `GET /api/model-config`:
+  `models.items` ganha merge determinístico F6/D5 + invalidação de cache em
+  PUT/DELETE de provedor (P2/usuário). Shape/status/literais inalterados.
+- [NOVO] Seções 1–4: rotas `/api/settings/providers` (GET/PUT/DELETE/test).
+- [NOVO] Seção 6: persistência 3 camadas + convenção `{env:APART_PROV_<ID>_KEY}`.
+- [NOVO] Seção 7: pipeline `start-serve.ps1` com `Apply-Provider-Overrides` +
+  loader de segredos no `.cmd` (opção A — decisão de gate do usuário; mecanismo
+  "carregar env antes do spawn" descartado por incompatibilidade com a cadeia WMI —
+  evidência em `diagnostico.md` da demanda).
+- D1–D9: todos os defaults do Produto APROVADOS pelo usuário (2026-12-25), com os
+  detalhes de execução D2 (npm pré-preenchido, §8) e D5 (chave curta ⇄ id completo,
+  §2) congelados acima.
+
+### 11. QA — critérios de aceite (resumo binário; detalhe completo no handoff do Produto)
+
+- **C1** — Chip removido do HUD; card basalt com start/stop, confirmação D7 nos dois
+  botões, 409 exibindo literal do BE, polling D6 (só seção aberta) — tudo SEM
+  acionar o `:8080` real; `#chip-model-live` intacto (announcements de fallback/
+  drawer inalterados); zero erros de console.
+- **C2** — Criação/edição gravando nas 3 camadas (§6) com `.env` saneado (§2), sem
+  ecoar segredo em resposta/log/erro/Obsidian, sem tocar `config-site\`, global
+  (`~\.config\opencode\**`), `AGENTS.md` ou `auth.json`; `git status` sem segredo.
+- **C3** — Modelo novo visível IMEDIATAMENTE em Configurações → Agentes (cache
+  invalidado — P2) sem quebrar `/api/model-config` (shape/literais), `chat.js` nem
+  fallback; merge F6 determinístico (CLI → instância alfabética, dedup, D5-exec).
+- **C4** — DELETE 409-em-uso com enumeração D9 (agentes > global; alfabético) e
+  400 `provedor local gerenciado` para basalt; `/test` ok/erro/timeout/401 sem
+  vazar chave; probe normaliza barra final; timeout 4 s aborta.
+- **C5** — Harness isolado: `start-serve.ps1` com `.cmd` `DisableDelayedExpansion` +
+  loader de `.env` (caminho via `PROVIDER_SECRETS_FILE`), `Apply-Provider-Overrides`
+  reaplicando estado pós-`Sync-Config`, AGENTS.md/auth.json byte-intactos, warnings
+  por nome apenas, override corrompido ⇒ WARNING + start segue.
+- **C6** — Higiene: console limpo desktop/mobile, produção (`:3000`/`:4096`/`:8080`)
+  intocada, sem processos órfãos nas portas ao fim, `git push` não executado.
