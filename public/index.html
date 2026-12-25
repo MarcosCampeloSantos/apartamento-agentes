@@ -35,15 +35,12 @@
           <span class="hud-chip-text"><span class="hud-chip-label">VRAM</span> <span class="hud-chip-value">—</span></span>
         </span>
         <button class="hud-expand-btn" id="hud-expand-btn" type="button" aria-expanded="false" aria-controls="hud-chart" aria-label="Mostrar/ocultar gráfico de uso do PC" title="Mostrar/ocultar gráfico de uso do PC">▾</button>
-        <!-- Controle liga/desliga do Qwen4 (demanda model_toggle): botão chip na
-             linha de métricas, DEPOIS do ▾ (margin-left maior separa o grupo).
-             Popover de confirmação e linha de erro são criados/controlados em
-             app.js (precedente: drawer). data-state ∈ {verificando, offline,
-             online, iniciando, parando, erro} para QA. -->
-        <button class="drawer-chip hud-chip hud-model hud-chip-btn" id="chip-model" type="button" data-state="verificando" title="Qwen4 — verificando status…" disabled>
-          <span class="dot"></span>
-          <span class="hud-chip-text"><span class="hud-chip-label">Qwen4</span> <span class="hud-chip-value">—</span></span>
-        </button>
+        <!-- Controle liga/desliga do Qwen4 MIGROU (demanda config-provedores —
+             contrato Entrega 3 §8): o chip #chip-model foi removido do HUD; o
+             estado do motor e os botões Iniciar/Parar vivem no card basalt da
+             seção Configurações → Provedores (construído em app.js). A live
+             region abaixo PERMANECE (P3 — compartilhada com o announce de
+             fallback, app.js fallbackAnnounce). -->
         <!-- Entrada das configurações do site (demanda config-obsidian, handoff
              §3.7.1): após o grupo de métricas/controle. A gestão de modelos dos
              agentes vive DENTRO deste painel (seção Agentes — demanda
@@ -58,8 +55,9 @@
       <!-- Live region polite: anúncios de mudança de estado do Qwen4 (§4.6).
            O contador "Carregando… <n>%"/"<n> s" (§4.1 da demanda
            agent_model_config) fica FORA daqui (não é anunciado — C2). A linha
-           inline do Qwen4 (erro ⚠ ou sucesso ✓) é criada em app.js
-           (spec §3.2/§3.5). -->
+           inline do Qwen4 (erro ⚠ ou sucesso ✓) vive no card basalt da seção
+           Configurações → Provedores (Entrega 3 — app.js modelRenderCard;
+           classes .pm-line/.pm-line-ok no CSS). -->
       <div class="visually-hidden" id="chip-model-live" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="hud-chart" id="hud-chart">
         <div class="hud-chart-canvas-wrap">

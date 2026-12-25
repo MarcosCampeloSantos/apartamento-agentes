@@ -1331,13 +1331,11 @@ canvas#scene:active { cursor: grabbing; }
 }
 .hud-expand-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.1); }
 
-/* ---------- Controle do Qwen4 (demanda model_toggle) ---------- */
-/* Chip-botão na linha .hud-chips, DEPOIS do ▾: margin-left maior que o gap dos
- * chips (6px) sinaliza grupo distinto ("métricas + gráfico" | "controle"). */
-.hud-model {
-  margin-left: 8px;
-  flex-shrink: 0;
-}
+/* ---------- Botão-chip do HUD (demanda model_toggle; Entrega 3) ---------- */
+/* O chip-botão #chip-model foi REMOVIDO do HUD (Entrega 3 — estado do motor e
+ * Iniciar/Parar vivem no card basalt da seção Configurações → Provedores, bloco
+ * .pv-engine no fim deste arquivo). A classe .hud-chip-btn PERMANECE: é o
+ * padrão do botão nativo da entrada de Configurações (#btn-config). */
 /* Botão nativo (os chips de métrica seguem spans não clicáveis): cursor pointer
  * e o mesmo hover de elevação de fundo dos chips. */
 .hud-chip-btn {
@@ -1347,43 +1345,15 @@ canvas#scene:active { cursor: grabbing; }
   cursor: pointer;
 }
 .hud-chip-btn:hover { background: rgba(255, 255, 255, 0.14); }
-/* Dot neutro por padrão (verificando/offline); os estados abaixo sobrepõem. */
-.hud-model .dot { background: var(--idle); }
-/* Dot verde FIRME (sem blink — blink = atividade em curso no vocabulário do
- * site; online é estado, não atividade). */
-.hud-model[data-state="online"] .dot { background: var(--working); box-shadow: 0 0 8px var(--working); }
-/* Transitórios: dot piscando (mesmas durações do blink dos cards) */
-.hud-model[data-state="iniciando"] .dot { background: var(--thinking); box-shadow: 0 0 8px var(--thinking); animation: blink 1.6s infinite; }
-.hud-model[data-state="parando"] .dot { background: var(--esperando); box-shadow: 0 0 8px var(--esperando); animation: blink 2s infinite; }
-/* Erro: dot vermelho com glow (reusa o padrão .hud-error) */
-.hud-model[data-state="erro"] .dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
-/* Valor com pulso nos estados de carga (— e "iniciando… <n> s") */
-.hud-model.hud-loading .hud-chip-value { animation: hud-pulse 1.6s ease-in-out infinite; }
-/* Disabled: inerte ao clique (cursor/hover); o pulso do valor nos estados de
- * carga (verificando/iniciando) MANTÉM-se — §3.3 da spec exige. */
+/* Disabled: inerte ao clique (cursor/hover). */
 .hud-chip-btn:disabled { cursor: default; opacity: 0.85; }
 .hud-chip-btn:disabled:hover { background: rgba(255, 255, 255, 0.08); }
 
-/* Linha inline de erro do Qwen4 (entre .hud-chips e .hud-chart — spec §3.5):
- * uma linha, 11–12px, prefixo "⚠ " (o JS escreve o texto completo), tom de
- * --error, linha única com ellipsis (title carrega o texto completo). */
-.hud-model-line {
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--error);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.hud-model-line[hidden] { display: none; }
-/* Linha de SUCESSO (agent_model_config §5.1): MESMO slot da linha de erro —
- * troca de classe pelo JS (§5.1: "✓ Qwen4 pronto para usar"), tom --working;
- * C29: erro/sucesso nunca simultâneos (é o mesmo elemento). */
-.hud-model-line.hud-model-line-success { color: var(--working); }
-
-/* Popover de confirmação de desligar (spec §3.4): ancorado abaixo do chip; o
- * JS reposiciona via inline styles (position/left/top) com clamp na viewport.
- * z-index acima do drawer (1000) — confirmação bloqueante. */
+/* Base dos painéis flutuantes: o popover de confirmação de desligar do chip
+ * foi REMOVIDO (Entrega 3 — a confirmação de Iniciar/Parar é a barra inline
+ * .pv-confirm do card do motor, D7). As classes PERMANECERAM: .hud-popover é a
+ * base do painel de Configurações (.hud-config-panel) e .hud-popover-btn/
+ * .hud-popover-actions são o padrão de botão/linha de ações do repo. */
 .hud-popover {
   position: fixed;
   z-index: 1200;
@@ -1475,8 +1445,8 @@ canvas#scene:active { cursor: grabbing; }
 }
 
 /* ---------- Configurações do site (demanda config-obsidian — Entrega 1) ---------- */
-/* Entrada (§3.7.1): MESMO padrão do chip Qwen4 (.drawer-chip/.hud-chip-btn);
- * margin-left menor separa levemente (grupos distintos: métricas | controle |
+/* Entrada (§3.7.1): .drawer-chip/.hud-chip-btn (botão nativo do HUD);
+ * margin-left menor separa levemente (grupos distintos: métricas |
  * configurações). .hud-chips tem flex-wrap — quebra sem overflow em telas
  * estreitas; flex-shrink 0 evita amassagem do botão. */
 .hud-config {
@@ -1496,9 +1466,9 @@ canvas#scene:active { cursor: grabbing; }
   overflow-y: auto;
   color-scheme: dark;
 }
-/* Navegação interna (§3.7.2): seção ativa é RÓTULO (.cfg-nav-active +
- * aria-current); Agentes/Provedores são placeholders discretos "em breve"
- * (disabled — sem controles falsos, AC-4.5). */
+/* Navegação interna (§3.7.2 + Entregas 2/3): as TRÊS seções são funcionais
+ * (Obsidian/Agentes/Provedores); a seção ativa é RÓTULO (.cfg-nav-active +
+ * aria-current) — sem placeholders "em breve". */
 .cfg-nav {
   display: flex;
   flex-wrap: wrap;
@@ -1521,7 +1491,6 @@ canvas#scene:active { cursor: grabbing; }
   background: rgba(255, 255, 255, 0.10);
   font-weight: 600;
 }
-.cfg-nav-soon { opacity: 0.55; cursor: default; }
 /* Badge de escopo (§3.7.3/AC-4.1) — SEMPRE visível: pílula discreta, tom neutro. */
 .cfg-scope-row { display: flex; margin-bottom: 6px; }
 .cfg-badge {
@@ -1544,6 +1513,7 @@ canvas#scene:active { cursor: grabbing; }
  * de control escuro do repo (fundo/borda/raio) em largura total. */
 .cfg-form { display: flex; flex-direction: column; gap: 8px; }
 .cfg-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cfg-field[hidden] { display: none; } /* par do display autoral (mesma convenção de .ag-err-row[hidden]/.pv-*[hidden]): sem ele, o [hidden] da UA perde e o campo fica visível */
 .cfg-label {
   display: flex;
   justify-content: space-between;
@@ -1802,3 +1772,155 @@ canvas#scene:active { cursor: grabbing; }
 .ag-runtime-feedback[hidden] { display: none; }
 .ag-runtime-feedback-error { color: var(--error); }
 .ag-runtime-feedback-success { color: var(--working); }
+
+/* ---------- Seção Provedores (demanda config-provedores — contrato config-provedores §1-§4/§8) ---------- */
+/* Dentro do painel .hud-config-panel (380px; ≤480px largura útil). MESMA
+ * família visual da seção Agentes: pílula (.cfg-badge/.pv-badge), controles
+ * escuros (.cfg-input/.hud-popover-btn), tons --working (sucesso) / --thinking
+ * (aviso) / --error (erro), animação hud-pulse, barra de confirmação (.ag-confirm
+ * → .pv-confirm). Sem !important; todo display autoral tem o par
+ * [hidden]{display:none} (o atributo hidden seria sobrecrito pelo flex). */
+.pv-section { margin-top: 10px; }
+/* CARD DO MOTOR (basalt): o estado em tempo real (GET /api/model via máquina
+ * "Controle do Qwen4") vive AQUI — data-state no root é escrito por
+ * modelRenderCard (app.js). Card com fundo/borda discretos (âncora visual da
+ * seção); head = dot + título + valor à direita; meta embaixo; linha inline
+ * (.pm-line) entre meta e controles; botões Iniciar/Parar/Editar; barra de
+ * confirmação D7 (.pv-confirm). */
+.pv-engine {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 8px;
+}
+.pv-engine-head { display: flex; align-items: center; gap: 6px; }
+.pv-engine-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--idle);
+  flex-shrink: 0;
+}
+.pv-engine-title { font-size: 12px; font-weight: 600; min-width: 0; }
+.pv-engine-value {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-dim);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Estados do dot (mesmo vocabulário do antigo chip .hud-model — blink =
+ * atividade em curso; online é verde FIRME, sem blink). */
+.pv-engine[data-state="online"] .pv-engine-dot { background: var(--working); box-shadow: 0 0 8px var(--working); }
+.pv-engine[data-state="iniciando"] .pv-engine-dot { background: var(--thinking); box-shadow: 0 0 8px var(--thinking); animation: blink 1.6s infinite; }
+.pv-engine[data-state="parando"] .pv-engine-dot { background: var(--esperando); box-shadow: 0 0 8px var(--esperando); animation: blink 2s infinite; }
+.pv-engine[data-state="erro"] .pv-engine-dot { background: var(--error); box-shadow: 0 0 8px var(--error); }
+/* Valor com pulso nos estados de carga (verificando/iniciando — classe
+ * .pm-loading é escrita por modelRenderCard; §3.3 exige manter o pulso). */
+.pv-engine.pm-loading .pv-engine-value { animation: hud-pulse 1.6s ease-in-out infinite; }
+/* Meta da linha basalt (nome · models · chave) — quebra sem overflow. */
+.pv-engine-meta { font-size: 10px; line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+/* Linha inline do motor (erro ⚠ / sucesso ✓ — modelRenderCard troca a classe;
+ * C29: nunca simultâneas). Linha única com ellipsis (title carrega o texto
+ * completo — MESMO padrão da antiga .hud-model-line). */
+.pm-line {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--error);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pm-line.pm-line-ok { color: var(--working); }
+.pv-engine-controls { display: flex; gap: 4px; flex-wrap: wrap; }
+.pv-engine-controls .hud-popover-btn { flex-shrink: 0; }
+/* Linha ÚNICA de status da seção (role=status polite — espelha .ag-status):
+ * ✓ nota do BE / ⚠ erro; pulso enquanto ciclo de vida roda sem texto de
+ * resultado (classe .pv-status-pulse via pvRenderStatus). */
+.pv-status { font-size: 11px; line-height: 1.45; color: var(--text-dim); margin: 6px 0; }
+.pv-status[hidden] { display: none; }
+.pv-status-pulse { animation: hud-pulse 1.6s ease-in-out infinite; }
+.pv-status-error { color: var(--error); }
+.pv-status-success { color: var(--working); }
+/* Cabeça da lista: rótulo + "Novo provedor" à direita (padrão .hud-popover-btn). */
+.pv-list-head { display: flex; align-items: center; gap: 8px; margin: 8px 0 4px; font-size: 11px; font-weight: 600; color: var(--text-dim); }
+.pv-list-head .hud-popover-btn { margin-left: auto; }
+.pv-list { display: flex; flex-direction: column; gap: 4px; }
+/* Linha de provedor: main (nome+badge / meta / chave) + ações à direita. Em
+ * telas estreitas as ações quebram para baixo (flex-wrap) — o painel tem 380px
+ * (≤480px largura útil); meta/chave quebram sem overflow horizontal. */
+.pv-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-radius: 6px;
+  padding: 4px 6px;
+}
+.pv-row:hover { background: rgba(255, 255, 255, 0.04); }
+.pv-row-main { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pv-row-name-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pv-row-name { font-size: 12px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+/* Pílula Padrão/Customizado (mesma família da .ag-badge). */
+.pv-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.pv-row-meta,
+.pv-row-key { font-size: 10px; line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+.pv-row-actions { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-left: auto; }
+/* Remover: ação destrutiva — tom de erro (o hover geral .hud-popover-btn:hover
+ * pinta --text; esta regra mantém o tom e vem DEPOIS no arquivo). */
+.pv-btn-remove { color: var(--error); }
+.pv-btn-remove:hover { color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); }
+.pv-empty { font-size: 11px; color: var(--text-dim); padding: 4px 0; }
+.pv-empty[hidden] { display: none; }
+/* Form (Criar/Editar): separador do topo no padrão .ag-detail; campos seguem
+ * .cfg-field/.cfg-label/.cfg-hint/.cfg-input. */
+.pv-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+}
+.pv-form[hidden] { display: none; }
+.pv-form-title { font-size: 12px; font-weight: 600; }
+.pv-textarea { resize: vertical; line-height: 1.5; }
+.pv-clear-row { display: flex; align-items: center; gap: 6px; }
+.pv-clear-row[hidden] { display: none; }
+.pv-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* Barras de confirmação (D7 do motor + remoção): MESMA família da .ag-confirm
+ * (texto à esquerda com margin-right auto, botões à direita, tom de aviso).
+ * O Confirmar da remoção (.pv-confirm-do) leva tom de erro. */
+.pv-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-dim);
+  border: 1px solid color-mix(in srgb, var(--thinking) 35%, transparent);
+  background: color-mix(in srgb, var(--thinking) 8%, transparent);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-top: 6px;
+}
+.pv-confirm[hidden] { display: none; }
+.pv-confirm-text { margin-right: auto; align-self: center; }
+.pv-confirm-do { color: var(--error); }
+.pv-confirm-do:hover { color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); }
+

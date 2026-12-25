@@ -1277,7 +1277,12 @@ async function modelConfigGet(url) {
     const model = a && typeof a === 'object' && typeof a.model === 'string' ? a.model : null;
     return { id: d.id, model };
   });
-  const models = await listOpenCodeModels(refresh);
+  // F6/D5+P2 (demanda config-provedores §5 — ÚNICA mudança nas rotas
+  // PRESERVADAS INTACTAS): união determinística com os modelos dos providers
+  // resolvidos na instância (provider-overrides.json + jsonc da instância —
+  // chave completa por D5-exec). Shape/literais/cache da resposta inalterados;
+  // falha da CLI (items:null) preserva o shape intacto (sem merge).
+  const models = mergeInstanceModels(await listOpenCodeModels(refresh), cfg.json);
   return {
     status: 200,
     body: {
@@ -1986,6 +1991,982 @@ async function agentsSettingsDelete(agentId) {
   }
 }
 
+// ---------- Configurações -> Provedores (demanda config-provedores) ----------
+// CRUD de provedores + gestão segura de chaves em 3 camadas (contrato
+// congelado: docs/contrato-api.md — seção "Demanda config-provedores", §0–§7):
+//   camada 1  config-site\opencode.jsonc (base versionada — NUNCA escrita pela
+//             API; só fluxo git humano; o Sync-Config clona p/ a instância);
+//   camada 2  data\provider-overrides.json (+ env PROVIDERS_OVERRIDES_FILE) —
+//             patches de base (name/npm/baseURL/models — chaves CURTAS, D5-exec)
+//             + entries completas de customs — SEM segredo;
+//   camada 3  .instance\secrets\.env (+ env PROVIDER_SECRETS_FILE) — linhas
+//             dotenv APART_PROV_<ID>_KEY=<valor> — ÚNICO lugar do valor real.
+// Rotas: GET /api/settings/providers + PUT|DELETE .../:id + POST .../:id/test —
+// DENTRO de handleSettingsApi, SEM guard 503 de serve (file-based; §0). Lock
+// ÚNICO configWriteLock (compartilhado c/ settings/agents — 409 cruzado
+// ESPERADO e correto; §0); GET e /test read-only SEM lock (precedente
+// settingsObsidianTest). O lock do engine (modelState.phase, /api/model*) é
+// INDEPENDENTE (§0). Segredo (§0/§6): o valor NUNCA aparece em resposta, log,
+// erro ou Obsidian — apenas nomes de variável e booleanos (hasKey). O irmão do
+// start (scripts\start-serve.ps1 Apply-Provider-Overrides + loader do .cmd +
+// cross-check) reaplica a camada 2 pós-Sync e carrega a camada 3 no ambiente
+// do processo filho (§7 — cadeia WMI exige o loader DENTRO do .cmd).
+
+// Id de provedor (§0 — minúsculo; sem underscore/ponto/barra/`..`; segmento
+// CRU da URL, jamais compõe caminho).
+const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// Provedor casado com o engine local gerenciado pelo site (D1 — hoje basalt).
+const LOCAL_MANAGED_PROVIDER_ID = 'basalt';
+// Limites de campo (§2 — CONGELADOS).
+const PROVIDER_NAME_MAX = 120;
+const PROVIDER_NPM_MAX = 200;
+const PROVIDER_BASEURL_MAX = 2048;
+const PROVIDER_APIKEY_MAX = 4096;
+// Charset do pacote npm (suporta @scope/name — §2).
+const PROVIDER_NPM_CHARSET_RE = /^[A-Za-z0-9@._/-]+$/;
+// Regex ESTRITA da chave de linha do .env (§2/§6 — o cross-check do PS1 em
+// scripts\start-serve.ps1 valida forma equivalente por linha).
+const PROVIDER_ENV_LINE_KEY_RE = /^APART_PROV_[A-Z0-9_]+_KEY$/;
+// Probe do /test (§4 — timeout 4000 ms).
+const PROVIDER_TEST_TIMEOUT_MS = 4000;
+// Literais CONGELADOS (§0–§4 — não parameterizar).
+const PROVIDERS_BODY_INVALID = 'corpo inválido — envie ao menos um de: name, npm, baseURL, models, apiKey, clearKey';
+const PROVIDER_APIKEY_INVALID = 'apiKey inválida — informe uma string até 4096 caracteres';
+const PROVIDER_BASEURL_INVALID = 'baseURL inválida — use http:// ou https:// com endereço válido';
+const PROVIDER_BASEURL_CRED = 'baseURL inválida — não é permitido credencial na URL';
+const PROVIDER_NPM_INVALID = 'npm inválido — informe o pacote do provedor';
+const PROVIDER_CREATE_INVALID = 'criação de provedor exige baseURL e npm';
+const PROVIDER_LOCAL_BASEURL_LOCKED = 'baseURL do provedor local gerenciado não pode ser alterada';
+const PROVIDER_LOCAL_REMOVE_LOCKED = 'provedor local gerenciado — não pode ser removido';
+const PROVIDER_KEY_CONFLICT = 'clearKey não pode ser combinado com apiKey';
+const PROVIDER_INUSE_GLOBAL = 'provedor em uso pelo modelo padrão global — remova o uso antes de excluir.';
+// Note de sucesso do PUT/DELETE (§2/§3 — paralelo ao AGENTS_SAVE_NOTE; o
+// caminho leva backslash ÚNICO — literal congelado):
+const PROVIDER_SAVE_NOTE = 'Provedores salvos. As mudanças valem após reiniciar o opencode do site — use o botão do bloco "Runtime opencode" ou reinicie o serve do site (scripts\\start-serve.ps1).';
+
+// ---- resolutos de caminho (POR CHAMADA — env pode variar entre requests em
+// teste isolado; trim; §6/§9; precedente opencodeConfigFile/SETTINGS_DATA_FILE)
+
+// Camada 2 — overrides/metadados. Default <repo>\data\provider-overrides.json
+// (gitignored via data/).
+function providersOverridesFile() {
+  return String(process.env.PROVIDERS_OVERRIDES_FILE || '').trim() ||
+    path.join(ROOT, 'data', 'provider-overrides.json');
+}
+
+// Camada 3 — segredos. Default <repo>\.instance\secrets\.env (.instance/ já
+// coberto pelo .gitignore do repo — confirmado §6). MESMO default usa o
+// gerador do .cmd em scripts\start-serve.ps1 (paridade PS1/BE — §7).
+function providerSecretsFile() {
+  return String(process.env.PROVIDER_SECRETS_FILE || '').trim() ||
+    path.join(ROOT, '.instance', 'secrets', '.env');
+}
+
+// ---- nomes de variável (D8 — mapeamento INJETIVO: ids não contêm `_`, logo
+// não há colisão entre ids distintos — ex. `my-prov` vs `my-prov-x`) ----
+
+function providerEnvVarName(id) {
+  return 'APART_PROV_' + String(id).toUpperCase().replace(/-/g, '_') + '_KEY';
+}
+
+// Id a partir do nome da var (cross-check PS1/diagnóstico) — '' quando o nome
+// não seguir o padrão. NUNCA devolve/usa o valor.
+function providerIdFromVarName(varName) {
+  const m = /^APART_PROV_([A-Z0-9_]+)_KEY$/.exec(String(varName || ''));
+  if (!m) return '';
+  return m[1].replace(/_/g, '-').toLowerCase();
+}
+
+// ---- camada 3: .env de segredos (§6) ----
+
+// Leitura -> Map<chave, valor>. Linhas em branco e `#` ignoradas; linha sem
+// `=` ou chave vazia é ignorada na LEITURA (o cross-check do start-serve avisa
+// por NOME — §7). Ausente/ilegível => Map vazio (silencioso — §1: ausência é
+// estado legítimo). O valor NUNCA é logado/ecoado.
+function loadProviderSecrets() {
+  const out = new Map();
+  let raw;
+  try {
+    raw = fs.readFileSync(providerSecretsFile(), 'utf8');
+  } catch {
+    return out;
+  }
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq <= 0) continue;
+    const k = t.slice(0, eq).trim();
+    if (!k) continue;
+    out.set(k, t.slice(eq + 1));
+  }
+  return out;
+}
+
+// hasKey (D8/§1): var PRESENTE e NÃO-VAZIA (value trim !== '').
+function providerSecretNonEmpty(secrets, id) {
+  const v = secrets.get(providerEnvVarName(id));
+  return typeof v === 'string' && v.trim() !== '';
+}
+
+// Escrita cirúrgica do .env: value===null remove a linha da var-alvo; valor
+// string substitui a linha existente ou ACRESCENTA ao final. Comentários/
+// brancas/linhas de OUTRAS vars são preservados verbatim. O valor já veio
+// saneado da rota (§2 — sem `"`/CR/LF/controle); formato de linha `VAR=valor`
+// SEM aspas: o loader do .cmd faz `set "%%K=%%V"` (DisableDelayedExpansion
+// protege `!` no valor — §7). Arquivo fica sem nenhuma linha depois de remover
+// => removido (auto-limpeza). mkdirSync recursivo no primeiro write (§6).
+// Retorna { ok:true, removed } | { ok:false, err }.
+function updateProviderSecretFile(varName, value) {
+  const file = providerSecretsFile();
+  let lines = [];
+  let hadFile = false;
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    hadFile = true;
+    lines = raw.split(/\r\n|\r|\n/);
+    if (lines.length && lines[lines.length - 1] === '') lines.pop(); // fim com \n
+  } catch {
+    lines = []; // ausente/ilegível => base vazia (a escrita cria do zero)
+  }
+  const line = varName + '=' + value;
+  let idx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq <= 0) continue;
+    if (t.slice(0, eq).trim() === varName) { idx = i; break; }
+  }
+  if (value === null) {
+    if (idx === -1) return { ok: true, removed: false }; // sem var — etapa no-op
+    lines.splice(idx, 1);
+  } else if (idx === -1) {
+    lines.push(line);
+  } else {
+    lines[idx] = line;
+  }
+  const content = lines.length ? lines.join('\n') + '\n' : '';
+  try {
+    if (!content) {
+      if (hadFile) fs.rmSync(file, { force: true }); // auto-limpeza
+      return { ok: true, removed: !!hadFile };
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(file + '.tmp', { force: true }); } catch { /* nada a limpar */ }
+    return { ok: false, err };
+  }
+  return { ok: true, removed: false };
+}
+
+// ---- camada 2: data\provider-overrides.json (§6) ----
+
+// Leitura -> { providers: { id: { name?, npm?, baseURL?, models?: string[] } } }.
+// Ausente/corrompido/ilegível => degrada p/ "sem overrides" EM SILÊNCIO (EB14 —
+// precedente loadAgentOverrides; NUNCA 500). Tolerante (EB7): campo com tipo
+// errado é tratado como ausente; `models` não-array é ignorado; itens não-
+// string são filtrados; ids fora do padrão §0 são pulados (o PS1 irmão avisa
+// por nome — §7). Chaves guardam CURTAS (D5-exec — `<id>/<curta>` na borda da
+// API). Shape: { providers: { <id>: { name?, npm?, baseURL?, models? } } }.
+function loadProviderOverrides() {
+  const out = { providers: {} };
+  let json = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(providersOverridesFile(), 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed;
+  } catch {
+    json = null; // ausente/corrompido — zero overrides (silêncio; EB14)
+  }
+  if (!json) return out;
+  const pv = json.providers && typeof json.providers === 'object' && !Array.isArray(json.providers) ? json.providers : {};
+  for (const [id, entry] of Object.entries(pv)) {
+    if (!PROVIDER_ID_RE.test(id) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const e = {};
+    if (typeof entry.name === 'string') e.name = entry.name;
+    if (typeof entry.npm === 'string') e.npm = entry.npm;
+    if (typeof entry.baseURL === 'string') e.baseURL = entry.baseURL;
+    if (Array.isArray(entry.models)) e.models = entry.models.filter((m) => typeof m === 'string' && m);
+    if (e.name !== undefined || e.npm !== undefined || e.baseURL !== undefined || e.models !== undefined) {
+      out.providers[id] = e;
+    }
+  }
+  return out;
+}
+
+// Merge do patch do PUT/DELETE sobre o estado atual (§2 etapa 1 / §3 etapa 1):
+// campos NÃO-tocados permanecem; patch.models é REPLACEMENT TOTAL do conjunto
+// de chaves curtas (array vazio limpa — assignment órfão visível na UI, EB7,
+// sem cascata silenciosa); remove=true (DELETE) apaga a entrada inteira.
+// Auto-limpeza (CONGELADO §6): entrada sem chaves efetivas é removida.
+// patch = { id, name?, npm?, baseURL?, models?, remove? } — undefined = não
+// toca. Retorna novo estado (imutável sobre `state`).
+function mergeProviderOverridesPatch(state, patch) {
+  const next = { providers: {} };
+  for (const [id, e] of Object.entries(state.providers)) next.providers[id] = { ...e };
+  const { id, name, npm, baseURL, models, remove } = patch;
+  if (remove) {
+    delete next.providers[id];
+    return next;
+  }
+  const cur = next.providers[id] || {};
+  if (name !== undefined) cur.name = name;
+  if (npm !== undefined) cur.npm = npm;
+  if (baseURL !== undefined) cur.baseURL = baseURL;
+  if (models !== undefined) cur.models = models.slice(); // replacement total (D5-exec)
+  if (cur.name === undefined && cur.npm === undefined && cur.baseURL === undefined && cur.models === undefined) {
+    delete next.providers[id];
+  } else {
+    next.providers[id] = cur;
+  }
+  return next;
+}
+
+// Escrita da camada 2: overwrite TOTAL (patch já mesclado pelo chamador),
+// indent 2 + \n final, mkdirSync recursivo + .tmp + rename (§6), keys em
+// ordem ALFABÉTICA (determinismo). Auto-limpeza: `providers` vazio =>
+// ARQUIVO REMOVIDO ("ausente == zero overrides" — torna o Apply-Provider-
+// Overrides do start trivialmente testável, precedente saveAgentOverrides).
+// Retorna { ok:true, removed } | { ok:false, err }.
+function saveProviderOverrides(state) {
+  const providers = {};
+  for (const id of Object.keys(state.providers || {}).sort((a, b) => a.localeCompare(b))) {
+    const e = state.providers[id];
+    const out = {};
+    if (typeof e.name === 'string') out.name = e.name;
+    if (typeof e.npm === 'string') out.npm = e.npm;
+    if (typeof e.baseURL === 'string') out.baseURL = e.baseURL;
+    if (Array.isArray(e.models)) out.models = e.models.filter((m) => typeof m === 'string' && m);
+    if (out.name !== undefined || out.npm !== undefined || out.baseURL !== undefined || out.models !== undefined) {
+      providers[id] = out;
+    }
+  }
+  const file = providersOverridesFile();
+  if (Object.keys(providers).length === 0) {
+    try { fs.rmSync(file, { force: true }); } catch { /* já ausente */ }
+    return { ok: true, removed: true };
+  }
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ providers }, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    return { ok: false, err };
+  }
+  return { ok: true, removed: false };
+}
+
+// ---- composição da lista (§1 GET + F6 §5 + whitelists) ----
+
+// Curta -> completa (D5-exec): concatena `<id>/<curta>` UMA única vez; não
+// casa MODEL_ID_RE (ex.: duplicação de prefixo `id/id/x`) => null — leitura é
+// tolerante (EB7: item forda sai da lista; a escrita valida nos dois
+// sentidos — §2).
+function providerFullModel(id, shortKey) {
+  const full = id + '/' + String(shortKey);
+  return MODEL_ID_RE.test(full) ? full : null;
+}
+
+// Estado composto para GET/F6/whitelists: (a) providers da base na ordem do
+// config resolvido + (b) customs de provider-overrides.json em ordem
+// ALFABÉTICA por id (§1). Retorna:
+//   rows       — view do GET (§1: id/name/npm/baseURL/models COMPLETOS/
+//                hasKey/isLocalManaged/custom/overridden — NUNCA apiKey);
+//   byId       — Map<id, row> (lookup p/ PUT/DELETE/test);
+//   fullModels — Set<provider/model> (merge F6 + whitelist das rotas intactas).
+// Degradação (§1): overrides corrompido => "sem overrides" (loadProvider
+// Overrides já é silencioso); .env ausente/ilegível => hasKey:false p/ todos.
+// Base legítima: config-site\opencode.jsonc é a FONTE DE LEITURA p/ valores
+// base do restore (precedente applyAgentMdFile) — NUNCA escrita.
+function buildProviderState(cfgJson) {
+  const ov = loadProviderOverrides();
+  const secrets = loadProviderSecrets();
+  const provSection =
+    cfgJson && cfgJson.provider && typeof cfgJson.provider === 'object' && !Array.isArray(cfgJson.provider)
+      ? cfgJson.provider
+      : {};
+  const rows = [];
+  const byId = new Map();
+  const fullModels = new Set();
+  const addRow = (row) => { rows.push(row); byId.set(row.id, row); };
+  const pushModels = (id, shorts) => {
+    const out = [];
+    for (const s of shorts) {
+      const full = providerFullModel(id, s);
+      if (full && !out.includes(full)) out.push(full);
+    }
+    for (const m of out) fullModels.add(m);
+    return out;
+  };
+  // (a) base — ordem do config (§1); patch da camada 2 tem precedência campo
+  // a campo (name/npm/baseURL/models — D5-exec: patch.models substitui o
+  // conjunto de chaves; base sem patch => chaves do config).
+  for (const id of Object.keys(provSection)) {
+    if (!PROVIDER_ID_RE.test(id)) continue; // linha malformada — fora da view
+    const entry = provSection[id];
+    const e = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
+    const options = e.options && typeof e.options === 'object' && !Array.isArray(e.options) ? e.options : {};
+    const patch = Object.prototype.hasOwnProperty.call(ov.providers, id) ? ov.providers[id] : null;
+    const baseShorts =
+      e.models && typeof e.models === 'object' && !Array.isArray(e.models) ? Object.keys(e.models) : [];
+    const shorts = patch && Array.isArray(patch.models) ? patch.models : baseShorts;
+    const models = pushModels(id, shorts);
+    addRow({
+      id,
+      name: patch && typeof patch.name === 'string' && patch.name
+        ? patch.name
+        : (typeof e.name === 'string' && e.name ? e.name : id),
+      npm: patch && typeof patch.npm === 'string' ? patch.npm : (typeof e.npm === 'string' ? e.npm : null),
+      baseURL: patch && typeof patch.baseURL === 'string' ? patch.baseURL : (typeof options.baseURL === 'string' ? options.baseURL : null),
+      models,
+      hasKey: providerSecretNonEmpty(secrets, id),
+      isLocalManaged: id === LOCAL_MANAGED_PROVIDER_ID,
+      custom: false,
+      overridden: !!patch,
+    });
+  }
+  // (b) customs — ALFABÉTICA por id (§1). Id que também está na base já foi
+  // listado em (a) como patcheado (overridden:true) — pular (base vence).
+  for (const id of Object.keys(ov.providers).sort((a, b) => a.localeCompare(b))) {
+    if (byId.has(id)) continue;
+    const entry = ov.providers[id];
+    const models = pushModels(id, Array.isArray(entry.models) ? entry.models : []);
+    addRow({
+      id,
+      name: typeof entry.name === 'string' && entry.name ? entry.name : id,
+      npm: typeof entry.npm === 'string' ? entry.npm : null,
+      baseURL: typeof entry.baseURL === 'string' ? entry.baseURL : null,
+      models,
+      hasKey: providerSecretNonEmpty(secrets, id),
+      isLocalManaged: false,
+      custom: true,
+      overridden: false,
+    });
+  }
+  return { rows, byId, fullModels };
+}
+
+// ---- jsonc da instância: merge cirúrgico do escopo provider.<id> ----
+// (§2 etapa (3) / §3 etapa (3) — escrita defensiva modelada em
+// writeConfigSafely: (1) backup .bak do arquivo ATUAL antes de qualquer
+// mudança; (2) merge + re-serialização JSON indent 2 + \n final (jsonc é
+// JSON puro nesta branch — não introduz comentários); (3) re-parse +
+// asserções ANTES de gravar (top-level além de `provider` intacto e sem
+// extras; ids fora do conjunto tocado intactos e sem extras — o deny
+// `**\.env`/`**\.env.*` em permission.external_directory vive fora de
+// `provider` => preservado estruturalmente); (4) grava via .tmp + rename.
+// Qualquer falha => { ok:false, err } (o chamador mapeia p/ o literal
+// CONGELADO de §0). NUNCA toca config-site\ (base versionada) nem o global
+// ~\.config\opencode\** — escrita SEMPRE no arquivo resolvido (cfg.file).)
+
+// Igualdade profunda de valores JSON-safe (strings/números/bool/null/arrays/
+// objetos planos — asserções do merge; ordem de chaves é irrelevante).
+function providerJsonDeepEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => providerJsonDeepEqual(v, b[i]));
+  }
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && providerJsonDeepEqual(a[k], b[k]));
+}
+
+// Base legítima de RESTAURE (precedente restaura-de-config-site\ em
+// applyAgentMdFile — FONTE DE LEITURA; a UI JAMAIS escreve na camada 1 —
+// §2/§6): provider.<id>.options.apiKey do config-site\opencode.jsonc. null
+// quando ausente/ilegível/malformado (o restore cai em remoção da
+// propriedade — "estado sem-chave", sem segredo envolvido).
+function readBaseOpencodeJson() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT, 'config-site', 'opencode.jsonc'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// Referência {env:VAR} de um provedor com chave (§6/§7 — NUNCA plaintext;
+// `{env:VAR}` é SUPORTADO no binário vendorizado 1.18.18 e alcança
+// options.apiKey de @ai-sdk/openai-compatible).
+function providerEnvRef(id) {
+  return '{env:' + providerEnvVarName(id) + '}';
+}
+
+// Estado desejado de apiKey numa entrada do jsonc da instância. action:
+// 'set' => options.apiKey = {env:VAR} (chave gravada nesta operação);
+// 'restore' (clearKey) => valor base do config-site quando legível e string,
+// senão REMOVE a propriedade (estado sem-chave — §2 etapa (3)). Retorna true
+// quando a entrada mudou (o chamador usa p/ decidir se há escrita no jsonc).
+function applyProviderApiKeyState(section, id, action) {
+  const entry = section[id];
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false; // entrada inexistente — nada a fazer
+  const opts = entry.options && typeof entry.options === 'object' && !Array.isArray(entry.options) ? entry.options : null;
+  if (!opts) return false; // entrada sem options — nada a fazer
+  const cur = opts.apiKey;
+  if (action === 'set') {
+    const ref = providerEnvRef(id);
+    if (cur === ref) return false;
+    opts.apiKey = ref;
+    return true;
+  }
+  const baseJson = readBaseOpencodeJson();
+  const baseEntry =
+    baseJson && baseJson.provider && typeof baseJson.provider === 'object' && !Array.isArray(baseJson.provider)
+      ? baseJson.provider[id]
+      : null;
+  const baseOpts =
+    baseEntry && baseEntry.options && typeof baseEntry.options === 'object' && !Array.isArray(baseEntry.options)
+      ? baseEntry.options
+      : null;
+  const baseKey = baseOpts && typeof baseOpts.apiKey === 'string' ? baseOpts.apiKey : undefined;
+  if (baseKey === undefined) {
+    if (cur === undefined) return false;
+    delete opts.apiKey;
+    return true;
+  }
+  if (cur === baseKey) return false;
+  opts.apiKey = baseKey;
+  return true;
+}
+
+// Merge cirúrgico no escopo provider (escrita defensiva — comentário do
+// bloco acima). `mutate(next, section)` muta o clone (section = next.provider
+// já normalizado p/ objeto); `touched` = Set<id> com os provedores que o
+// merge PODE tocar (asserção (3) exige o resto idêntico). Retorna
+// { ok:true } | { ok:false, err } (o chamador mapeia p/ modelConfigWriteErr —
+// literal CONGELADO §0; o original permanece até o rename concluir).
+function writeProviderJsonc(file, orig, touched, mutate) {
+  const fail = (err) => ({ ok: false, err });
+  let next;
+  let serialized;
+  try {
+    next = JSON.parse(JSON.stringify(orig)); // jsonc é JSON puro — clone estável
+    if (!next.provider || typeof next.provider !== 'object' || Array.isArray(next.provider)) {
+      next.provider = {}; // seção ausente/malformada — criação legítima só p/ ids tocados
+    }
+    mutate(next, next.provider);
+    serialized = JSON.stringify(next, null, 2) + '\n';
+    // (3) re-parse + asserções ANTES de gravar
+    const reparsed = JSON.parse(serialized);
+    if (!providerJsonDeepEqual(reparsed, next)) throw new Error('merge não aplicado');
+    const oTop = orig && typeof orig === 'object' && !Array.isArray(orig) ? orig : {};
+    const nTop = reparsed;
+    const oProv =
+      oTop.provider && typeof oTop.provider === 'object' && !Array.isArray(oTop.provider) ? oTop.provider : {};
+    const nProv =
+      nTop.provider && typeof nTop.provider === 'object' && !Array.isArray(nTop.provider) ? nTop.provider : {};
+    for (const k of Object.keys(nTop)) {
+      if (k === 'provider') continue;
+      if (!providerJsonDeepEqual(oTop[k], nTop[k])) throw new Error('escopo global alterado');
+    }
+    for (const k of Object.keys(oTop)) {
+      if (k === 'provider') continue;
+      if (!Object.prototype.hasOwnProperty.call(nTop, k)) throw new Error('escopo global removido');
+    }
+    for (const pid of Object.keys(nProv)) {
+      if (touched.has(pid)) continue;
+      if (!providerJsonDeepEqual(oProv[pid], nProv[pid])) throw new Error('provedor intocado alterado');
+    }
+    for (const pid of Object.keys(oProv)) {
+      if (touched.has(pid)) continue;
+      if (!Object.prototype.hasOwnProperty.call(nProv, pid)) throw new Error('provedor intocado removido');
+    }
+  } catch (err) {
+    return fail(err);
+  }
+  try {
+    fs.copyFileSync(file, file + '.bak'); // (1) backup — sobrescreve a cada escrita
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, serialized, 'utf8');
+    fs.renameSync(tmp, file); // troca sobre o alvo (mesmo volume => quase atômico)
+  } catch (err) {
+    try { fs.rmSync(file + '.tmp', { force: true }); } catch { /* nada a limpar */ }
+    return fail(err);
+  }
+  return { ok: true };
+}
+
+// ---- em-uso p/ DELETE (§3 — literais D9 CONGELADOS) ----
+
+// Enumeração pela MESMA cadeia de resolução do GET /api/model-config:
+// agent-overrides.json > agent.<id>.model do config resolvido > padrão global
+// (sem hardcode novo — roster = scanDefs). Modelo efetivo que começa com
+// `<id>/` => em uso. Retorna { agents: string[] (ids ALFABÉTICOS — D9),
+// global: boolean }: com ≥1 agente o literal de agentes TEM precedência
+// sobre a menção ao global (§3/D9).
+function providerInUseScan(cfgJson, providerId) {
+  const ov = loadAgentOverrides();
+  const agentSection =
+    cfgJson && cfgJson.agent && typeof cfgJson.agent === 'object' && !Array.isArray(cfgJson.agent) ? cfgJson.agent : {};
+  const globalModel = cfgJson && typeof cfgJson.model === 'string' ? cfgJson.model : null;
+  const prefix = providerId + '/';
+  let defs = [];
+  try {
+    defs = scanDefs();
+  } catch {
+    defs = []; // defensivo — scanDefs nunca lança (precedente modelConfigGet)
+  }
+  const agents = [];
+  for (const d of defs) {
+    const ovEntry = ov.agents[d.id];
+    const ovModel = ovEntry && typeof ovEntry.model === 'string' ? ovEntry.model : null;
+    const cfgEntry = agentSection[d.id];
+    const cfgModel = cfgEntry && typeof cfgEntry === 'object' && typeof cfgEntry.model === 'string' ? cfgEntry.model : null;
+    const effective = ovModel !== null ? ovModel : (cfgModel !== null ? cfgModel : globalModel);
+    if (effective && String(effective).startsWith(prefix)) agents.push(d.id);
+  }
+  agents.sort((a, b) => a.localeCompare(b)); // D9 — ids ALFABÉTICOS
+  const global = !!globalModel && globalModel.startsWith(prefix);
+  return { agents, global };
+}
+
+// ---- F6/D5 + P2 (§5 — única mudança nas rotas PRESERVADAS INTACTAS) ----
+
+// União determinística para `models.items` do GET /api/model-config (§5/F6):
+// saída da CLI primeiro (ordem existente, já filtrada por MODEL_ID_RE), depois
+// os modelos dos providers resolvidos na instância (provider-overrides.json +
+// jsonc da instância — via buildProviderState; id COMPLETO por D5-exec) que
+// NÃO estejam na CLI, dedup por string exata, lado instância em ordem
+// ALFABÉTICA por provider/model. Falha da CLI (items:null + error) PRESERVA o
+// shape intacto — sem merge (shape congelado, §5). O lado instância é
+// validado por MODEL_ID_RE em providerFullModel (null sai da lista — leitura
+// tolerante EB7). Consumidor congelado chat.js (D2-A) não sabe da mudança.
+function mergeInstanceModels(models, cfgJson) {
+  if (!models || !Array.isArray(models.items)) return models; // falha — shape intacto
+  let instModels = [];
+  try {
+    instModels = [...buildProviderState(cfgJson).fullModels];
+  } catch {
+    instModels = []; // defensivo — GET nunca quebra por causa do merge
+  }
+  if (!instModels.length) return models;
+  const merged = models.items.slice(); // CLI primeiro — ordem existente
+  const seen = new Set(models.items);
+  for (const m of instModels.sort((a, b) => a.localeCompare(b))) {
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      merged.push(m);
+    }
+  }
+  return { ...models, items: merged };
+}
+
+// GET /api/settings/providers (§1 — read-only, SEM lock; precedentes
+// settingsObsidianTest/modelConfigGet). Composição determinística: (a) base
+// resolvida via opencodeConfigFile() na ordem do config + (b) customs de
+// data\provider-overrides.json em ordem ALFABÉTICA por id. Degradação (§1):
+// overrides ausente/corrompido/ilegível => "sem overrides" EM SILÊNCIO (EB14
+// — nunca 500); .env ausente/ilegível => hasKey:false p/ todos (ausência é
+// estado legítimo). Config ilegível => 500 literal do §0. O GET NUNCA expõe
+// apiKey, valor de chave ou {env:...} resolvido (só o booleano hasKey).
+function providersSettingsGet() {
+  const cfg = readOpenCodeConfig();
+  if (cfg.error) return { status: 500, body: { error: cfg.error } };
+  const state = buildProviderState(cfg.json);
+  return { status: 200, body: { providers: state.rows } };
+}
+
+// Validações de campo da FASE B (PUT §2) — retornam o literal CONGELADO ou
+// null quando válido. baseURL: ≤ 2048, http/https, parseável, path permitido;
+// credencial embutida (userinfo@) REJEITADA (D3). npm: chars
+// [A-Za-z0-9@._/-] (suporta @scope/name), ≤ 200, não-vazio.
+function validateProviderBaseURL(value) {
+  if (typeof value !== 'string' || value.length > PROVIDER_BASEURL_MAX) return PROVIDER_BASEURL_INVALID;
+  if (!/^https?:\/\//i.test(value)) return PROVIDER_BASEURL_INVALID; // http/https obrigatório
+  let u;
+  try {
+    u = new URL(value);
+  } catch {
+    return PROVIDER_BASEURL_INVALID;
+  }
+  if (u.hostname === '') return PROVIDER_BASEURL_INVALID; // host vazio é URL inválida
+  if (u.username !== '' || u.password !== '') return PROVIDER_BASEURL_CRED; // D3
+  return null;
+}
+
+function validateProviderNpm(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > PROVIDER_NPM_MAX) return PROVIDER_NPM_INVALID;
+  if (!PROVIDER_NPM_CHARSET_RE.test(value)) return PROVIDER_NPM_INVALID;
+  return null;
+}
+
+// PUT /api/settings/providers/:id (§2 — upsert: PATCH de conhecido (base ou
+// custom), CRIAÇÃO de custom). Ordem CONGELADA (precedente
+// modelConfigPut/agentsSettingsPut): lock (antes do primeiro await) =>
+// readBody => FASE A estrutural => FASE B semântica => (1) data\
+// provider-overrides.json (persistence-first) => (2) key no .env (quando
+// apiKey não-vazia fornecida) => (3) merge cirúrgico no jsonc DA INSTÂNCIA
+// (referência de chave) => (4) invalidação do cache de listOpenCodeModels
+// (P2) => 200 {ok:true, note}. Sem ação efetiva => 200 {ok:true} SEM note e
+// SEM tocar arquivo (precedente modelConfigPut). Falha de escrita em qualquer
+// etapa => 500 literal CONGELADO (etapas já gravadas PERMANECEM — retry
+// idempotente, padrão da Entrega 2). NUNCA auto-restart; NUNCA toca
+// config-site\ (camada 1) / ~\.config\opencode\** (global) / AGENTS.md /
+// auth.json; NUNCA ecoa segredo (só nome de var + booleanos).
+async function providersSettingsPut(req, id) {
+  if (configWriteLock) {
+    return { status: 409, body: { error: 'operação de configuração em andamento — aguarde' } };
+  }
+  configWriteLock = true; // lock da operação inteira (validação + escrita — §0)
+  try {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (err) {
+      return { status: 400, body: { error: err.message } }; // JSON inválido/payload muito grande
+    }
+    // Ceder o event loop UMA vez com o lock já adquirido (precedente
+    // agentsSettingsPut — PUT concorrente alcanza a checagem do lock).
+    await new Promise((r) => setImmediate(r));
+    // ---- FASE A: estrutural (tudo-ou-nada; literais CONGELADOS — §2) ----
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    }
+    const hasName = body.name !== undefined;
+    const hasNpm = body.npm !== undefined;
+    const hasBaseURL = body.baseURL !== undefined;
+    const hasModels = body.models !== undefined;
+    const hasApiKey = body.apiKey !== undefined;
+    const hasClearKey = body.clearKey !== undefined;
+    if (hasName && typeof body.name !== 'string') return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    if (hasName && body.name.length > PROVIDER_NAME_MAX) return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    if (hasNpm && typeof body.npm !== 'string') return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    if (hasBaseURL && typeof body.baseURL !== 'string') return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    if (hasModels && (!Array.isArray(body.models) || body.models.some((m) => typeof m !== 'string'))) {
+      return { status: 400, body: { error: PROVIDERS_BODY_INVALID } }; // tipo do item = estrutural; regex/segmento = FASE B (C18)
+    }
+    if (hasApiKey && typeof body.apiKey !== 'string') return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    if (hasClearKey && typeof body.clearKey !== 'boolean') return { status: 400, body: { error: PROVIDERS_BODY_INVALID } };
+    if (hasClearKey && body.clearKey === true && hasApiKey) {
+      return { status: 400, body: { error: PROVIDER_KEY_CONFLICT } }; // D4 — NENHUM arquivo tocado
+    }
+    if (!hasName && !hasNpm && !hasBaseURL && !hasModels && !hasApiKey && !hasClearKey) {
+      return { status: 400, body: { error: PROVIDERS_BODY_INVALID } }; // ao menos UM campo presente
+    }
+    // ---- FASE B: semântica (§2 — id, baseURL, npm, models, saneamento de apiKey) ----
+    if (!PROVIDER_ID_RE.test(id)) return { status: 400, body: { error: `provedor desconhecido: ${id}` } }; // segmento cru — não diferencia inválido de inexistente (§0)
+    const cfg = readOpenCodeConfig();
+    if (cfg.error) return { status: 500, body: { error: cfg.error } }; // literal de LEITURA do §0
+    const state = buildProviderState(cfg.json);
+    const row = state.byId.get(id);
+    // Operação de chave (§2): apiKey string vazia/de espaços => PRESERVA o
+    // segredo existente (não grava, não apaga); clearKey sozinho sem var no
+    // .env => etapa no-op.
+    const wantSetKey = hasApiKey && body.apiKey.trim() !== '';
+    const wantClearKey = hasClearKey && body.clearKey === true;
+    if (!row) {
+      // CRIAÇÃO (D2 — exige baseURL E npm não-vazios; models opcional). Id
+      // novo cria (não há 404 nesta rota); id inválido já foi rejeitado acima.
+      const needBaseURL = hasBaseURL && body.baseURL.trim() !== '';
+      const needNpm = hasNpm && body.npm.trim() !== '';
+      if (!needBaseURL || !needNpm) return { status: 400, body: { error: PROVIDER_CREATE_INVALID } };
+      const badUrl = validateProviderBaseURL(body.baseURL);
+      if (badUrl) return { status: 400, body: { error: badUrl } };
+      const badNpm = validateProviderNpm(body.npm);
+      if (badNpm) return { status: 400, body: { error: badNpm } };
+    } else {
+      // PATCH de conhecido (base ou custom) — campos ausentes NÃO tocam.
+      if (hasBaseURL) {
+        if (row.isLocalManaged) return { status: 400, body: { error: PROVIDER_LOCAL_BASEURL_LOCKED } }; // D1 estendido — engine é infra do site
+        const badUrl = validateProviderBaseURL(body.baseURL);
+        if (badUrl) return { status: 400, body: { error: badUrl } };
+      }
+      if (hasNpm) {
+        const badNpm = validateProviderNpm(body.npm);
+        if (badNpm) return { status: 400, body: { error: badNpm } };
+      }
+    }
+
+    // models (ambos os caminhos — §2/D5-exec): cada item casa com
+    // MODEL_ID_RE E o segmento provedor DEVE igualar `:id` (senão literal
+    // CONGELADO com o MODELO — C18); prefixo `<id>/` REMOVIDO uma única vez
+    // antes de gravar (chave curta); dedup preservando primeira
+    // ocorrência/ordem; array vazio válido (limpa — assignment órfão visível
+    // na UI, EB7, sem cascata silenciosa). Prefixo duplicado (`id/id/x`) não
+    // casa MODEL_ID_RE => rejeitado (validação nos dois sentidos).
+    let shortModels;
+    if (hasModels) {
+      const shorts = [];
+      for (const raw of body.models) {
+        if (!MODEL_ID_RE.test(raw) || raw.slice(0, id.length + 1) !== id + '/') {
+          return { status: 400, body: { error: `modelo indisponível: ${raw}` } };
+        }
+        const s = raw.slice(id.length + 1);
+        if (!shorts.includes(s)) shorts.push(s);
+      }
+      shortModels = shorts;
+    }
+    // Saneamento de apiKey (gate P1/ajuste obrigatório do usuário — §2): o
+    // valor gravado no .env NÃO pode conter `"` (quebraria o parsing
+    // `set "%%K=%%V"` do .cmd), CR, LF ou qualquer caractere de controle
+    // (< 0x20 ou 0x7F); estourar 4096 cai no MESMO literal. O valor é gravado
+    // RAW (trim só decide vazio — §2). A chave da linha casa com a regex
+    // estrita §6 (providerEnvVarName a garante por construção — id já
+    // validado: minúsculas, sem `_`/ponto/barra).
+    let keyValue = null;
+    if (wantSetKey) {
+      if (body.apiKey.length > PROVIDER_APIKEY_MAX || /["\u0000-\u001f\u007f]/.test(body.apiKey)) {
+        return { status: 400, body: { error: PROVIDER_APIKEY_INVALID } };
+      }
+      keyValue = body.apiKey;
+    }
+    // ---- detecção de ação EFETIVA (por etapa — "sem ação efetiva => 200
+    // SEM note e SEM tocar arquivo", §2; precedentes modelConfigPut/"nada a
+    // fazer" e modelConfigPut entries vazias) ----
+    const ovPatch = {};
+    if (hasName) ovPatch.name = body.name;
+    if (hasNpm) ovPatch.npm = body.npm;
+    if (hasBaseURL) ovPatch.baseURL = body.baseURL;
+    if (hasModels) ovPatch.models = shortModels;
+    const curOv = loadProviderOverrides();
+    const curEntry = Object.prototype.hasOwnProperty.call(curOv.providers, id) ? curOv.providers[id] : undefined;
+    const nextOv = mergeProviderOverridesPatch(curOv, { id, ...ovPatch });
+    // Camada 2 mudou quando há patch de campos E o resultado difere do atual
+    // (deep — `models: []` repetido = no-op; criação sempre muda).
+    const ovChanged = Object.keys(ovPatch).length > 0 && !providerJsonDeepEqual(curEntry, nextOv.providers[id]);
+    // Camada 3 (.env) — grava quando a var NÃO existe ou tem valor DIFERENTE
+    // (re-PUT do mesmo valor = no-op); clearKey quando a var EXISTE (valor ou
+    // vazia — presença manda; ausência = etapa no-op, §2).
+    const secrets = loadProviderSecrets();
+    const varName = providerEnvVarName(id);
+    const curSecret = secrets.get(varName);
+    const hasSecretVar = typeof curSecret === 'string' && curSecret.trim() !== '';
+    const envWrite = wantSetKey
+      ? (!hasSecretVar || curSecret !== keyValue)
+      : wantClearKey
+        ? curSecret !== undefined
+        : false;
+    // jsonc da instância (etapa (3)) — SOMENTE a referência de chave:
+    // 'set' => {env:VAR}; 'restore' (clearKey) => valor base do config-site
+    // ou remoção da propriedade. Campos de base (name/npm/baseURL/models)
+    // vivem na camada 2 até o boot reaplicar (§7 Apply-Provider-Overrides —
+    // o note já informa que a mudança vale após reinício). Entrada inexistente
+    // no jsonc da instância (custom criado nesta sessão antes do 1º start) =>
+    // etapa no-op (o Apply do start cria o bloco com a referência).
+    const jsoncAction = wantSetKey ? 'set' : wantClearKey ? 'restore' : null;
+    let jsoncChanged = false;
+    if (jsoncAction) {
+      const instSection =
+        cfg.json.provider && typeof cfg.json.provider === 'object' && !Array.isArray(cfg.json.provider)
+          ? cfg.json.provider
+          : {};
+      const instEntry = instSection[id];
+      const instOpts =
+        instEntry && instEntry.options && typeof instEntry.options === 'object' && !Array.isArray(instEntry.options)
+          ? instEntry.options
+          : null;
+      if (instOpts) {
+        // dry-run sobre clone — sem escrita quando nada muda (note SEM ação).
+        const probe = JSON.parse(JSON.stringify({ provider: { [id]: instEntry } }));
+        jsoncChanged = applyProviderApiKeyState(probe.provider, id, jsoncAction);
+      }
+    }
+    if (!ovChanged && !envWrite && !jsoncChanged) {
+      return { status: 200, body: { ok: true } }; // nada efetivo — arquivos intocados (§2)
+    }
+    // ---- (1) data\provider-overrides.json — persistence-first (§2/§6) ----
+    if (ovChanged) {
+      const saved = saveProviderOverrides(nextOv);
+      if (!saved.ok) return modelConfigWriteErr(saved.err); // 500 literal congelado
+    }
+    // ---- (2) key no .env (mkdirSync recursivo dentro do writer — §6) ----
+    if (envWrite) {
+      const saved = updateProviderSecretFile(varName, wantSetKey ? keyValue : null);
+      if (!saved.ok) return modelConfigWriteErr(saved.err);
+    }
+    // ---- (3) merge cirúrgico no jsonc DA INSTÂNCIA (referência de chave) ----
+    if (jsoncChanged) {
+      const wr = writeProviderJsonc(cfg.file, cfg.json, new Set([id]), (next, section) => {
+        applyProviderApiKeyState(section, id, jsoncAction);
+      });
+      if (!wr.ok) return modelConfigWriteErr(wr.err);
+    }
+    // ---- (4) invalidação do cache de listOpenCodeModels (P2/usuário — §5) ----
+    modelsCache = null; // modelo recém-cadastrado aparece IMEDIATAMENTE em Configurações → Agentes
+    return { status: 200, body: { ok: true, note: PROVIDER_SAVE_NOTE } };
+  } finally {
+    configWriteLock = false;
+  }
+}
+
+// DELETE /api/settings/providers/:id (§3 — "DELETE só remove o que a UI
+// criou ou patcheou"). Ordem CONGELADA: lock (antes do primeiro await) =>
+// whitelist (regex §0 + alvo em provider-overrides.json) => trava
+// isLocalManaged => trava em-uso (literais D9 CONGELADOS) => (1) remove a
+// entrada de data\provider-overrides.json (+ auto-limpeza) => (2) remove a
+// var APART_PROV_<ID>_KEY do .env => (3) merge cirúrgico no jsonc da
+// instância SOMENTE se a entrada existir => (4) invalida o cache de
+// listOpenCodeModels (P2) => 200 {ok:true, note} (mesmo hint do PUT) SEM
+// echo. Provider da base NÃO patcheado (não-local) => tratado como
+// inexistente => 400 `provedor desconhecido: <id>` (camada 1 nunca é apagada
+// por API — só git); custom já ausente do override => mesmo 400. NÃO há caso
+// 200-idempotente nesta rota. Sem corpo (sem readBody). Falhas de escrita =>
+// 500 literal CONGELADO (etapas anteriores podem já ter gravado — retry
+// idempotente). Lock compartilhado ocupado => 409 (distinto do 409-em-uso
+// pelo literal).
+async function providersSettingsDelete(id) {
+  if (configWriteLock) {
+    return { status: 409, body: { error: 'operação de configuração em andamento — aguarde' } };
+  }
+  configWriteLock = true; // lock da operação inteira (§0)
+  try {
+    // whitelist — id na regex §0 (segmento cru; não diferencia inválido de
+    // inexistente — §0). Alvo removível = entrada em provider-overrides.json
+    // (custom criado OU base patcheado pela UI). Tudo fora disso => 400 (§3).
+    if (!PROVIDER_ID_RE.test(id)) return { status: 400, body: { error: `provedor desconhecido: ${id}` } };
+    const cfg = readOpenCodeConfig();
+    if (cfg.error) return { status: 500, body: { error: cfg.error } }; // literal de LEITURA do §0
+    const ov = loadProviderOverrides();
+    if (!Object.prototype.hasOwnProperty.call(ov.providers, id)) {
+      return { status: 400, body: { error: `provedor desconhecido: ${id}` } }; // base não patcheada/inesistente (§3 — regra dura)
+    }
+    const state = buildProviderState(cfg.json);
+    const row = state.byId.get(id);
+    // trava isLocalManaged (§3/D1 — antes do em-uso; literal distinto do
+    // 409-em-uso). basalt é infra do site — não removível.
+    if (row && row.isLocalManaged) return { status: 400, body: { error: PROVIDER_LOCAL_REMOVE_LOCKED } };
+    // trava em-uso (§3/D9 — MESMA cadeia de resolução do GET /api/model-config;
+    // agentes ≥ 1 TÊM precedência sobre a menção ao global; ids ALFABÉTICOS).
+    const inUse = providerInUseScan(cfg.json, id);
+    if (inUse.agents.length) {
+      return { status: 409, body: { error: `provedor em uso por: ${inUse.agents.join(', ')} — remova o uso antes de excluir.` } };
+    }
+    if (inUse.global) return { status: 409, body: { error: PROVIDER_INUSE_GLOBAL } };
+    // ---- (1) data\provider-overrides.json — remove entrada (+ auto-limpeza) ----
+    const savedOv = saveProviderOverrides(mergeProviderOverridesPatch(ov, { id, remove: true }));
+    if (!savedOv.ok) return modelConfigWriteErr(savedOv.err); // 500 literal congelado
+    // ---- (2) remove a var APART_PROV_<ID>_KEY do .env (ausente => no-op) ----
+    const secrets = loadProviderSecrets();
+    const varName = providerEnvVarName(id);
+    if (secrets.has(varName)) {
+      const saved = updateProviderSecretFile(varName, null);
+      if (!saved.ok) return modelConfigWriteErr(saved.err);
+    }
+    // ---- (3) jsonc da instância — SOMENTE se a entrada existir ----
+    // custom: remove a entrada inteira (o bloco foi o que a UI criou — §7 é
+    // quem reinjeta nos boots seguintes; o Sync clobber a cada start). Base
+    // patcheada (não-local): RESTAURA o entry ao estado de base (config-site\)
+    // — remove só o que a UI patchou (mirror de name/npm/baseURL/models
+    // espelhado por um boot anterior + referência de chave); a base
+    // versionada nunca é apagada e o runtime não pode ficar sem o provider da
+    // base até o próximo Sync. config-site ilegível/entry ausente => restore
+    // de apiKey (best-effort) e mantém o resto (degradação honesta — nunca
+    // destrói dado sem fonte de restauração). Entrada ausente => no-op.
+    const instSection =
+      cfg.json.provider && typeof cfg.json.provider === 'object' && !Array.isArray(cfg.json.provider)
+        ? cfg.json.provider
+        : {};
+    const instEntry = instSection[id];
+    if (instEntry && typeof instEntry === 'object' && !Array.isArray(instEntry)) {
+      const isBase = !!(row && !row.custom);
+      const wr = writeProviderJsonc(cfg.file, cfg.json, new Set([id]), (next, section) => {
+        if (!isBase) {
+          delete section[id]; // custom — remove o que a UI criou
+          return;
+        }
+        const baseJson = readBaseOpencodeJson();
+        const baseEntry =
+          baseJson && baseJson.provider && typeof baseJson.provider === 'object' && !Array.isArray(baseJson.provider)
+            ? baseJson.provider[id]
+            : null;
+        if (baseEntry && typeof baseEntry === 'object' && !Array.isArray(baseEntry)) {
+          section[id] = JSON.parse(JSON.stringify(baseEntry)); // restore integral do estado de base
+        } else {
+          applyProviderApiKeyState(section, id, 'restore'); // sem fonte — só a chave (best-effort)
+        }
+      });
+      if (!wr.ok) return modelConfigWriteErr(wr.err);
+    }
+    // ---- (4) invalidação do cache de listOpenCodeModels (P2/usuário — §5) ----
+    modelsCache = null;
+    return { status: 200, body: { ok: true, note: PROVIDER_SAVE_NOTE } };
+  } finally {
+    configWriteLock = false;
+  }
+}
+
+// ---- POST /api/settings/providers/:id/test (§4 — read-only, SEM lock) ----
+// Testa o estado SALVO (corpo NÃO exigido — diferente do /obsidian/test, que
+// testa valores do form; §4). Probe `GET <baseURL>/models` com normalização de
+// barra final (`http://x/v1` e `http://x/v1/` => `http://x/v1/models`),
+// timeout 4000 ms via AbortSignal.timeout (probe abortado — nada pendurado).
+// URL com query string: validação aceita; o probe usa a URL COMO INFORMADA +
+// `/models` (comportamento honesto do serviço — §4, sem regra adicional).
+// **SEMPRE 200** p/ request bem-formado — falha de conexão é RESULTADO, não
+// erro HTTP (precedente settingsObsidianTest). Shape congelado:
+// `{ ok, status, latencyMs, message }` — a resposta NUNCA ecoa a chave (só
+// status/latencyMs/message; §4/§0) e o corpo do upstream NÃO é lido/logado
+// ("sem corpo de erro do upstream"; "sem qualquer traço de chave").
+// Autenticação do probe: quando o provider tem chave resolvida (D8 — var
+// NÃO-VAZIA no .env), o probe USA `Authorization: Bearer <valor>` para validar
+// auth real; a chave nunca vai a log (§4). Autenticação inválida como header
+// (valor de camada 1 com caracteres de controle — fora do saneamento §2) cai
+// no cenário de conexão (degradação honesta — nunca quebra 500).
+// `:id` desconhecido/fora da regex => 400 `provedor desconhecido: <id>`
+// (segmento cru; não diferencia inválido de inexistente — §0). Config
+// ilegível => 500 literal do §0 (transversal). Provider SEM baseURL declarada
+// (não pode ser sondado) => literal de conexão recusada com status/latencyMs
+// null. basalt com engine desligado => mesma literal de conexão recusada (o
+// card mostra o estado do engine via GET /api/model — §4).
+const PROVIDER_TEST_OK = (status, latencyMs) => `Conexão OK (${status} em ${latencyMs} ms).`;
+const PROVIDER_TEST_CONN = 'Não foi possível conectar — verifique o endereço e se o serviço está no ar.';
+const PROVIDER_TEST_TIMEOUT = 'Tempo esgotado (> 4 s) — o serviço não respondeu.';
+const PROVIDER_TEST_RESPOND = (status) => `O serviço respondeu ${status} — verifique a URL e a chave.`;
+
+async function providerSettingsTest(req, id) {
+  // SEM lock (§4 — operação imutável; precedente settingsObsidianTest — GETs e
+  // /test read-only não adquirem configWriteLock, §0).
+  if (!PROVIDER_ID_RE.test(id)) return { status: 400, body: { error: `provedor desconhecido: ${id}` } };
+  const cfg = readOpenCodeConfig();
+  if (cfg.error) return { status: 500, body: { error: cfg.error } }; // literal de LEITURA do §0
+  const row = buildProviderState(cfg.json).byId.get(id);
+  if (!row) return { status: 400, body: { error: `provedor desconhecido: ${id}` } };
+  const result = (ok, status, latencyMs, message) => ({ status: 200, body: { ok, status, latencyMs, message } });
+  const baseURL = typeof row.baseURL === 'string' ? row.baseURL : '';
+  if (!baseURL) {
+    // Sem endereço para sondar — o literal honesto de conexão (§4).
+    return result(false, null, null, PROVIDER_TEST_CONN);
+  }
+  const target = baseURL.replace(/\/+$/, '') + '/models'; // normalização de barra final (§4)
+  const headers = { accept: 'application/json' };
+  const secrets = loadProviderSecrets();
+  if (providerSecretNonEmpty(secrets, id)) {
+    // Valor RAW do .env (sem trim — §2 grava raw; D8 já garante não-vazia).
+    headers.authorization = 'Bearer ' + secrets.get(providerEnvVarName(id));
+  }
+  const t0 = Date.now();
+  try {
+    const res = await fetch(target, { headers, signal: AbortSignal.timeout(PROVIDER_TEST_TIMEOUT_MS) });
+    const latencyMs = Math.max(0, Date.now() - t0);
+    try { if (res.body) res.body.cancel(); } catch { /* corpo não lido — descartado */ }
+    if (res.status >= 200 && res.status <= 399) {
+      // Sucesso 2xx/3xx: ok:true + status/latencyMs preenchidos (§4).
+      return result(true, res.status, latencyMs, PROVIDER_TEST_OK(res.status, latencyMs));
+    }
+    // HTTP 4xx/5xx (inclui 401/403 por chave errada/ausente): ok:false + status.
+    return result(false, res.status, latencyMs, PROVIDER_TEST_RESPOND(res.status));
+  } catch (err) {
+    // Conexão recusada/DNS/ilegível => literal de conexão; Timeout (> 4 s) =>
+    // literal próprio (§4). AbortSignal.timeout cancelar garante que nada fica
+    // pendurado. Nada é logado (sem traço de URL com query/segredo).
+    const timedOut =
+      !!err &&
+      (err.name === 'TimeoutError' ||
+        err.name === 'AbortError' ||
+        (err.cause && err.cause && err.cause.name === 'TimeoutError') ||
+        /timeout/i.test(String(err.message || '')));
+    return result(false, null, null, timedOut ? PROVIDER_TEST_TIMEOUT : PROVIDER_TEST_CONN);
+  }
+}
+
 // ---------- configurações do site (demanda config-obsidian) ----------
 // Configuração de Obsidian/Memória durável da INSTÂNCIA do site: persistência
 // local + bloco delimitado no AGENTS.md da instância + diagnóstico read-only.
@@ -2535,9 +3516,14 @@ async function settingsObsidianPut(req) {
 //   GET|PUT /api/settings/agents      -> buildAgentsList | agentsSettingsPut
 //   DELETE /api/settings/agents/<id>  -> agentsSettingsDelete (id = segmento
 //     cru — fora da whitelist scanDefs => 400; nunca compõe caminho)
+//   GET  /api/settings/providers     -> providersSettingsGet (read-only — §1)
+//   PUT|DELETE /api/settings/providers/<id> -> providersSettingsPut|Delete (id =
+//     segmento cru — regex §0 decide; nunca compõe caminho)
+//   POST /api/settings/providers/<id>/test -> providerSettingsTest (read-only,
+//     SEM lock — §4)
 //   POST /api/settings/opencode/restart -> settingsOpencodeRestart (restart
 //     manual do serve pela UI — single-flight compartilhado com o laço de health)
-//   partes >= 5 (travessias com / literal) => 404 do rodapé.
+//   partes >= 5 (travessias com / literal; exceto providers/<id>/test) => 404 do rodapé.
 // Padrões do repo: 405 'método não permitido'; 404 'rota não encontrada';
 // 400 via readBody ('JSON inválido'/'payload muito grande'). SEM 503.
 async function handleSettingsApi(req, res, parts) {
@@ -2570,6 +3556,22 @@ async function handleSettingsApi(req, res, parts) {
   if (parts.length === 4 && parts[2] === 'agents') { // DELETE /api/settings/agents/<agent_id>
     if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'método não permitido' });
     const r = await agentsSettingsDelete(parts[3]); // segmento cru — whitelist decide
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 3 && parts[2] === 'providers') { // GET /api/settings/providers
+    if (req.method !== 'GET') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = providersSettingsGet(); // read-only — SEM lock (§1)
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 4 && parts[2] === 'providers') { // PUT|DELETE /api/settings/providers/<id>
+    if (req.method !== 'PUT' && req.method !== 'DELETE') return sendJson(res, 405, { error: 'método não permitido' });
+    // id = segmento cru — regex §0 decide; nunca compõe caminho (precedente agents)
+    const r = req.method === 'PUT' ? await providersSettingsPut(req, parts[3]) : await providersSettingsDelete(parts[3]);
+    return sendJson(res, r.status, r.body);
+  }
+  if (parts.length === 5 && parts[2] === 'providers' && parts[4] === 'test') { // POST .../<id>/test
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'método não permitido' });
+    const r = await providerSettingsTest(req, parts[3]); // read-only — SEM lock (§4)
     return sendJson(res, r.status, r.body);
   }
   if (parts.length === 4 && parts[2] === 'opencode' && parts[3] === 'restart') { // POST ...
