@@ -423,13 +423,18 @@ function syncDrawer(agent) {
   chat.syncAgent(agent);
 }
 
-// ==================== Controle do Qwen4 (demanda model_toggle) ====================
+// ==================== Controle do motor (demanda model_toggle + config-provedores) ====================
 // Fonte ÚNICA dos textos: spec Produto §5 (handoff-produto.md) — strings EXATAS.
 // Shape da API: contrato §1 (congelado) — GET /api/model {state,message?};
-// POST /api/model/start|stop ⇒ 200 {ok:true} | não-2xx {error: "<PT-BR>"}.
+// POST /api/model/start|stop ⇒ 200 {ok:true} | não-2xx {error: "<PT-BR>"} |
+// lock do motor ⇒ 409 {error: "Operação em andamento no Qwen4 — aguarde."}
+// (AC-1.8 — literal exibido COMO VEIO, sem mensagem própria do FE).
 // Polling puro (D4/§2.5): 5 s estável, 2 s em transitório (iniciando/parando)
-// ou overlay de erro, imediato após ação. O clique é definido pelo ÚLTIMO
-// ESTADO DE MOTOR confirmado pelo polling (§4.1), nunca pelo overlay client-side.
+// ou overlay de erro, imediato após ação. Entrega 3 §8 (D6): o polling só
+// acontece com a seção Provedores ABERTA (modelPollActive — pvEnter/pvDeactivate).
+// Iniciar/Parar vivem no card basalt, os DOIS com confirmação inline (D7); a
+// habilitação é definida pelo ÚLTIMO ESTADO DE MOTOR confirmado pelo polling
+// (§4.1), nunca pelo overlay client-side.
 const MODEL_LABEL = 'Qwen4';
 const MODEL_ENGINE_STATES = new Set(['offline', 'online', 'iniciando', 'parando', 'erro']);
 const MODEL_POLL_STABLE_MS = 5000;
@@ -462,8 +467,8 @@ const MODEL_LINE_STOP_TIMEOUT = '⚠ Falha ao desligar o Qwen4 — a parada não
 const MODEL_LINE_QUERY_FAIL = '⚠ Não foi possível consultar o status do Qwen4.';
 const MODEL_LINE_BE_ERR_GENERIC = '⚠ Erro no Qwen4 — verifique o servidor local.';
 // Demanda agent_model_config (§5.1): linha inline de SUCESSO — mesmo slot
-// `.hud-model-line` da linha de erro, variante verde (classe
-// `hud-model-line-success`; C29: nunca simultâneas). Some por: 10 s (C6a),
+// `.pm-line` da linha de erro no card do motor (modelRenderCard), variante
+// verde (classe `pm-line-ok`; C29: nunca simultâneas). Some por: 10 s (C6a),
 // mudança de estado do motor (C6b) ou entrada em overlay de erro (C6c) — o
 // que ocorrer primeiro; nunca reaparece sozinha.
 const MODEL_LINE_SUCCESS = '✓ Qwen4 pronto para usar';
@@ -479,7 +484,7 @@ function modelMsgClean(m) {
 // Progresso de carregamento (contrato da demanda agent_model_config §1 /
 // spec §2.1 + §4.1): 'progress' só vale durante 'iniciando'. percent aceito
 // APENAS como inteiro 0-100; ausente/null/não-numérico/string/fora da faixa ⇒
-// null = SEM percentual (o chip cai no contador/texto §4.1) — nunca clamp,
+// null = SEM percentual (o valor cai no contador/texto §4.1) — nunca clamp,
 // nunca erro, nunca announce, nunca console (C3); a resposta ainda conta como
 // sucesso de consulta (C3/C32).
 function modelParseProgress(data) {
@@ -490,15 +495,20 @@ function modelParseProgress(data) {
   return n;
 }
 
-const chipModel = document.getElementById('chip-model');
-const chipModelValue = chipModel.querySelector('.hud-chip-value');
+// Entrega 3 (demanda config-provedores — contrato §8): o chip #chip-model e a
+// linha de erro inline do HUD foram REMOVIDOS. O estado do motor e os botões
+// Iniciar/Parar vivem agora no card basalt de Configurações → Provedores
+// (construído por pvBuildEngine, parte de pvBuildSection). A live region ABAIXO PERMANECE (P3 —
+// compartilhada com fallbackAnnounce).
 const chipModelLive = document.getElementById('chip-model-live');
-// Linha inline de erro (§3.2/§3.5): criada em app.js (precedente: drawer/hint)
-// e inserida ENTRE .hud-chips e .hud-chart; visível só durante erro.
-const hudModelLine = document.createElement('div');
-hudModelLine.className = 'hud-model-line';
-hudModelLine.hidden = true;
-document.getElementById('hud-metrics').insertBefore(hudModelLine, document.getElementById('hud-chart'));
+// Referências do DOM do card do motor (construído junto com a seção Provedores;
+// null enquanto o painel está fechado ou a seção não está aberta — D6).
+let modelCardRefs = null;
+// D6: o polling de GET /api/model só acontece com a seção Provedores ABERTA.
+let modelPollActive = false;
+// Barra de confirmação inline (D7): null | 'start' | 'stop' — as DUAS ações do
+// motor exigem confirmação prévia (o popover flutuante foi removido na Entrega 3).
+let modelConfirmKind = null;
 
 // ---- estado ----
 let modelDisplayState = 'verificando'; // estado exibido no chip (§5.1)
@@ -517,8 +527,8 @@ let modelIniciandoSince = 0; // instante do contador local (0 = sem contador)
 let modelIniciandoSecs = 0;
 let modelProgressPercent = null; // 'progress.percent' do GET durante 'iniciando' (null = sem percentual — C3)
 let modelSuccessTimer = null; // timer de 10 s da linha de sucesso (§5.1/C6a)
-let modelPopover = null;         // painel de confirmação de desligar (§3.4) ou null
-// Handler de "clique fora fecha" = function modelPopoverOutside(e) no bloco do popover (§3.4).
+// (Entrega 3 §8: modelPopover e o handler de clique-fora foram removidos — a
+// confirmação de Parar é a barra inline do card, D7.)
 
 // ---- announce para leitores de tela (§4.6) ----
 // Live region polite FORA do chip: o contador por segundo NÃO entra aqui —
@@ -527,10 +537,15 @@ function modelAnnounce(text) {
   chipModelLive.textContent = text;
 }
 
-// ---- render do chip (data-state para QA, valor, tooltip, disabled, classes) ----
-function modelRenderChip(state) {
+// ---- render do card do motor (data-state para QA, valor, botões, linha) ----
+// Entrega 3 §8: o alvo deixou de ser o chip do HUD e passou a ser o card
+// basalt da seção Provedores (modelCardRefs). Com a seção fechada (refs null)
+// as variáveis de estado continuam atualizando — o DOM só é escrito com o card
+// montado (D6: seção aberta). A linha (erro/sucesso) é RE-APLICADA em todo
+// render: o card se auto-restaura ao reabrir a seção (overlay/sucesso vigentes).
+function modelRenderCard(state) {
   modelDisplayState = state;
-  chipModel.dataset.state = state;
+  const refs = modelCardRefs;
   let value = MODEL_VALUES[state];
   if (state === 'iniciando') {
     // §4.1 (agent_model_config): percent > contador local > texto simples.
@@ -539,36 +554,67 @@ function modelRenderChip(state) {
     if (modelProgressPercent != null) value = 'Carregando… ' + modelProgressPercent + '%';
     else value = modelIniciandoSince ? 'Carregando… ' + modelIniciandoSecs + ' s' : 'Carregando…';
   }
-  chipModelValue.textContent = value;
+  if (!refs) return; // seção fechada: sem DOM (D6)
+  refs.root.dataset.state = state;
+  refs.value.textContent = value;
   if (state === 'erro') {
     const msg = modelOverlay ? modelOverlay.message : modelEngineMsg;
-    chipModel.title = msg
-      ? 'Qwen4 — erro. ' + msg + '. Clique para tentar novamente.'
-      : 'Qwen4 — erro. Clique para tentar novamente.';
+    refs.root.title = msg
+      ? 'Qwen4 — erro. ' + msg
+      : 'Qwen4 — erro.';
   } else {
-    chipModel.title = MODEL_TOOLTIPS[state] || '';
+    refs.root.title = MODEL_TOOLTIPS[state] || '';
   }
-  // Desabilitado em verificando/iniciando/parando (§4.1 + §4.3 — atributo
-  // `disabled` nativo: clique/Enter/Espaço não produzem efeito nenhum).
-  chipModel.disabled = state === 'verificando' || state === 'iniciando' || state === 'parando';
-  // Carregamento reusa o vocabulário HUD (— e contador pulsam via hud-pulse).
-  chipModel.classList.toggle('hud-loading', state === 'verificando' || state === 'iniciando');
+  // Pulse de carga (estados de carregamento reusam o vocabulário hud-pulse).
+  refs.root.classList.toggle('pm-loading', state === 'verificando' || state === 'iniciando');
+  // Botões Iniciar/Parar: D7 — os DOIS exigem confirmação prévia (barra inline
+  // do card). Habilitação pelo estado EXIBIDO; em 'erro', pelo último estado de
+  // MOTOR confirmado (§4.1/§4.5 — mesma semântica do antigo clique do chip,
+  // agora explícita). Transitórios/verificando: ambos desabilitados (§4.3).
+  const transient = state === 'verificando' || state === 'iniciando' || state === 'parando';
+  const canStart = !transient && (state === 'offline' || (state === 'erro' && modelEngineState === 'offline'));
+  const canStop = !transient && (state === 'online' || (state === 'erro' && modelEngineState === 'online'));
+  refs.startBtn.disabled = !canStart;
+  refs.stopBtn.disabled = !canStop;
+  // Linha inline (§3.5 erro / §5.1 sucesso — mesmo slot, classes .pm-line-ok).
+  if (refs.line) {
+    if (modelOverlay) {
+      refs.line.hidden = false;
+      refs.line.textContent = modelOverlay.line;
+      refs.line.title = modelOverlay.line;
+      refs.line.classList.remove('pm-line-ok');
+    } else if (modelSuccessTimer) {
+      refs.line.hidden = false;
+      refs.line.textContent = MODEL_LINE_SUCCESS;
+      refs.line.title = MODEL_LINE_SUCCESS;
+      refs.line.classList.add('pm-line-ok');
+    } else {
+      refs.line.hidden = true;
+      refs.line.textContent = '';
+      refs.line.title = '';
+      refs.line.classList.remove('pm-line-ok');
+    }
+  }
 }
 
-// Linha inline (§3.5 erro / §5.1 agent_model_config sucesso): visível só
-// durante erro OU sucesso transitório; title carrega o texto completo (linha
-// única com ellipsis — mensagem sem truncamento).
+// Linha inline do card (§3.5 erro / §5.1 agente_model_config sucesso): alvo é
+// modelCardRefs.line (null com a seção fechada — o render re-aplica a linha a
+// partir de modelOverlay/modelSuccessTimer). title carrega o texto completo
+// (linha única com ellipsis — mensagem sem truncamento).
 function modelShowLine(text) {
   modelSuccessClear(); // C6c: entrada em overlay de erro derruba a linha de sucesso
-  hudModelLine.hidden = false;
-  hudModelLine.textContent = text;
-  hudModelLine.title = text;
+  if (!modelCardRefs) return;
+  modelCardRefs.line.hidden = false;
+  modelCardRefs.line.textContent = text;
+  modelCardRefs.line.title = text;
+  modelCardRefs.line.classList.remove('pm-line-ok');
 }
 function modelHideLine() {
   modelSuccessClear();
-  hudModelLine.hidden = true;
-  hudModelLine.textContent = '';
-  hudModelLine.title = '';
+  if (!modelCardRefs) return;
+  modelCardRefs.line.hidden = true;
+  modelCardRefs.line.textContent = '';
+  modelCardRefs.line.title = '';
 }
 // Linha de sucesso (§4.2 passo 4, §5.1): some por 10 s (C6a), mudança de
 // estado (C6b — modelShowState) ou overlay de erro (C6c — modelShowLine/model
@@ -578,14 +624,16 @@ function modelSuccessClear() {
     clearTimeout(modelSuccessTimer);
     modelSuccessTimer = null;
   }
-  hudModelLine.classList.remove('hud-model-line-success');
+  if (modelCardRefs) modelCardRefs.line.classList.remove('pm-line-ok');
 }
 function modelShowSuccess() {
   modelSuccessClear();
-  hudModelLine.hidden = false;
-  hudModelLine.textContent = MODEL_LINE_SUCCESS;
-  hudModelLine.title = MODEL_LINE_SUCCESS;
-  hudModelLine.classList.add('hud-model-line-success');
+  if (modelCardRefs) {
+    modelCardRefs.line.hidden = false;
+    modelCardRefs.line.textContent = MODEL_LINE_SUCCESS;
+    modelCardRefs.line.title = MODEL_LINE_SUCCESS;
+    modelCardRefs.line.classList.add('pm-line-ok');
+  }
   modelSuccessTimer = setTimeout(function () {
     modelSuccessTimer = null;
     modelHideLine();
@@ -607,7 +655,8 @@ function modelShowState(state) {
     modelProgressPercent = null;
   }
   if (changed) modelSuccessClear(); // C6b: mudança de estado derruba a linha de sucesso
-  modelRenderChip(state);
+  if (changed) modelConfirmKind = null; // D7: mudança de estado fecha a barra de confirmação inline
+  modelRenderCard(state);
   if (changed) modelHideLine();
   modelSyncTick();
   if (!changed) return;
@@ -631,7 +680,8 @@ function modelEnterErro(overlay) {
   modelIniciandoSince = 0; // operação resolvida: o contador local morre
   modelIniciandoSecs = 0;
   modelProgressPercent = null; // idem percent (§5.1): morre com o estado transitório
-  modelRenderChip('erro');
+  modelConfirmKind = null; // D7: mudança de estado fecha a barra de confirmação
+  modelRenderCard('erro');
   modelShowLine(overlay.line);
   modelSyncTick();
   if (prev !== 'erro') modelAnnounce(overlay.line.replace(/^⚠ /, ''));
@@ -653,7 +703,7 @@ function modelTimerTick() {
   modelIniciandoSecs = Math.max(0, Math.floor((Date.now() - modelIniciandoSince) / 1000));
   // §4.1 (agent_model_config): percent substitui o contador quando presente —
   // o tick NUNCA sobrescreve o valor escrito pelo render/poll nesse caso.
-  if (modelProgressPercent == null) chipModelValue.textContent = 'Carregando… ' + modelIniciandoSecs + ' s';
+  if (modelProgressPercent == null && modelCardRefs) modelCardRefs.value.textContent = 'Carregando… ' + modelIniciandoSecs + ' s';
 }
 
 // ---- polling GET /api/model (§2.5: 5 s / 2 s / imediato pós-ação) ----
@@ -661,11 +711,16 @@ function modelPollPace() {
   const transient = modelDisplayState === 'iniciando' || modelDisplayState === 'parando';
   return (transient || modelOverlay) ? MODEL_POLL_TRANSIENT_MS : MODEL_POLL_STABLE_MS;
 }
+// D6 (Entrega 3 §8): o polling só acontece com a seção Provedores ABERTA —
+// modelPollActive é ligado por pvEnter e desligado por pvDeactivate (troca de
+// seção ou fechamento do painel). Com a seção fechada, NENHUM GET é emitido.
 function modelSchedulePoll() {
+  if (!modelPollActive) return;
   clearTimeout(modelPollTimer);
   modelPollTimer = setTimeout(modelPoll, modelPollPace());
 }
 function modelPollImmediate() {
+  if (!modelPollActive) return;
   clearTimeout(modelPollTimer);
   modelPoll();
 }
@@ -760,13 +815,14 @@ function modelOpTimerClear() {
 }
 
 // ---- POST start/stop (§2.3: resposta ≤ 3 s; operação assíncrona) ----
-// Retorna { ok, data } quando o HTTP respondeu; null em falha de rede.
+// Retorna { ok, status, data } quando o HTTP respondeu; null em falha de rede.
+// O status é necessário para distinguir o 409 de lock do motor (AC-1.8).
 async function modelPost(path) {
   try {
     const r = await fetch(path, { method: 'POST' });
     let data = null;
     try { data = await r.json(); } catch { data = null; }
-    return { ok: r.ok, data };
+    return { ok: r.ok, status: r.status, data };
   } catch {
     return null; // rede indisponível — também conta como falha de POST (§2.4.1)
   }
@@ -776,6 +832,11 @@ async function modelPost(path) {
 // terminação pontuada é normalizada na fonte (F4 ciclo 1: modelMsgClean).
 function modelErrorMsg(res) {
   return res && res.data && typeof res.data.error === 'string' ? modelMsgClean(res.data.error) : '';
+}
+// Erro do BE COMO VEIO (sem normalizar pontuação) — usado nos literais de
+// 409 (AC-1.8: exibidos como vieram; nenhum template do FE pontua em volta).
+function modelErrorMsgRaw(res) {
+  return res && res.data && typeof res.data.error === 'string' ? res.data.error.trim() : '';
 }
 
 async function modelDoStart() {
@@ -794,8 +855,22 @@ async function modelDoStart() {
   modelProgressPercent = null;
   modelShowState('iniciando');
   const res = await modelPost('/api/model/start');
+  if (res && res.status === 409) {
+    // Lock do motor (contrato Entrega 3 / AC-1.8): literal do BE exibido COMO
+    // VEIO (sem mensagem própria do FE) e NENHUMA segunda operação automática.
+    // preOp null: o próximo poll com estado diferente limpa o overlay.
+    const raw = modelErrorMsgRaw(res);
+    modelEnterErro({
+      kind: 'engine-locked',
+      message: '',
+      preOp: null,
+      line: raw || MODEL_LINE_BE_ERR_GENERIC,
+    });
+    modelSchedulePoll();
+    return;
+  }
   if (!res || !res.ok) {
-    // Falha de POST (§2.4.1): chip 'erro' + linha com a mensagem como veio
+    // Falha de POST (§2.4.1): card 'erro' + linha com a mensagem como veio
     // (genérica sem mensagem — §5.4). Sticky contra a pré-operação (§2.4.5):
     // polling repetindo 'offline' mantém o erro; estado diferente limpa.
     const msg = modelErrorMsg(res);
@@ -842,6 +917,19 @@ async function modelDoStop() {
   // Otimista 'parando…' (§4.2.2): transiente < 2 s no caso real.
   modelShowState('parando');
   const res = await modelPost('/api/model/stop');
+  if (res && res.status === 409) {
+    // Lock do motor (contrato Entrega 3 / AC-1.8): literal do BE exibido COMO
+    // VEIO (sem mensagem própria do FE) e NENHUMA segunda operação automática.
+    const raw = modelErrorMsgRaw(res);
+    modelEnterErro({
+      kind: 'engine-locked',
+      message: '',
+      preOp: null,
+      line: raw || MODEL_LINE_BE_ERR_GENERIC,
+    });
+    modelSchedulePoll();
+    return;
+  }
   if (!res || !res.ok) {
     // Falha de POST (§2.4.1). O modelo pode continuar online (§4.5): sticky
     // contra a pré-operação mantém o erro visível (crit. 15 — o clique
@@ -879,164 +967,25 @@ function modelStopTimeout() {
   modelSchedulePoll();
 }
 
-// ---- clique no chip (§4.1): semântica pelo ÚLTIMO ESTADO DE MOTOR
-// confirmado pelo polling — nunca pelo overlay client-side ----
-function modelOnChipClick() {
-  // Popover aberto ⇒ clique no chip fecha (toggle §4.2.4/crit. 11), sem POST.
-  if (modelPopover) {
-    modelClosePopover();
-    return;
-  }
-  switch (modelDisplayState) {
-    case 'verificando':
-    case 'iniciando':
-    case 'parando':
-      return; // desabilitado (§4.3); guarda defensiva (Enter/Espaço/2º clique)
-    case 'offline':
-      modelDoStart(); // ação inofensiva: 1 clique ⇒ POST start, sem confirmação
-      return;
-    case 'online':
-      modelOpenPopover(); // ação destrutiva: só com confirmação prévia (§4.2)
-      return;
-    case 'erro':
-      // §4.1/§4.5: o que define a tentativa é o estado de motor pré-erro.
-      if (modelEngineState === 'offline') modelDoStart(); // nova tentativa de start
-      else if (modelEngineState === 'online') modelOpenPopover(); // reabre a confirmação
-      else modelPollImmediate(); // motor desconhecido/transiente: tenta consultar de novo
-      return;
-  }
-}
-// <button> nativo: Enter/Espaço disparam 'click' com a mesma semântica (§4.6).
-chipModel.addEventListener('click', modelOnChipClick);
+// ---- ops do motor: clique no chip + popover flutuante REMOVIDOS (Entrega 3 §8) ----
+// Iniciar/Parar vivem no card basalt da seção Provedores (pvBuildEngineCard),
+// com barra de confirmação INLINE e os DOIS exigeando confirmação prévia (D7 —
+// redação congelada no handoff §2.1). O fio dos botões/Confirmação/Cancelar
+// vive nesse bloco; modelDoStart/modelDoStop (máquina, sticky, timeouts,
+// polling e o 409 de lock) permanecem acima, inalterados na semântica.
 
-// ---- popover de confirmação de desligar (§3.4, D1a) ----
-// Criado em app.js (precedente: drawer/hint) e apensado ao body;
-// position:fixed ancorado abaixo do chip com clamp na viewport; z-index 1200
-// > drawer (1000) — confirmação bloqueante. Sobrepor chips/gráfico É por
-// design (overlay flutuante — F2 ciclo 1, ver handoff). Fecha por: Cancelar,
-// clique fora,
-// Esc (handler global do drawer — §4.6/crit. 22) ou "Desligar" confirmado.
-function modelBuildPopover() {
-  const pop = document.createElement('div');
-  pop.className = 'hud-popover';
-  pop.id = 'hud-model-popover';
-  pop.setAttribute('role', 'dialog');
-  pop.setAttribute('aria-modal', 'false');
-  pop.setAttribute('aria-label', 'Confirmar desligamento do Qwen4');
-  pop.hidden = true;
+// ---- boot (Entrega 3 §8 / D6): SEM polling automático ----
+// O chip #chip-model e o GET imediato dele foram removidos: o estado do motor
+// só é consultado com a seção Provedores ABERTA (pvEnter ⇒ modelPollActive +
+// modelPollImmediate). O estado inicial permanece 'verificando' — o card só é
+// renderizado na entrada da seção (a primeira resposta do GET o sincroniza).
 
-  const title = document.createElement('div');
-  title.className = 'hud-popover-title';
-  title.textContent = 'Desligar o Qwen4?'; // §5.3 exato
-
-  const text = document.createElement('div');
-  text.className = 'hud-popover-text';
-  text.textContent = 'As sessões dos agentes em andamento serão interrompidas — o modelo alimenta as sessões do opencode. Você poderá ligá-lo de novo a qualquer momento.'; // §5.3 exato
-
-  const actions = document.createElement('div');
-  actions.className = 'hud-popover-actions';
-  const cancelBtn = document.createElement('button');
-  cancelBtn.type = 'button';
-  cancelBtn.className = 'hud-popover-btn';
-  cancelBtn.textContent = 'Cancelar'; // §5.3 exato
-  const stopBtn = document.createElement('button');
-  stopBtn.type = 'button';
-  stopBtn.className = 'hud-popover-btn hud-popover-btn-danger';
-  stopBtn.textContent = 'Desligar'; // §5.3 exato
-  actions.append(cancelBtn, stopBtn);
-  pop.append(title, text, actions);
-  document.body.appendChild(pop);
-
-  // A11y (§3.4/§4.6/crit. 21): Tab circula entre os 2 botões (os únicos
-  // focáveis do painel); foco inicial em "Cancelar" (default seguro — Enter
-  // não desliga por acidente).
-  pop.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab') return;
-    e.preventDefault();
-    (document.activeElement === cancelBtn ? stopBtn : cancelBtn).focus();
-  });
-  cancelBtn.addEventListener('click', () => modelClosePopover()); // §4.2.3: nenhum POST
-  stopBtn.addEventListener('click', () => {
-    modelClosePopover(); // fecha primeiro: foco volta ao chip (§3.4)
-    modelDoStop(); // §4.2.2: POST stop + optimista 'parando…'
-  });
-  return { pop, cancelBtn, stopBtn };
-}
-
-// Clique fora fecha (§3.4/§4.2.3/crit. 10): o chip fica EXCLUÍDO — clique no
-// chip com popover aberto é toggle (§4.2.4/crit. 11), tratado pelo handler de
-// clique dele; "▾"/abrir o gráfico fecha o popover como "fora" (§4.7).
-function modelPopoverOutside(e) {
-  if (!modelPopover) return;
-  if (modelPopover.pop.contains(e.target) || chipModel.contains(e.target)) return;
-  // C10 (ciclo 1): o default do mousedown sobre alvo não-focável move o foco
-  // (para o body) DEPOIS do handler — sobrescrevia o focus() no chip. O
-  // preventDefault bloqueia esse default; o popover fecha e o foco volta ao
-  // chip (§4.2.3). O comportamento externo não depende do default de mousedown;
-  // os caminhos Cancelar (interno) e Esc não passam por este handler.
-  e.preventDefault();
-  modelClosePopover();
-}
-
-// Âncora abaixo do chip, alinhado à esquerda dele; estourando à direita, alinha
-// a borda direita do painel a 8px da borda da viewport (§3.4/crit. 27); sem
-// espaço abaixo, inverte para cima. position:fixed é recalculada em
-// scroll/resize enquanto aberto (o chip acompanha o layout da página).
-function modelPositionPopover() {
-  if (!modelPopover || modelPopover.pop.hidden) return;
-  const pop = modelPopover.pop;
-  pop.style.visibility = 'hidden'; // mede sem flash na posição antiga
-  const r = chipModel.getBoundingClientRect();
-  const w = pop.offsetWidth;
-  const h = pop.offsetHeight;
-  let left = r.left;
-  if (left + w > window.innerWidth - 8) left = window.innerWidth - 8 - w; // clamp direita
-  left = Math.max(8, left);
-  let top = r.bottom + 6;
-  if (top + h > window.innerHeight - 8) top = r.top - h - 6; // inverte para cima
-  top = Math.max(8, top);
-  pop.style.left = left + 'px';
-  pop.style.top = top + 'px';
-  pop.style.visibility = '';
-}
-
-function modelOpenPopover() {
-  if (modelPopover) return; // já aberto (o toggle é tratado pelo clique do chip)
-  modelPopover = modelBuildPopover();
-  modelPopover.pop.hidden = false;
-  modelPositionPopover();
-  document.addEventListener('mousedown', modelPopoverOutside);
-  window.addEventListener('resize', modelPositionPopover);
-  window.addEventListener('scroll', modelPositionPopover, true);
-  modelPopover.cancelBtn.focus(); // §4.2.1/crit. 8: foco inicial em "Cancelar"
-}
-
-function modelClosePopover() {
-  if (!modelPopover) return;
-  document.removeEventListener('mousedown', modelPopoverOutside);
-  window.removeEventListener('resize', modelPositionPopover);
-  window.removeEventListener('scroll', modelPositionPopover, true);
-  // F1 (ciclo 1): o nó SAI DO DOM no fechamento (antes só escondia — reabrir
-  // acumulava cópias de #hud-model-popover, id duplicado; QA viu 2 nós).
-  // Ciclo build-on-open / remove-on-close ⇒ no máximo 1 nó, zero ids duplicados.
-  modelPopover.pop.remove();
-  modelPopover = null;
-  chipModel.focus(); // §3.4/§4.2.3: ao fechar, por qualquer motivo, foco volta ao chip
-}
-
-// ---- boot: 'verificando' até a 1ª resposta do GET (§2.5: imediato) ----
-// O index.html já renderiza o estado inicial (data-state="verificando", valor
-// "—", title e disabled); o render sincroniza tooltip/classes/contador.
-modelRenderChip('verificando');
-modelPollImmediate();
-
-// ==================== Configurações do site (demandas config-obsidian + config-agentes-modelos) ====================
+// ==================== Configurações do site (demandas config-obsidian + config-agentes-modelos + config-provedores) ====================
 // Entrada `#btn-config` (🛠️ Configurações) abre painel build-on-open / remove-
-// on-close (lição F1), com o MESMO algoritmo de clamp/inversão do popover de
-// desligar do chip Qwen4 (precedente). Navegação interna (§3.7.2/AC-1.3):
-// Obsidian/Memória e Agentes são seções FUNCIONAIS (botões com aria-current,
-// troca via cfgSwitchSection); Provedores permanece placeholder "em breve"
-// (disabled — sem controles funcionais falsos). Seção Obsidian: badge de
+// on-close (lição F1), com algoritmo de clamp/inversão para ancoragem na
+// viewport (precedente). Navegação interna (§3.7.2/AC-1.3 + Entrega 3):
+// Obsidian/Memória, Agentes e Provedores são seções FUNCIONAIS (botões com
+// aria-current, troca via cfgSwitchSection). Seção Obsidian: badge de
 // escopo SEMPRE visível (§3.7.3/AC-4.1 — literal, nunca sugere o OpenCode
 // principal/global) + nota curta (§3.7.4/AC-4.6); form de 4 campos pré-
 // preenchido via GET /api/settings (§2.1 — fonte única = servidor; ZERO
@@ -1050,13 +999,13 @@ modelPollImmediate();
 // GET falho ⇒ campos vazios + mensagem discreta (a tela nunca quebra —
 // §3.7.8). Sem guard 503 de serve (settings é file-based — funciona com serve
 // :4096 fora). A seção Agentes (Entrega 2 — contrato v2.0 §7) tem implementação
-// própria no bloco "Seção Agentes" abaixo. FE implementado contra o contrato
-// congelado (a integração real é responsabilidade do QA).
+// própria no bloco "Seção Agentes" abaixo, e a seção Provedores (Entrega 3 —
+// contrato config-provedores §1-§4/§8) no bloco "Seção Provedores" abaixo. FE
+// implementado contra o contrato congelado (a integração real é responsabilidade do QA).
 const CFG_TITLE = 'Configurações';
 const CFG_NAV_OBSIDIAN = 'Obsidian / Memória';
 const CFG_NAV_AGENTS = 'Agentes';
 const CFG_NAV_PROVIDERS = 'Provedores';
-const CFG_SOON = 'em breve';
 const CFG_SCOPE_BADGE = 'Instância do site (.instance)'; // §3.7.3 — literal (AC-4.1)
 // §3.7.4/AC-4.6 — decisões/arquitetura duráveis no Obsidian; histórico/
 // raciocínio do chat NÃO vai (fica nos bancos do site/instância).
@@ -1108,7 +1057,7 @@ let cfgSaveErrorMessage = null;  // save: null sem falha; '' genérica; string =
 let cfgSaveNote = '';            // `note` do 200 do PUT (D2) — até o próximo input/ação
 let cfgTestError = null;         // test: null sem falha; '' genérica; string = texto do BE
 let cfgSentValues = null;        // valores enviados no último PUT (guarda do refetch silencioso)
-let cfgSection = 'obsidian';     // seção ativa do painel: 'obsidian' | 'agentes' (zera por abertura)
+let cfgSection = 'obsidian';       // seção ativa do painel: 'obsidian' | 'agentes' | 'provedores' (zera por abertura)
 
 const cfgEntryBtn = document.getElementById('btn-config');
 
@@ -1127,10 +1076,10 @@ function cfgBuildPanel() {
   title.id = 'cfg-panel-title';
   title.textContent = CFG_TITLE;
 
-  // Navegação interna (§3.7.2/AC-1.3): Obsidian e Agentes são BOTÕES
-  // funcionais (a seção ativa ganha .cfg-nav-active + aria-current — cfgRender
-  // mantém o estado); Provedores permanece placeholder `disabled` "em breve"
-  // (sem controles falsos, sem dados fake). Troca de seção = cfgSwitchSection.
+  // Navegação interna (§3.7.2/AC-1.3 + Entrega 3): Obsidian, Agentes e
+  // Provedores são BOTÕES funcionais (a seção ativa ganha .cfg-nav-active +
+  // aria-current — cfgRender mantém o estado). Troca de seção =
+  // cfgSwitchSection.
   const nav = document.createElement('nav');
   nav.className = 'cfg-nav';
   nav.setAttribute('aria-label', 'Seções das configurações');
@@ -1147,9 +1096,9 @@ function cfgBuildPanel() {
   navAgents.addEventListener('click', () => cfgSwitchSection('agentes'));
   const navProviders = document.createElement('button');
   navProviders.type = 'button';
-  navProviders.className = 'cfg-nav-item cfg-nav-soon';
-  navProviders.disabled = true;
-  navProviders.textContent = CFG_NAV_PROVIDERS + ' — ' + CFG_SOON;
+  navProviders.className = 'cfg-nav-item';
+  navProviders.textContent = CFG_NAV_PROVIDERS;
+  navProviders.addEventListener('click', () => cfgSwitchSection('provedores'));
   nav.append(navObsidian, navAgents, navProviders);
 
   // Seção Obsidian/Memória (§3.7.3–§3.7.8).
@@ -1224,11 +1173,20 @@ function cfgBuildPanel() {
   const ag = agBuildSection();
   ag.root.hidden = true;
 
+  // Seção Provedores (Entrega 3 — contrato config-provedores §1-§4/§8):
+  // construção própria no bloco "Seção Provedores" (pvBuildSection). Nasce
+  // OCULTA — cfgSwitchSection alterna a visibilidade; as cargas (GET providers
+  // e o polling GET /api/model do card do motor) só acontecem com a seção
+  // ABERTA (D6 — pvEnter/pvDeactivate).
+  const pv = pvBuildSection();
+  pv.root.hidden = true;
+
   // Rodapé (§3.7.6/§3.7.7): Fechar (esquerda — margin-right auto no CSS) +
   // Testar caminho + Salvar. Enter num campo = submit (Salvar); Testar/Fechar
-  // são type=button (nunca fazem submit). Na seção Agentes, Testar/Salvar do
-  // Obsidian ficam OCULTOS (cfgRender) — as ações dessa seção são as do
-  // próprio bloco ag-* (Salvar global / Salvar agente / Restaurar padrão).
+  // são type=button (nunca fazem submit). Nas seções Agentes/Provedores,
+  // Testar/Salvar do Obsidian ficam OCULTOS (cfgRender) — as ações dessas
+  // seções são as do próprio bloco ag-*/pv-* (Salvar global / Salvar agente /
+  // Restaurar padrão / Salvar provedor / Remover / Testar por linha).
   const footer = document.createElement('div');
   footer.className = 'hud-popover-actions cfg-footer';
   const closeBtn = document.createElement('button');
@@ -1245,11 +1203,11 @@ function cfgBuildPanel() {
   saveBtn.textContent = CFG_SAVE;
   footer.append(closeBtn, testBtn, saveBtn);
 
-  root.append(title, nav, section, ag.root, footer);
-  document.body.appendChild(root); // position:fixed (CSS) — fora do fluxo do chip
+  root.append(title, nav, section, ag.root, pv.root, footer);
+  document.body.appendChild(root); // position:fixed (CSS) — fora do fluxo do HUD
 
   const cfg = { root, status, testEl, inputs, testBtn, saveBtn, closeBtn,
-                navObsidian, navAgents, obsidianSection: section, ag };
+                navObsidian, navAgents, navProviders, obsidianSection: section, ag, pv };
   closeBtn.addEventListener('click', cfgRequestClose);
   testBtn.addEventListener('click', cfgDoTest);
   saveBtn.addEventListener('click', cfgDoSave);
@@ -1274,17 +1232,22 @@ function cfgRender() {
   p.closeBtn.disabled = loading || cfgSaving;
   p.saveBtn.textContent = cfgSaving ? CFG_SAVING : CFG_SAVE;
 
-  // Seções (Entrega 2 — §3.7.2/AC-1.3): a visibilidade das seções é controlada
+  // Seções (Entrega 2+3 — §3.7.2/AC-1.3): a visibilidade das seções é controlada
   // por cfgSwitchSection; aqui a nav reflete o estado (classe + aria-current) e
-  // o rodapé esconde Testar/Salvar do Obsidian na seção Agentes (as ações dessa
-  // seção são as do próprio bloco ag-*).
+  // o rodapé esconde Testar/Salvar do Obsidian fora da seção Obsidian (as ações
+  // das outras seções são as do próprio bloco ag-*/pv-*).
   const obsidianActive = cfgSection === 'obsidian';
+  const agentsActive = cfgSection === 'agentes';
+  const providersActive = cfgSection === 'provedores';
   p.navObsidian.classList.toggle('cfg-nav-active', obsidianActive);
   if (obsidianActive) p.navObsidian.setAttribute('aria-current', 'true');
   else p.navObsidian.removeAttribute('aria-current');
-  p.navAgents.classList.toggle('cfg-nav-active', !obsidianActive);
-  if (!obsidianActive) p.navAgents.setAttribute('aria-current', 'true');
+  p.navAgents.classList.toggle('cfg-nav-active', agentsActive);
+  if (agentsActive) p.navAgents.setAttribute('aria-current', 'true');
   else p.navAgents.removeAttribute('aria-current');
+  p.navProviders.classList.toggle('cfg-nav-active', providersActive);
+  if (providersActive) p.navProviders.setAttribute('aria-current', 'true');
+  else p.navProviders.removeAttribute('aria-current');
   p.testBtn.hidden = !obsidianActive;
   p.saveBtn.hidden = !obsidianActive;
 
@@ -1352,13 +1315,13 @@ function cfgPositionPanel() {
 // ---- trap de Tab (precedente C27): circula DENTRO do painel, na ORDEM DO DOM
 // (nav → seção ativa → rodapé). Itens disabled/ocultos nunca recebem foco: a
 // seção inativa tem offsetParent null (container com display:none) e sai do
-// ciclo inteiro; `hidden` (Testar/Salvar do rodapé na seção Agentes) também.
-// Em voo (Obsidian carregando/salvando/testando OU qualquer operação ag em
-// voo) ⇒ ciclo vazio: Tab mantém o foco no container. ----
+// ciclo inteiro; `hidden` (Testar/Salvar do rodapé na seção Agentes/Provedores)
+// também. Em voo (Obsidian carregando/salvando/testando OU qualquer operação
+// ag/pv em voo) ⇒ ciclo vazio: Tab mantém o foco no container. ----
 function cfgFocusableNodes() {
   const p = cfgPanel;
   if (!p) return [];
-  if (cfgState === 'carregando' || cfgSaving || cfgTesting || agBusy()) return [];
+  if (cfgState === 'carregando' || cfgSaving || cfgTesting || agBusy() || pvBusy()) return [];
   const nodes = [];
   for (const node of p.root.querySelectorAll('button, input, select, textarea')) {
     if (node.disabled || node.hidden) continue;
@@ -1438,6 +1401,9 @@ function cfgOpenPanel() {
   cfgSentValues = null;
   cfgSection = 'obsidian'; // seção padrão a cada abertura (AC-5.6/AC-5.7)
   agResetForOpen();        // estado zero da seção Agentes (nada persiste — AC-5.6)
+  pvResetForOpen();        // estado zero da seção Provedores (nada persiste — D6/AC)
+  modelPollActive = false; // D6: abrir o painel ≠ abrir a seção Provedores — o
+                           // polling do motor só liga em pvEnter (1ª visita).
   cfgPanel = cfgBuildPanel();
   cfgPositionPanel();
   cfgRender(); // skeleton 'carregando' (campos travados + status pulsando)
@@ -1454,7 +1420,8 @@ function cfgClosePanel() {
   document.removeEventListener('mousedown', cfgPanelOutside);
   window.removeEventListener('resize', cfgPositionPanel);
   window.removeEventListener('scroll', cfgPositionPanel, true);
-  cfgSeq++; cfgTestSeq++; agSeq++; // respostas em voo viram órfãs — não tocam estado
+  cfgSeq++; cfgTestSeq++; agSeq++; pvSeq++; // respostas em voo viram órfãs — não tocam estado
+  pvDeactivate(); // D6: o polling do motor morre com o painel (refs do card nil)
   cfgPanel.root.remove(); // F1 (ciclo 1): nó SAI do DOM — nunca 2 nós/id duplicado
   cfgPanel = null;
   cfgEntryBtn.setAttribute('aria-expanded', 'false');
@@ -1467,12 +1434,12 @@ function cfgClosePanel() {
 // (test é read-only/imutável; a resposta órfã é descartada pelo seq).
 function cfgRequestClose() {
   if (!cfgPanel) return;
-  // Save em voo (Obsidian OU qualquer escrita da seção Agentes): painel travado —
-  // fechar no meio de um PUT/DELETE perderia o feedback do 200 (a resposta ainda
-  // seria aplicada? NÃO — cfgClosePanel incrementa agSeq e zera cfgPanel; o
-  // enviado persiste no disco e o próximo abrir recarrega — aceitável, mas o
-  // trava aqui evita o meio-caminho por engano).
-  if (cfgSaving || agBusy()) return;
+  // Save em voo (Obsidian OU qualquer escrita da seção Agentes OU Provedores):
+  // painel travado — fechar no meio de um PUT/DELETE/POST perderia o feedback do
+  // 200 (a resposta ainda seria aplicada? NÃO — cfgClosePanel incrementa os seq
+  // e zera cfgPanel; o enviado persiste no disco e o próximo abrir recarrega —
+  // aceitável, mas o trava aqui evita o meio-caminho por engano).
+  if (cfgSaving || agBusy() || pvBusy()) return;
   cfgClosePanel();
 }
 
@@ -1971,20 +1938,25 @@ function agAppendModelOptions(select, inheritLabel, effective) {
   return values;
 }
 
-// ---- troca de seção (nav — AC-1.3) ----
-// Alterna a visibilidade Obsidian↔Agentes; a nav reflete o estado no cfgRender
-// (classe + aria-current) e o rodapé esconde Testar/Salvar do Obsidian. A carga
-// da seção Agentes é lazy: dispara na 1ª visita por abertura (agEnter).
+// ---- troca de seção (nav — AC-1.3 + Entrega 3) ----
+// Alterna a visibilidade Obsidian↔Agentes↔Provedores; a nav reflete o estado no
+// cfgRender (classe + aria-current) e o rodapé esconde Testar/Salvar do Obsidian
+// fora da seção Obsidian. A carga das seções Agentes/Provedores é lazy: dispara
+// na 1ª visita por abertura (agEnter/pvEnter). D6: sair da seção Provedores
+// DESLIGA o polling do motor (pvDeactivate); entrar liga (pvEnter).
 function cfgSwitchSection(which) {
   if (!cfgPanel) return;
-  const next = which === 'agentes' ? 'agentes' : 'obsidian';
+  const next = which === 'agentes' ? 'agentes' : which === 'provedores' ? 'provedores' : 'obsidian';
   if (cfgSection === next) return;
+  const prev = cfgSection;
   cfgSection = next;
-  const obsidianActive = next === 'obsidian';
-  cfgPanel.obsidianSection.hidden = !obsidianActive;
-  cfgPanel.ag.root.hidden = obsidianActive;
+  cfgPanel.obsidianSection.hidden = next !== 'obsidian';
+  cfgPanel.ag.root.hidden = next !== 'agentes';
+  cfgPanel.pv.root.hidden = next !== 'provedores';
   cfgRender();
-  if (!obsidianActive) agEnter();
+  if (prev === 'provedores' && next !== 'provedores') pvDeactivate(); // D6 para o polling
+  if (next === 'agentes') agEnter();
+  else if (next === 'provedores') pvEnter();
 }
 
 // Entrada na seção: 1ª visita por abertura dispara as DUAS cargas (independentes,
@@ -2738,9 +2710,10 @@ function agApplyAgents(data) {
   if (agSelectedId && !next.some((x) => x.id === agSelectedId)) agSelectedId = '';
 }
 
-// Carga das duas seções (independentes — cada uma com sua linha de erro/retry).
-// Chamadas na 1ª visita por abertura (agEnter); o retry (botão) refaz a MESMA
-// carga — o seq protege contra fechamento/reabertura entre pedido e resposta.
+// Carga das seções Agentes (independente da Provedores — cada uma com sua
+// linha de erro/retry). Chamadas na 1ª visita por abertura (agEnter); o retry
+// (botão) refaz a MESMA carga — o seq protege contra fechamento/reabertura
+// entre pedido e resposta.
 function agLoadModels() {
   const seq = agSeq;
   agModelsState = 'carregando';
@@ -2975,6 +2948,927 @@ function renderCardStats(statsEl, stats) {
     statsEl.hidden = false;
     statsEl.title = STATS_TITLE;
   }
+}
+
+// ==================== Seção Provedores (demanda config-provedores — contrato config-provedores §1-§4/§8) ====================
+// A seção vive DENTRO do painel Configurações: construída uma vez por abertura
+// (pvBuildSection, chamada por cfgBuildPanel) e nasce OCULTA — a troca com as
+// seções Obsidian/Agentes é cfgSwitchSection (nav funcional). Dados (fonte
+// única = servidor, zero cache no FE): GET /api/settings/providers (read-only,
+// SEM lock). Escritas: PUT /api/settings/providers/:id (upsert — patch de
+// conhecido; criação exige baseURL+npm, D2 npm pré-preenchido) + DELETE :id (só
+// o que a UI criou/patcheou — Remover aparece apenas para custom/overridden;
+// basalt local NÃO é removível) + POST :id/test (SEMPRE 200 com
+// {ok,status,latencyMs,message} — falha de conexão é RESULTADO, não erro HTTP;
+// a message é literal congelado do BE, exibida sem alteração). 200 ⇒ `note` do
+// BE (hint de reinício MANUAL — o site NUNCA reinicia opencode/serve sozinho; o
+// botão de reinício vive na seção Agentes) + refetch silencioso SEM echo. Erros:
+// o texto do BE é exibido COMO VEIO (decisão §5 do handoff — sem prefixo ou
+// pontuação acrescentada; rede/timeout/caixa vazia ⇒ genérico do FE).
+// CARD DO MOTOR (basalt — isLocalManaged): o estado em tempo real é a máquina
+// "Controle do Qwen4" (polling D6 ligado/desligado por pvEnter/pvDeactivate;
+// refs do card = modelCardRefs). Iniciar/Parar exigem confirmação INLINE nos
+// DOIS (D7 — redação congelada; cancelar ⇒ zero POSTs; Esc fecha a barra e
+// devolve o foco ao gatilho). O 409 de lock do motor exibe a literal do BE
+// (modelErrorMsgRaw). O basalt vive SÓ no card — a lista genérica exclui
+// isLocalManaged (sem duplicação). Segredos: o valor da chave nunca é lido/exibido
+// (apenas hasKey do GET); o checkbox "Limpar chave" só habilita com hasKey:true
+// (D8); o form do basalt só oferece name+models (baseURL é infra do site — patch
+// é 400 no BE). Validação é 100% do servidor (precedente §3.7.5 — o FE não
+// duplica validação). FE implementado contra o contrato congelado (a integração
+// real é responsabilidade do QA).
+
+// ---- literais ----
+const PV_NPM_DEFAULT = '@ai-sdk/openai-compatible'; // D2 — pré-preenchido no form de criação (editável)
+const PV_NEW = 'Novo provedor';
+const PV_EDIT = 'Editar';
+const PV_REMOVE = 'Remover';
+const PV_TEST = 'Testar';
+const PV_TESTING = 'Testando…';
+const PV_SAVE = CFG_SAVE;      // 'Salvar' — mesmo vocabulário das seções Obsidian/Agentes
+const PV_SAVING = CFG_SAVING;  // 'Salvando…'
+const PV_REMOVING = 'Removendo…';
+const PV_CANCEL = 'Cancelar';
+const PV_ENGINE_TITLE = 'Motor Qwen4 — engine local gerenciado pelo site (basalt)';
+const PV_ENGINE_START = 'Iniciar';
+const PV_ENGINE_STOP = 'Parar';
+const PV_CONFIRM_KEEP = 'Cancelar';
+const PV_CONFIRM_GO = 'Confirmar';
+// D7 — redação CONGELADA (handoff §2.1): a semântica é regra de negócio; o FE
+// não inventa alternativa. Os DOIS botões do card exigem confirmação prévia.
+const PV_CONFIRM_START_TEXT = 'Iniciar vai carregar o modelo local na GPU (~25–60 s) e consome recursos de GPU. Confirma?';
+const PV_CONFIRM_STOP_TEXT = 'Parar vai encerrar o processo local do Qwen4 — turnos em andamento podem ser interrompidos, inclusive no site e em outros consumidores do engine local (TUI). Confirma?';
+// Remoção: sem literal congelado no contrato — redação do repo (padrão ag: ação
+// explícita com o id interpolado + "Continuar?").
+function pvRemoveConfirmText(id) {
+  return 'Remover o provedor «' + id + '»? Ele sai da lista e a chave salva no site é apagada. Continuar?';
+}
+const PV_SAVED = '✓ Provedores salvos.'; // fallback quando o 200 vem SEM note
+const PV_REMOVE_DONE = '✓ Provedor removido.'; // idem (o note do BE é o hint de reinício)
+const PV_KEY_WITH = 'chave salva no site';
+const PV_KEY_WITHOUT = 'sem chave';
+const PV_KEY_LOCAL = 'chave local — não necessária'; // provedor isLocalManaged (basalt)
+const PV_EMPTY = 'Nenhum provedor retornado.';
+const PV_STATUS_LOADING = 'Carregando provedores…';
+const PV_BADGE_DEFAULT = 'Padrão'; // mesmo vocabulário da seção Agentes
+const PV_BADGE_CUSTOM = 'Customizado'; // custom OU overridden (§1)
+const PV_ERR_LIST_GENERIC = '⚠ Não foi possível carregar os provedores.';
+const PV_ERR_SAVE_GENERIC = '⚠ Falha ao salvar — tente novamente.';
+const PV_ERR_REMOVE_GENERIC = '⚠ Falha ao remover — tente novamente.';
+const PV_ERR_TEST_GENERIC = '⚠ Falha ao testar — tente novamente.';
+const PV_ID_HINT = 'minúsculas, dígitos e hífens (até 64 caracteres)';
+const PV_MODELS_HINT = 'um por linha — forma completa provider/model';
+const PV_KEY_HINT = 'até 4096 caracteres — o site nunca exibe o valor da chave';
+
+// ---- estado ----
+let pvSeq = 0;               // sequência: descarta respostas órfãs (fechou painel / trocou de seção)
+let pvProviders = [];        // fonte única: GET /api/settings/providers (zero cache no FE)
+let pvListState = 'idle';    // 'idle' | 'carregando' | 'pronto' | 'erro'
+let pvListErrorMessage = ''; // '' = genérica (rede/timeout/caixa vazia)
+let pvLoaded = false;        // a carga já concluiu nesta visita (retry é EXPLÍCITO)
+let pvFormState = 'hidden';  // 'hidden' | 'create' | 'edit'
+let pvFormId = '';           // id do item em edição ('' na criação)
+let pvOriginal = null;       // snapshot {name,npm,baseURL,models,hasKey,isLocalManaged} (diff → PUT parcial)
+let pvSaving = false;        // PUT/DELETE em voo
+let pvTestingId = '';        // id com POST :id/test em voo
+let pvConfirmRemoveId = '';  // id aguardando confirmação na barra de remoção
+let pvStatusText = '';       // linha ÚNICA de status (role=status polite)
+let pvStatusKind = '';       // '' | 'ok' | 'err'
+
+// Trava de ciclo (cfgRequestClose/cfgFocusableNodes): operação em voo ou carga
+// da lista bloqueia fechar o painel e o ciclo de Tab.
+function pvBusy() {
+  return pvSaving || pvListState === 'carregando' || !!pvTestingId;
+}
+
+// Reset total na ABERTURA do painel (cfgOpenPanel) — a lista recarrega na 1ª
+// visita à seção; o polling do motor só liga com a seção aberta (D6).
+function pvResetForOpen() {
+  pvSeq++;
+  pvProviders = [];
+  pvListState = 'idle';
+  pvListErrorMessage = '';
+  pvLoaded = false;
+  pvFormState = 'hidden';
+  pvFormId = '';
+  pvOriginal = null;
+  pvSaving = false;
+  pvTestingId = '';
+  pvConfirmRemoveId = '';
+  pvStatusText = '';
+  pvStatusKind = '';
+}
+
+// Saída da seção (cfgSwitchSection) OU fechamento do painel (cfgClosePanel): o
+// polling para (D6), as refs do card morrem (modelRenderCard vira no-op), a
+// barra de confirmação do motor some (D7) e o seq descarta respostas em voo.
+// Form/barra de remoção voltam ao inicial — reabrir refaz tudo. Itens já
+// carregados e pvLoaded PERSISTEM (a visita seguinte não recarrega sozinha).
+function pvDeactivate() {
+  modelPollActive = false;
+  clearTimeout(modelPollTimer);
+  modelPollTimer = null;
+  modelCardRefs = null;
+  modelConfirmKind = null;
+  pvSeq++;
+  pvSaving = false;
+  pvTestingId = '';
+  pvConfirmRemoveId = '';
+  pvFormState = 'hidden';
+  pvFormId = '';
+  pvOriginal = null;
+  if (pvListState === 'carregando') { pvListState = 'idle'; pvListErrorMessage = ''; }
+}
+
+// Entrada na seção: refs do card + polling IMEDIATO do motor (D6) + carga da
+// lista na 1ª visita por abertura (retries são sempre explícitos — linha
+// própria com "Tentar de novo").
+function pvEnter() {
+  if (!cfgPanel) return;
+  modelCardRefs = cfgPanel.pv.engine;
+  modelPollActive = true;
+  pvRender();
+  modelPollImmediate(); // GET /api/model imediato; o ciclo 5s/2s continua a partir daqui
+  if (!pvLoaded && pvListState === 'idle' && !pvBusy()) pvLoad();
+}
+
+// ---- carga da lista (fonte única = GET; SEM lock no BE) ----
+// O seq guarda contra fechamento/reabertura/troca de seção entre pedido e
+// resposta (resposta órfã é descartada sem tocar o estado).
+function pvLoad() {
+  const seq = pvSeq;
+  pvListState = 'carregando';
+  pvListErrorMessage = '';
+  pvRender();
+  agFetchJSON('/api/settings/providers', 'GET', undefined, CFG_GET_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || cfgSection !== 'provedores' || seq !== pvSeq) return; // órfã
+    if (!r.ok || !r.data || !Array.isArray(r.data.providers)) {
+      pvListState = 'erro';
+      // Texto do BE COMO VEIO (sem modelMsgClean — decisão §5 do handoff).
+      pvListErrorMessage = r.data && typeof r.data.error === 'string' ? r.data.error.trim() : '';
+    } else {
+      pvApplyProviders(r.data.providers);
+      pvListState = 'pronto';
+      pvLoaded = true;
+    }
+    pvRender();
+  });
+}
+function pvRetryList() {
+  if (!cfgPanel || cfgSection !== 'provedores' || pvBusy()) return;
+  pvLoad();
+}
+
+// Parse defensivo POR item (C32 — descarta entrada não-objecto/id não-string;
+// defaults seguros nos campos opcionais — o render nunca quebra com shape
+// inesperado). A ordem do BE é preservada (config resolvido → customs
+// alfabéticos — §1) — o FE NÃO reordena nem hardcode.
+function pvApplyProviders(list) {
+  const next = [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !p.id) continue;
+    next.push({
+      id: p.id,
+      name: typeof p.name === 'string' ? p.name : p.id,
+      npm: typeof p.npm === 'string' ? p.npm : '',
+      baseURL: typeof p.baseURL === 'string' ? p.baseURL : '',
+      models: Array.isArray(p.models) ? p.models.filter((x) => typeof x === 'string') : [],
+      hasKey: p.hasKey === true,
+      isLocalManaged: p.isLocalManaged === true,
+      custom: p.custom === true,
+      overridden: p.overridden === true,
+    });
+  }
+  pvProviders = next;
+}
+
+// ---- construção do DOM (uma vez por abertura — cfgBuildPanel chama) ----
+// Seção completa: badge de escopo + card do motor (basalt) + linha ÚNICA de
+// status + lista (cabeça com "Novo provedor") + barra de remoção + form.
+// Controles permanentes ficam presos aqui; as linhas da lista são
+// reconstruídas nos renders (pvRenderList) com restauração de foco.
+function pvBuildSection() {
+  const root = document.createElement('div');
+  root.className = 'cfg-section pv-section';
+  root.id = 'cfg-section-provedores';
+
+  // Badge de escopo: as escritas desta seção miram a instância do site
+  // (data\provider-overrides.json + .instance\) — mesma pílula das outras seções.
+  const scopeRow = document.createElement('div');
+  scopeRow.className = 'cfg-scope-row';
+  const badge = document.createElement('span');
+  badge.className = 'cfg-badge';
+  badge.textContent = CFG_SCOPE_BADGE;
+  scopeRow.appendChild(badge);
+
+  const engine = pvBuildEngine();
+
+  // Linha ÚNICA de ciclo de vida/feedback (precedente §3.3/§4.5/ag):
+  // carregando, ✓ note do BE, ⚠ texto do BE. Erros de CARGA têm linha própria
+  // (retry) — não duplicam aqui. Texto idêntico não é reescrito (C28).
+  const status = document.createElement('div');
+  status.className = 'pv-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.setAttribute('aria-atomic', 'true');
+
+  const listHead = document.createElement('div');
+  listHead.className = 'pv-list-head';
+  const headText = document.createElement('span');
+  headText.textContent = CFG_NAV_PROVIDERS;
+  const newBtn = document.createElement('button');
+  newBtn.type = 'button';
+  newBtn.className = 'hud-popover-btn';
+  newBtn.textContent = PV_NEW;
+  listHead.append(headText, newBtn);
+
+  const list = document.createElement('div');
+  list.className = 'pv-list';
+  const errEl = agBuildErrorRow(); // retry próprio (mesma família visual da seção Agentes)
+  const emptyEl = document.createElement('div');
+  emptyEl.className = 'pv-empty';
+  emptyEl.textContent = PV_EMPTY;
+  emptyEl.hidden = true;
+
+  // Barra ÚNICA de remoção (abaixo da lista): abre com o Remover de uma linha;
+  // Confirmar ⇒ 1 DELETE; Cancelar ⇒ nada. Form e barra são contextos
+  // EXCLUSIVOS (abrir um fecha o outro).
+  const removeBar = document.createElement('div');
+  removeBar.className = 'pv-confirm';
+  removeBar.hidden = true;
+  const removeText = document.createElement('span');
+  removeText.className = 'pv-confirm-text';
+  const removeKeep = document.createElement('button');
+  removeKeep.type = 'button';
+  removeKeep.className = 'hud-popover-btn';
+  removeKeep.textContent = PV_CANCEL;
+  const removeDo = document.createElement('button');
+  removeDo.type = 'button';
+  removeDo.className = 'hud-popover-btn pv-confirm-do';
+  removeDo.textContent = PV_REMOVE;
+  removeBar.append(removeText, removeKeep, removeDo);
+
+  const form = pvBuildForm();
+
+  root.append(scopeRow, engine.root, status, listHead, list, errEl.el, emptyEl, removeBar, form.el);
+
+  // Fios dos controles permanentes.
+  newBtn.addEventListener('click', () => pvOpenForm(null));
+  errEl.retry.addEventListener('click', pvRetryList);
+  removeKeep.addEventListener('click', () => {
+    const id = pvConfirmRemoveId; // cancelar ⇒ NADA; foco de volta ao gatilho da linha
+    pvConfirmRemoveId = '';
+    pvRender();
+    pvFocusRemoveTrigger(id);
+  });
+  removeDo.addEventListener('click', pvDoRemove);
+  form.saveBtn.addEventListener('click', pvDoSave);
+  form.cancelBtn.addEventListener('click', pvCloseForm);
+
+  return {
+    root, engine, status, newBtn, list, errEl, emptyEl,
+    removeBar: { el: removeBar, text: removeText, keep: removeKeep, do: removeDo },
+    form,
+  };
+}
+
+// Card do motor (basalt): o DOM que a máquina "Controle do Qwen4" escreve
+// (modelRenderCard: dataset.state, valor, linha, title, habilitação dos botões)
+// + a barra de confirmação D7. Iniciar/Parar NÃO fazem POST direto — abrem a
+// barra; Confirmar emite exatamente 1 POST (modelDoStart/modelDoStop);
+// Cancelar/Esc ⇒ zero POSTs. Editar abre o form do basalt (só name+models).
+function pvBuildEngine() {
+  const root = document.createElement('div');
+  root.className = 'pv-engine';
+  root.id = 'pv-engine-card';
+
+  const head = document.createElement('div');
+  head.className = 'pv-engine-head';
+  const dot = document.createElement('span');
+  dot.className = 'pv-engine-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  const title = document.createElement('span');
+  title.className = 'pv-engine-title';
+  title.textContent = PV_ENGINE_TITLE;
+  const value = document.createElement('span');
+  value.className = 'pv-engine-value';
+  value.textContent = MODEL_VALUES[modelDisplayState]; // a máquina pinta no primeiro render
+  head.append(dot, title, value);
+
+  // Meta da linha basalt (nome · models · chave) — do item da GET quando
+  // presente; defaults honestos enquanto a lista não carga.
+  const meta = document.createElement('div');
+  meta.className = 'pv-engine-meta';
+  meta.textContent = 'basalt';
+
+  const line = document.createElement('div');
+  line.className = 'pm-line';
+  line.hidden = true;
+
+  const controls = document.createElement('div');
+  controls.className = 'pv-engine-controls';
+  const startBtn = document.createElement('button');
+  startBtn.type = 'button';
+  startBtn.className = 'hud-popover-btn';
+  startBtn.textContent = PV_ENGINE_START;
+  const stopBtn = document.createElement('button');
+  stopBtn.type = 'button';
+  stopBtn.className = 'hud-popover-btn';
+  stopBtn.textContent = PV_ENGINE_STOP;
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'hud-popover-btn';
+  editBtn.textContent = PV_EDIT;
+  editBtn.setAttribute('aria-label', PV_EDIT + ' — ' + PV_ENGINE_TITLE);
+  controls.append(startBtn, stopBtn, editBtn);
+
+  // Barra de confirmação D7 (mesma família visual da .ag-confirm).
+  const confirm = document.createElement('div');
+  confirm.className = 'pv-confirm';
+  confirm.hidden = true;
+  const confirmText = document.createElement('span');
+  confirmText.className = 'pv-confirm-text';
+  const confirmKeep = document.createElement('button');
+  confirmKeep.type = 'button';
+  confirmKeep.className = 'hud-popover-btn';
+  confirmKeep.textContent = PV_CONFIRM_KEEP;
+  const confirmGo = document.createElement('button');
+  confirmGo.type = 'button';
+  confirmGo.className = 'hud-popover-btn';
+  confirmGo.textContent = PV_CONFIRM_GO;
+  confirm.append(confirmText, confirmKeep, confirmGo);
+
+  root.append(head, meta, line, controls, confirm);
+
+  // Fios D7: os botões abrem a barra (foco no Confirmar); cancelar devolve o
+  // foco ao gatilho; Confirmar emite o POST do ciclo em curso (a barra some
+  // antes — o novo estado do motor renderiza por cima).
+  startBtn.addEventListener('click', () => {
+    modelConfirmKind = 'start';
+    pvRenderEngine();
+    confirmGo.focus();
+  });
+  stopBtn.addEventListener('click', () => {
+    modelConfirmKind = 'stop';
+    pvRenderEngine();
+    confirmGo.focus();
+  });
+  confirmKeep.addEventListener('click', () => {
+    const trigger = modelConfirmKind === 'start' ? startBtn : stopBtn;
+    modelConfirmKind = null; // cancelar ⇒ NENHUM POST (D7)
+    pvRenderEngine();
+    if (trigger && !trigger.disabled) trigger.focus();
+  });
+  confirmGo.addEventListener('click', () => {
+    const kind = modelConfirmKind;
+    modelConfirmKind = null;
+    pvRenderEngine();
+    if (kind === 'start') modelDoStart();
+    else if (kind === 'stop') modelDoStop();
+  });
+  editBtn.addEventListener('click', () => {
+    const p = pvProviders.find((x) => x.isLocalManaged);
+    if (p) pvOpenForm(p.id); // basalt é o único isLocalManaged (contrato §1)
+  });
+
+  return { root, dot, title, value, meta, line, startBtn, stopBtn, editBtn, confirm, confirmText, confirmKeep, confirmGo };
+}
+
+// ---- render ----
+// Render geral da seção: card do motor + lista + barra de remoção + form +
+// status. Rede de segurança de foco espelha agRender (o rebuild das linhas
+// remove o botão focado ⇒ foco volta ao container, nunca cai no body) +
+// reposiciona o painel (a altura muda por estado).
+function pvRender() {
+  if (!cfgPanel) return;
+  pvRenderEngine();
+  pvRenderList();
+  pvRenderRemoveBar();
+  pvRenderForm();
+  pvRenderStatus();
+  const af = document.activeElement;
+  if (af && af !== cfgPanel.root && (af === document.body || !document.contains(af) || af.disabled || (cfgPanel.root.contains(af) && af.offsetParent === null))) {
+    cfgPanel.root.focus();
+  }
+  cfgPositionPanel();
+}
+
+// Card do motor: barra D7 + máquina (modelRenderCard) + Editar (só com a
+// lista PRONTA — o item basalt precisa existir para o form) + meta da linha.
+function pvRenderEngine() {
+  if (!cfgPanel) return;
+  const e = cfgPanel.pv.engine;
+  // barra de confirmação (D7): visível só com a seção aberta E.kind pendente
+  e.confirm.hidden = !(modelConfirmKind && modelCardRefs === e);
+  e.confirmText.textContent = modelConfirmKind === 'stop' ? PV_CONFIRM_STOP_TEXT : PV_CONFIRM_START_TEXT;
+  // estado do motor (valor/linha/botões/title/dataset) — a máquina escreve
+  modelRenderCard(modelDisplayState);
+  const basalt = pvProviders.find((x) => x.isLocalManaged) || null;
+  e.editBtn.disabled = pvListState !== 'pronto' || !basalt;
+  // meta: nome · models · chave — defaults honestos sem a GET
+  const name = basalt && basalt.name ? basalt.name : 'basalt';
+  const models = basalt ? basalt.models : [];
+  const modelsText = models.length ? models.length + (models.length === 1 ? ' modelo' : ' modelos') : 'sem modelos';
+  const keyText = basalt && basalt.hasKey ? PV_KEY_WITH : PV_KEY_LOCAL;
+  const metaText = [name, modelsText, keyText].join(' · ');
+  if (e.meta.textContent !== metaText) e.meta.textContent = metaText;
+}
+
+// Lista: linhas reconstruídas a cada render (o rebuild remove o botão focado —
+// id + ação lembrados e restaurados, mesmo padrão de agRenderList). O basalt
+// (isLocalManaged) NÃO entra aqui — vive só no card do motor. Vazio só com
+// carga PRONTA e lista visível vazia; falha NÃO mostra vazio (mostra o retry).
+function pvRenderList() {
+  const pv = cfgPanel.pv;
+  pv.errEl.el.hidden = pvListState !== 'erro';
+  if (pvListState === 'erro') {
+    // Texto do BE COMO VEIO (sem prefixo/pontuação acrescentados — decisão §5).
+    pv.errEl.text.textContent = pvListErrorMessage || PV_ERR_LIST_GENERIC;
+  }
+  const visible = pvListState === 'pronto' ? pvProviders.filter((x) => !x.isLocalManaged) : [];
+  pv.emptyEl.hidden = !(pvListState === 'pronto' && visible.length === 0);
+  const active = document.activeElement;
+  let restoreId = '';
+  let restoreAction = '';
+  if (active && active !== document.body && pv.list.contains(active)) {
+    const row = active.closest('.pv-row');
+    if (row) {
+      restoreId = row.dataset.id || '';
+      restoreAction = active.dataset.action || '';
+    }
+  }
+  const busy = pvBusy();
+  pv.list.replaceChildren();
+  for (const p of visible) pv.list.appendChild(pvBuildRow(p, busy));
+  if (restoreId && restoreAction) {
+    const row = pv.list.querySelector('.pv-row[data-id="' + restoreId + '"]');
+    const btn = row && row.querySelector('button[data-action="' + restoreAction + '"]');
+    if (btn && !btn.disabled) btn.focus();
+  }
+  pv.newBtn.disabled = busy;
+}
+
+// Linha da lista: nome + badge (Padrão/Customizado) + meta (id · npm · baseURL ·
+// models) + chave (hasKey) + ações [Testar] [Editar] [Remover]. Remover só para
+// o que a UI criou/patcheou (custom||overridden — contrato §3: base não
+// patcheada ⇒ 400 `provedor desconhecido` é o comportamento honesto; o botão
+// nem aparece). Em voo (pvBusy) as ações ficam desabilitadas.
+function pvBuildRow(p, busy) {
+  const row = document.createElement('div');
+  row.className = 'pv-row';
+  row.dataset.id = p.id;
+
+  const main = document.createElement('div');
+  main.className = 'pv-row-main';
+  const nameLine = document.createElement('div');
+  nameLine.className = 'pv-row-name-line';
+  const nameEl = document.createElement('span');
+  nameEl.className = 'pv-row-name';
+  nameEl.textContent = p.name || p.id;
+  const badgeEl = document.createElement('span');
+  badgeEl.className = 'pv-badge';
+  badgeEl.textContent = (p.custom || p.overridden) ? PV_BADGE_CUSTOM : PV_BADGE_DEFAULT;
+  nameLine.append(nameEl, badgeEl);
+  const metaEl = document.createElement('div');
+  metaEl.className = 'pv-row-meta';
+  const modelsText = p.models.length ? p.models.join(', ') : 'sem modelos';
+  metaEl.textContent = [p.id, p.npm || 'sem pacote npm', p.baseURL || 'sem URL base', modelsText].join(' · ');
+  const keyEl = document.createElement('div');
+  keyEl.className = 'pv-row-key';
+  keyEl.textContent = p.hasKey ? PV_KEY_WITH : PV_KEY_WITHOUT;
+  main.append(nameLine, metaEl, keyEl);
+
+  const actions = document.createElement('div');
+  actions.className = 'pv-row-actions';
+  const testBtn = pvRowButton(PV_TEST, 'test', busy, () => pvDoTest(p.id));
+  testBtn.setAttribute('aria-label', PV_TEST + ' — ' + p.id);
+  const editBtn = pvRowButton(PV_EDIT, 'edit', busy, () => pvOpenForm(p.id));
+  editBtn.setAttribute('aria-label', PV_EDIT + ' — ' + p.id);
+  actions.append(testBtn, editBtn);
+  if (p.custom || p.overridden) {
+    const removeBtn = pvRowButton(PV_REMOVE, 'remove', busy, () => pvAskRemove(p.id));
+    removeBtn.classList.add('pv-btn-remove'); // tom de erro — ação destrutiva
+    actions.appendChild(removeBtn);
+  }
+
+  row.append(main, actions);
+  return row;
+}
+function pvRowButton(label, action, busy, onClick) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'hud-popover-btn';
+  b.textContent = label;
+  b.dataset.action = action;
+  b.disabled = busy;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+// Barra ÚNICA de remoção: visível só com id pendente; texto com o id
+// interpolado; Confirmar desabilita em voo (pvDoRemove re-valida).
+function pvRenderRemoveBar() {
+  const pv = cfgPanel.pv;
+  const id = pvConfirmRemoveId;
+  pv.removeBar.el.hidden = !id;
+  if (!id) return;
+  pv.removeBar.text.textContent = pvRemoveConfirmText(id);
+  pv.removeBar.do.disabled = pvBusy();
+}
+
+// Foco de volta ao botão Remover da linha (rebuilt em pvRender) — se a linha
+// sumiu (reload concorrente), a rede de segurança de pvRender cobre.
+function pvFocusRemoveTrigger(id) {
+  if (!cfgPanel || !id) return;
+  const row = cfgPanel.pv.list.querySelector('.pv-row[data-id="' + id + '"]');
+  const btn = row && row.querySelector('button[data-action="remove"]');
+  if (btn && !btn.disabled) btn.focus();
+}
+
+// ---- form (Criar/Editar) ----
+// Campo único de formulário (wrap .cfg-field + label + input). hint é opcional.
+function pvBuildField(inputId, labelText, hintText) {
+  const wrap = document.createElement('div');
+  wrap.className = 'cfg-field';
+  const label = document.createElement('label');
+  label.className = 'cfg-label';
+  label.setAttribute('for', inputId);
+  label.textContent = labelText;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'cfg-input';
+  input.id = inputId;
+  wrap.append(label, input);
+  if (hintText) {
+    const hint = document.createElement('div');
+    hint.className = 'cfg-hint';
+    hint.textContent = hintText;
+    wrap.appendChild(hint);
+  }
+  return { wrap, input };
+}
+
+// Form: id/name/npm/base/models/chave + "Limpar chave salva" + [Cancelar]
+// [Salvar]. Estados: 'hidden' | 'create' | 'edit'. Diferença entre eles vive
+// no snapshot pvOriginal (diff → corpo parcial do PUT). Regras de campo são
+// 100% do servidor (precedente §3.7.5 — o FE não duplica validação; os dois
+// guard do FE: Salvar desabilitado com id vazio na criação — é o alvo da
+// escrita — e os campos locais desabilitados/ocultos por estado).
+function pvBuildForm() {
+  const el = document.createElement('div');
+  el.className = 'pv-form';
+  el.hidden = true;
+
+  const title = document.createElement('div');
+  title.className = 'pv-form-title';
+  title.textContent = PV_NEW;
+
+  const idField = pvBuildField('pv-in-id', 'Id', PV_ID_HINT);
+  const nameField = pvBuildField('pv-in-name', 'Nome');
+  const npmField = pvBuildField('pv-in-npm', 'Pacote npm');
+  const baseField = pvBuildField('pv-in-base', 'URL base', 'http:// ou https://');
+
+  // models: textarea (1 por linha — forma COMPLETA provider/model, D5).
+  const modelsField = document.createElement('div');
+  modelsField.className = 'cfg-field';
+  const modelsLabel = document.createElement('label');
+  modelsLabel.className = 'cfg-label';
+  modelsLabel.setAttribute('for', 'pv-in-models');
+  modelsLabel.textContent = 'Modelos';
+  const modelsTa = document.createElement('textarea');
+  modelsTa.className = 'cfg-input pv-textarea';
+  modelsTa.id = 'pv-in-models';
+  modelsTa.rows = 3;
+  const modelsHint = document.createElement('div');
+  modelsHint.className = 'cfg-hint';
+  modelsHint.textContent = PV_MODELS_HINT;
+  modelsField.append(modelsLabel, modelsTa, modelsHint);
+
+  const keyField = pvBuildField('pv-in-key', 'Chave (API Key)', PV_KEY_HINT);
+  keyField.input.type = 'password';
+  keyField.input.setAttribute('autocomplete', 'new-password');
+  // Em edição, campo nasce SEMPRE vazio (o segredo jamais é lido/exibido —
+  // D8): em branco não altera a chave (contrato §2: "PRESERVA"); o checkbox
+  // abaixo é o canal de remoção. Placeholder é a instrução honesta.
+  keyField.input.placeholder = 'em branco não altera a chave';
+
+  const clearRow = document.createElement('div');
+  clearRow.className = 'pv-clear-row';
+  const clearCb = document.createElement('input');
+  clearCb.type = 'checkbox';
+  clearCb.id = 'pv-in-clearkey';
+  const clearLabel = document.createElement('label');
+  clearLabel.className = 'cfg-label';
+  clearLabel.setAttribute('for', 'pv-in-clearkey');
+  clearLabel.textContent = 'Limpar chave salva';
+  clearRow.append(clearCb, clearLabel);
+
+  const actions = document.createElement('div');
+  actions.className = 'pv-form-actions';
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'hud-popover-btn hud-popover-btn-save';
+  saveBtn.textContent = PV_SAVE;
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'hud-popover-btn';
+  cancelBtn.textContent = PV_CANCEL;
+  actions.append(saveBtn, cancelBtn);
+
+  el.append(title, idField.wrap, nameField.wrap, npmField.wrap, baseField.wrap, modelsField, keyField.wrap, clearRow, actions);
+  el.noValidate = true;
+
+  // Fios: input/checkbox re-renderizam (dirty + gating). Os campos locais do
+  // basalt nunca são enviados (pvCollectBody) — não precisam de listener.
+  for (const inp of [idField.input, nameField.input, npmField.input, baseField.input, modelsTa, keyField.input]) {
+    inp.addEventListener('input', () => { if (pvFormState !== 'hidden') pvRender(); });
+  }
+  clearCb.addEventListener('change', () => { if (pvFormState !== 'hidden') pvRender(); });
+
+  return {
+    el, title,
+    idInput: idField.input, idField: idField.wrap,
+    nameInput: nameField.input,
+    npmInput: npmField.input, npmField: npmField.wrap,
+    baseInput: baseField.input, baseField: baseField.wrap,
+    modelsTa, modelsField,
+    keyInput: keyField.input, keyField: keyField.wrap,
+    clearRow, clearCb,
+    saveBtn, cancelBtn,
+  };
+}
+
+// Form é do basalt somente em EDIÇÃO do item isLocalManaged (create nunca é).
+function pvFormIsLocal() {
+  return pvFormState === 'edit' && !!pvOriginal && pvOriginal.isLocalManaged;
+}
+
+// Abrir o form: create ⇒ campos vazios + npm pré-preenchido (D2) + id focado e
+// editável; edit ⇒ snapshot do snapshot + campos filled + id DESABILITADO
+// (alvo da escrita). Contextos exclusivos: abrir o form fecha a barra de
+// remoção (e vice-versa — pvAskRemove). Local ⇒ só name+models visíveis.
+function pvOpenForm(id) {
+  if (!cfgPanel || pvBusy()) return;
+  const p = id ? pvProviders.find((x) => x.id === id) : null;
+  if (id && !p) return; // linha sumiu (reload concorrente) — nada a fazer
+  const f = cfgPanel.pv.form;
+  pvConfirmRemoveId = '';
+  pvSetStatus('', ''); // feedback é por ação — abrir o form limpa o anterior
+  if (p) {
+    pvFormState = 'edit';
+    pvFormId = p.id;
+    pvOriginal = {
+      name: p.name || '',
+      npm: p.npm || '',
+      baseURL: p.baseURL || '',
+      models: p.models.slice(),
+      hasKey: p.hasKey,
+      isLocalManaged: p.isLocalManaged,
+    };
+    f.idInput.value = p.id;
+    f.nameInput.value = p.name || '';
+    f.npmInput.value = p.npm || '';
+    f.baseInput.value = p.baseURL || '';
+    f.modelsTa.value = p.models.join('\n');
+    f.keyInput.value = ''; // segredo JAMAIS é lido/exibido (D8)
+    f.clearCb.checked = false;
+  } else {
+    pvFormState = 'create';
+    pvFormId = '';
+    pvOriginal = null;
+    f.idInput.value = '';
+    f.nameInput.value = '';
+    f.npmInput.value = PV_NPM_DEFAULT; // D2 — editável
+    f.baseInput.value = '';
+    f.modelsTa.value = '';
+    f.keyInput.value = '';
+    f.clearCb.checked = false; // criação: sem chave anterior a limpar
+  }
+  const local = pvFormIsLocal();
+  f.npmField.hidden = local;
+  f.baseField.hidden = local;
+  f.keyField.hidden = local;
+  f.clearRow.hidden = local;
+  pvRender();
+  (pvFormState === 'create' ? f.idInput : f.nameInput).focus(); // create ⇒ id; edit ⇒ nome (o id está desabilitado em edit — foco ali seria no-op)
+}
+
+// Fechar o form (Cancelar): descarta valores, foco de volta em "Novo provedor"
+// (rede de segurança de pvRender cobre o botão desabilitado em voo).
+function pvCloseForm() {
+  if (!cfgPanel || pvFormState === 'hidden') return;
+  pvFormState = 'hidden';
+  pvFormId = '';
+  pvOriginal = null;
+  pvRender();
+  cfgPanel.pv.newBtn.focus();
+}
+
+// Parse de models: 1 por linha, trim, descarta vazias. Sem validação de
+// formato no FE (é regra do servidor — 400 `modelo indisponível: <modelo>`
+// aparece verbatim na linha de status).
+function pvParseModels(text) {
+  return text.split('\n').map((l) => l.trim()).filter(Boolean);
+}
+
+// Dirty: create ⇒ id vazio (trim) ⇒ Salvar desabilitado (único guard do FE —
+// editável, é o alvo da escrita). edit ⇒ qualquer campo difere do snapshot
+// (npm/base NÃO contam para o basalt — campos ocultos; apiKey não-vazio ou
+// Limpar ligado também contam).
+function pvFormDirty() {
+  const f = cfgPanel.pv.form;
+  if (pvFormState === 'create') return f.idInput.value.trim() !== '';
+  if (!pvOriginal) return false;
+  const local = pvFormIsLocal();
+  if (f.nameInput.value !== (pvOriginal.name || '')) return true;
+  if (!local) {
+    if (f.npmInput.value !== (pvOriginal.npm || '')) return true;
+    if (f.baseInput.value !== (pvOriginal.baseURL || '')) return true;
+  }
+  const nextModels = pvParseModels(f.modelsTa.value).join('\n');
+  if (nextModels !== pvOriginal.models.join('\n')) return true;
+  if (f.keyInput.value.trim() !== '') return true;
+  if (f.clearCb.checked) return true;
+  return false;
+}
+
+// Corpo do PUT (contrato §2): TODOS os campos opcionais; id fica na ROTA.
+// create ⇒ envia o que foi preenchido (servidor valida — `criação de provedor
+// exige baseURL e npm` aparece verbatim se faltar). edit ⇒ SOMENTE o que
+// mudou (patch parcial). apiKey: em branco NUNCA vai (PRESERVA o segredo);
+// Sem mutex FE apiKey×clearKey (decisão registrada — validação é do servidor;
+// os dois enviados ⇒ 400 literal exibido).
+function pvCollectBody() {
+  const f = cfgPanel.pv.form;
+  const body = {};
+  const local = pvFormIsLocal();
+  if (pvFormState === 'edit') {
+    if (f.nameInput.value !== (pvOriginal.name || '')) body.name = f.nameInput.value;
+    if (!local) {
+      if (f.npmInput.value !== (pvOriginal.npm || '')) body.npm = f.npmInput.value;
+      if (f.baseInput.value !== (pvOriginal.baseURL || '')) body.baseURL = f.baseInput.value;
+    }
+    const nextModels = pvParseModels(f.modelsTa.value);
+    if (nextModels.join('\n') !== pvOriginal.models.join('\n')) body.models = nextModels;
+  } else {
+    const name = f.nameInput.value.trim();
+    if (name) body.name = name;
+    const npm = f.npmInput.value.trim();
+    if (npm) body.npm = npm;
+    const base = f.baseInput.value.trim();
+    if (base) body.baseURL = base;
+    const models = pvParseModels(f.modelsTa.value);
+    if (models.length) body.models = models;
+  }
+  const apiKey = f.keyInput.value.trim();
+  if (apiKey) body.apiKey = apiKey;
+  if (pvFormState === 'edit' && f.clearCb.checked) body.clearKey = true;
+  return body;
+}
+
+// Gating do form: hidden por estado; Salvar desabilitado sem dirty ou em voo
+// (texto vira "Salvando…"); Cancelar desabilitado em voo; id DESABILITADO em
+// edição (alvo da escrita); "Limpar chave" só habilita com hasKey:true na
+// origem (D8) — nunca em criação. Campos do basalt: ocultos pelo pvOpenForm.
+function pvRenderForm() {
+  const f = cfgPanel.pv.form;
+  f.el.hidden = pvFormState === 'hidden';
+  if (pvFormState === 'hidden') return;
+  f.title.textContent = pvFormState === 'edit' ? PV_EDIT + ': ' + pvFormId : PV_NEW;
+  const locked = pvSaving;
+  f.saveBtn.disabled = locked || !pvFormDirty();
+  f.saveBtn.textContent = pvSaving ? PV_SAVING : PV_SAVE;
+  f.cancelBtn.disabled = locked;
+  f.idInput.disabled = pvFormState === 'edit';
+  const local = pvFormIsLocal();
+  f.clearCb.disabled = pvFormState !== 'edit' || !!local || !pvOriginal || !pvOriginal.hasKey;
+}
+
+// Salvar (PUT /api/settings/providers/:id — upsert): corpo do diff (create ou
+// patch parcial); em voo o form trava ("Salvando…", focusable bloqueado).
+// Sucesso: `note` do BE (hint de reinício MANUAL) OU fallback PV_SAVED na
+// linha única; form fecha; refetch SILENCIOSO (a lista re-renderiza; o
+// snapshot do form morre junto). Erro: texto do BE COMO VEIO (pvErrText —
+// rede/timeout/caixa vazia ⇒ genérico); form PERMANECE valores (não destrói o
+// trabalho); foco no Salvar. Sem echo — o estado real vem do refetch.
+function pvDoSave() {
+  if (!cfgPanel || pvSaving || !pvFormDirty()) return;
+  const f = cfgPanel.pv.form;
+  const id = pvFormState === 'edit' ? pvFormId : f.idInput.value.trim();
+  if (!id) return;
+  const body = pvCollectBody();
+  const seq = pvSeq;
+  pvSaving = true;
+  pvSetStatus('', '');
+  pvRender();
+  agFetchJSON('/api/settings/providers/' + encodeURIComponent(id), 'PUT', body, CFG_PUT_TIMEOUT_MS).then((r) => {
+    if (seq !== pvSeq || !cfgPanel) return; // órfão (painel fechado/trocado)
+    pvSaving = false;
+    if (!r.ok) {
+      pvSetStatus(pvErrText(r.data, PV_ERR_SAVE_GENERIC), 'err');
+      pvRender();
+      if (!f.saveBtn.disabled) f.saveBtn.focus();
+      return;
+    }
+    pvCloseForm();
+    pvSetStatus(pvNote(r.data) || PV_SAVED, 'ok');
+    pvLoad(); // refetch silencioso — nova fonte única
+  });
+}
+
+// Remoção: barra ÚNICA (abaixo da lista). Confirmar emite EXATAMENTE 1 DELETE;
+// em erro a barra PERMANECE (texto do BE COMO VEIO — pvErrText) para o usuário
+// poder repetir/cauteladosmente desistir; Cancelar fecha sem efeito (foco de
+// volta ao gatilho da linha — pvFocusRemoveTrigger). Sem echo no 200: note ou
+// fallback PV_REMOVE_DONE + refetch.
+function pvAskRemove(id) {
+  if (!cfgPanel || pvBusy() || !id) return;
+  pvFormState = 'hidden'; // contextos exclusivos — o form fecha
+  pvFormId = '';
+  pvOriginal = null;
+  pvConfirmRemoveId = id;
+  pvSetStatus('', '');
+  pvRender();
+  const keep = cfgPanel.pv.removeBar.keep;
+  if (keep && !keep.disabled) keep.focus();
+}
+
+function pvDoRemove() {
+  if (!cfgPanel || pvSaving || !pvConfirmRemoveId) return;
+  const id = pvConfirmRemoveId;
+  const seq = pvSeq;
+  pvSaving = true;
+  pvSetStatus('', '');
+  pvRender();
+  agFetchJSON('/api/settings/providers/' + encodeURIComponent(id), 'DELETE', undefined, CFG_PUT_TIMEOUT_MS).then((r) => {
+    if (seq !== pvSeq || !cfgPanel) return;
+    pvSaving = false;
+    if (!r.ok) {
+      pvSetStatus(pvErrText(r.data, PV_ERR_REMOVE_GENERIC), 'err');
+      pvRender();
+      const doBtn = cfgPanel.pv.removeBar.do;
+      if (doBtn && !doBtn.disabled) doBtn.focus();
+      return;
+    }
+    pvConfirmRemoveId = '';
+    pvSetStatus(pvNote(r.data) || PV_REMOVE_DONE, 'ok');
+    pvLoad();
+  });
+}
+
+// Testar (POST /api/settings/providers/:id/test — SEM lock, SIEmpre 200): a
+// `message` é literal congelado do BE — exibida SEM alteração; o tom (ok/err)
+// vem de `data.ok`, NÃO do status HTTP (falha de conexão é resultado). Em
+// voo a linha fica desabilitada via pvTestandoId (pvBusy). Rede/timeout do
+// request ⇒ genérico do FE.
+function pvDoTest(id) {
+  if (!cfgPanel || pvTestingId || !id) return;
+  pvTestingId = id;
+  pvSetStatus('', '');
+  pvRender();
+  agFetchJSON('/api/settings/providers/' + encodeURIComponent(id) + '/test', 'POST', undefined, CFG_TEST_TIMEOUT_MS).then((r) => {
+    if (!cfgPanel || pvTestingId !== id) return;
+    pvTestingId = '';
+    if (!r.ok || !r.data || typeof r.data.message !== 'string') {
+      pvSetStatus(pvErrText(r.data, PV_ERR_TEST_GENERIC), 'err');
+    } else {
+      // message VERBATIM (decisão §5 do handoff — sem modelMsgClean); tom por ok
+      pvSetStatus(r.data.message.trim(), r.data.ok === true ? 'ok' : 'err');
+    }
+    pvRender();
+  });
+}
+
+// ---- status único ----
+// linha única (role=status polite): '' | 'ok' (✓ — nota/hint do BE ou literal
+// local) | 'err' (⚠ — texto do BE verbatim ou genérico do FE). Sem duplicação
+// com errEl da carga (linha própria + "Tentar de novo") e com as barras (contextos próprios).
+function pvSetStatus(text, kind) {
+  pvStatusText = typeof text === 'string' ? text.trim() : '';
+  pvStatusKind = pvStatusText ? (kind === 'ok' ? 'ok' : 'err') : '';
+  if (cfgPanel) pvRenderStatus();
+}
+
+// note do 200 (hint de reinício manual do BE — o site NUNCA reinicia
+// opencode/serve sozinho; o hint é informação, não ação automática do FE).
+function pvNote(data) {
+  return data && typeof data.note === 'string' ? data.note.trim() : '';
+}
+
+// erro: texto do BE COMO VEIO (sem prefixo, sem pontuação acrescentada —
+// decisão §5 do handoff); rede/timeout/caixa vazia ⇒ genérico do FE.
+function pvErrText(data, generic) {
+  return data && typeof data.error === 'string' && data.error.trim() ? data.error.trim() : generic;
+}
+
+function pvRenderStatus() {
+  const pv = cfgPanel.pv;
+  pv.status.hidden = !pvStatusText;
+  pv.status.textContent = pvStatusText;
+  pv.status.className = 'pv-status'
+    + (pvStatusKind === 'ok' ? ' pv-status-success' : '')
+    + (pvStatusKind === 'err' ? ' pv-status-error' : '')
+    + (pvStatusKind === '' && pvStatusText ? ' pv-status-pulse' : '');
 }
 
 // ============ Fallback de provedor (demanda fallback-provedor-cota, §6) ============
@@ -3447,13 +4341,22 @@ function loop() {
 window.addEventListener('resize', resize);
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  // Prioridade de Esc: Painel de Configurações (demandas config-obsidian +
-  // config-agentes-modelos) ⇒ com ele aberto, Esc fecha SÓ ele (save em voo
-  // ⇒ ignorado — cfgRequestClose); depois o popover de desligar do chip
-  // Qwen4 (fecha só o popover — não propaga); sem nenhum dos dois ⇒ o drawer
-  // fecha como antes (C22).
+  // Prioridade de Esc: barra de confirmação do motor (D7 — Entrega 3; fecha SÓ
+  // a barra, sem POST — mesmo papel do antigo popover do chip); depois o Painel
+  // de Configurações (demandas config-obsidian + config-agentes-modelos +
+  // config-provedores) ⇒ com ele aberto, Esc fecha SÓ ele (save em voo ⇒
+  // ignorado — cfgRequestClose); sem nenhum dos dois ⇒ o drawer fecha como
+  // antes (C22).
+  if (modelConfirmKind && modelCardRefs) {
+    // D7: Esc fecha SÓ a barra (cancelar ⇒ zero POSTs) e devolve o foco ao
+    // botão-gatilho que a abriu (Iniciar/Parar) — não ao botão interno.
+    const trigger = modelConfirmKind === 'start' ? modelCardRefs.startBtn : modelCardRefs.stopBtn;
+    modelConfirmKind = null;
+    pvRenderEngine(); // barra some; estado do motor é re-renderizado sem POST
+    if (trigger && !trigger.disabled) trigger.focus();
+    return;
+  }
   if (cfgPanel) { cfgRequestClose(); return; }
-  if (modelPopover) { modelClosePopover(); return; }
   if (drawerAgentId !== null) closeDrawer();
 });
 resize();
