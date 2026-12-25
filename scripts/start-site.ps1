@@ -155,6 +155,12 @@ function Start-SiteService([string]$Name, [string]$Script) {
   }
   # Pass-through AGENTS_DATA_FILE: instancia de teste isolada (contrato secao 5 QA).
   if ($env:AGENTS_DATA_FILE) { $lines += ('set "AGENTS_DATA_FILE=' + $env:AGENTS_DATA_FILE + '"') }
+  # Pass-through das envs de PROVEDORES (demanda config-provedores, contrato
+  # sec. 7/9): o server.js le PROVIDERS_OVERRIDES_FILE/PROVIDER_SECRETS_FILE
+  # direto do environment do processo node - o harness QA isolado depende deste
+  # pass-through (precedente AGENTS_DATA_FILE acima).
+  if ($env:PROVIDERS_OVERRIDES_FILE) { $lines += ('set "PROVIDERS_OVERRIDES_FILE=' + $env:PROVIDERS_OVERRIDES_FILE + '"') }
+  if ($env:PROVIDER_SECRETS_FILE) { $lines += ('set "PROVIDER_SECRETS_FILE=' + $env:PROVIDER_SECRETS_FILE + '"') }
   $lines += ('"' + $nodeExe + '" ' + $Script + ' > "' + $outLog + '" 2> "' + $errLog + '"')
   Set-Content -LiteralPath $cmdFile -Value $lines -Encoding ASCII
   $vbs = @(

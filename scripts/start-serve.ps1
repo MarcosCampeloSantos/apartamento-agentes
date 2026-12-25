@@ -31,6 +31,15 @@
 #      nos agents\<id>.md (frontmatter byte-intacto). No-op silencioso sem arquivo
 #      (ou inocuso); corrompido/falha => warning alto + start SEGUE; conteudo
 #      jamais impresso. NAO toca AGENTS.md/settings.json.
+#   3-ter. reaplicacao das camadas 2/3 de PROVEDORES (demanda config-provedores,
+#      contrato sec. 6/7): data\provider-overrides.json por CIMA do que o item 3
+#      copiou (patches de base + entries customs - SEM segredo) + ref
+#      {env:APART_PROV_<ID>_KEY} no jsonc quando a var estiver preenchida no
+#      .env. O .env em si e carregado no ambiente do serve pelo loader DENTRO
+#      do .cmd do item 4 (a cadeia WMI nao propaga o env do chamador - opcao A
+#      do gate P1). Ausente => silencio total; corrompido => WARNING alto +
+#      start SEGUE; conteudo jamais impresso. NAO toca config-site\ (camada 1),
+#      AGENTS.md, auth.json nem o deny **\.env/**.env.* (fora de `provider`).
 #   4. spawn oculto via WMI Win32_Process.Create embrulhado em wscript.exe //B +
 #      WScript.Shell.Run(cmd, 0, True) (padrao AGENTS.md - nunca deixar
 #      Start-Process aberto entre chamadas). A arvore e:
@@ -597,6 +606,425 @@ function Apply-Agent-Overrides {
   }
 }
 
+# ---------- providers: camadas 2/3 do site (demanda config-provedores, contrato sec. 6/7) ----------
+# Segredo: o valor NUNCA e impresso (warnings por NOME de variavel/chave apenas).
+# O Sync-Config clona config-site\ para a instancia a cada boot (clobber
+# intencional); as camadas 2 (data\provider-overrides.json - SEM segredo) e 3
+# (.env de segredos) sao reaplicadas AQUI, por cima do que o Sync copiou. A
+# camada 3 e carregada no ambiente do processo serve pelo loader DENTRO do .cmd
+# gerado (a cadeia WMI nao propaga o env do chamador - sec. 7, opcao A do gate
+# P1). NUNCA se toca: config-site\ (camada 1), ~\.config\opencode\** (global),
+# AGENTS.md, auth.json; o deny **\.env/**.env.* vive FORA de `provider` =>
+# preservado estruturalmente (assercoes de integridade no Apply). NUNCA se
+# altera $script:SyncOk; NUNCA se bloqueia o start (warning alto e SEGUE).
+
+# Cache por execucao do parse do .env (os warnings de linha invalida disparam
+# UMA vez - Apply e cross-check compartilham o mesmo map).
+$script:ProviderSecretsCache = $null
+
+# Nome da var de segredo de um provedor (sec. 6/D8 - mapeamento INJETIVO: ids
+# nao contem `_`, logo nao ha colisao entre ids distintos, ex. `my-prov` vs
+# `my-prov-x`): APART_PROV_ + id UPPER com `-`->`_` + _KEY.
+function Get-ProviderEnvVarName([string]$Id) {
+  return 'APART_PROV_' + $Id.ToUpper().Replace('-', '_') + '_KEY'
+}
+
+# Resolucao + parse do .env de segredos. MESMA resolucao de env do BE (sec.
+# 6/9): PROVIDER_SECRETS_FILE com trim; vazia/ausente => default
+# <repo>\.instance\secrets\.env (PARIDADE com o gerador do .cmd - sec. 7).
+# Linhas em branco e `#` sao ignoradas; linha sem `=`, chave vazia ou fora de
+# ^[A-Z][A-Z0-9_]*$ => WARNING (so o nome quando o token parece nome de
+# variavel - JAMAIS conteudo/valor) + skip. Ausente => map vazio SEM warning
+# (ausencia e estado legitimo - sec. 6). Retorna @{ <chave> = <valor cru> }.
+function Get-ProviderSecretsMap {
+  if ($null -ne $script:ProviderSecretsCache) { return $script:ProviderSecretsCache }
+  $map = @{}
+  $path = ([string]$env:PROVIDER_SECRETS_FILE).Trim()
+  if (-not $path) { $path = Join-Path $RepoDir '.instance\secrets\.env' }
+  if (Test-Path -LiteralPath $path) {
+    try {
+      $txt = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($path))
+      if ($txt.Length -gt 0 -and $txt[0] -eq [char]0xFEFF) { $txt = $txt.Substring(1) }
+      foreach ($rawLine in ($txt -split "`r`n|`r|`n")) {
+        $line = $rawLine.Trim()
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        $eq = $line.IndexOf('=')
+        $key = ''
+        if ($eq -gt 0) { $key = $line.Substring(0, $eq).Trim() }
+        if (-not $key) {
+          Write-Warning 'WARNING: linha invalida no .env de segredos (sem chave valida) - IGNORADA; conteudo nao impresso; start segue.'
+          continue
+        }
+        if ($key -cnotmatch '^[A-Z][A-Z0-9_]*$') {
+          if ($key -cmatch '^[A-Za-z][A-Za-z0-9_.-]{0,63}$') {
+            Write-Warning ('WARNING: chave invalida no .env de segredos - ' + $key + ' fora do padrao [A-Z][A-Z0-9_]* - IGNORADA; valor nao impresso; start segue.')
+          } else {
+            Write-Warning 'WARNING: linha invalida no .env de segredos (chave fora do padrao) - IGNORADA; conteudo nao impresso; start segue.'
+          }
+          continue
+        }
+        $map[$key] = $line.Substring($eq + 1)
+      }
+    } catch {
+      Write-Warning ('WARNING: .env de segredos ILEGIVEL (' + $path + ') - chaves NAO verificadas; start segue.')
+      $map = @{}
+    }
+  }
+  $script:ProviderSecretsCache = $map
+  return $map
+}
+
+# Camada 3 pronta (paridade BE providerSecretNonEmpty): var PRESENTE e valor
+# trim <> '' (valor vazio = sem chave - degradacao honesta da sec. 6).
+function Test-ProviderKeyReady([string]$Id) {
+  $map = Get-ProviderSecretsMap
+  $varName = Get-ProviderEnvVarName $Id
+  if (-not $map.ContainsKey($varName)) { return $false }
+  $v = [string]$map[$varName]
+  return ($v.Trim().Length -gt 0)
+}
+
+# Varredura recursiva de strings a procura de refs {env:VAR} (regex paridade
+# BE: /\{env:([^}]+)\}/). Acumula nomes de var em List[string] (NUNCA valores).
+function Add-EnvRefs($Node, [System.Collections.Generic.List[string]]$Acc) {
+  if ($null -eq $Node) { return }
+  if ($Node -is [string]) {
+    foreach ($m in [regex]::Matches($Node, '\{env:([^}]+)\}')) { $Acc.Add($m.Groups[1].Value) }
+    return
+  }
+  if ($Node -is [System.Management.Automation.PSCustomObject]) {
+    foreach ($p in @($Node.PSObject.Properties)) { Add-EnvRefs $p.Value $Acc }
+    return
+  }
+  if ($Node -is [System.Collections.IEnumerable]) {
+    foreach ($item in $Node) { Add-EnvRefs $item $Acc }
+  }
+}
+# Cross-check de refs {env:VAR} (sec. 7 - WARNING por NOME apenas): para cada
+# ref na secao `provider` do jsonc da instancia cuja VAR nao exista como chave
+# valida no .env => WARNING literal `chave <VAR> ausente para o provedor <id>`
+# e SEGUE (o opencode resolve {env:VAR} ausente como string vazia - sec. 6:
+# degradacao honesta; o valor NUNCA e impresso). Escopo: entradas da secao
+# `provider` (refs fora dela nao sao atribuiveis a um provedor - decisao
+# registrada no handoff). Nunca bloqueia o start.
+function Test-ProviderEnvRefs {
+  $map = Get-ProviderSecretsMap # cache: os warnings de linha invalida do .env disparam uma unica vez
+  $jsonFile = Join-Path $cfgDir 'opencode.jsonc'
+  if (-not (Test-Path -LiteralPath $jsonFile)) { return } # ausente/ilegivel JA warnado no Apply
+  $json = $null
+  try {
+    $txt = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($jsonFile))
+    if ($txt.Length -gt 0 -and $txt[0] -eq [char]0xFEFF) { $txt = $txt.Substring(1) }
+    $json = $txt | ConvertFrom-Json
+  } catch { $json = $null }
+  if (-not $json -or $json -isnot [System.Management.Automation.PSCustomObject]) { return }
+  if (-not $json.PSObject.Properties['provider'] -or $json.provider -isnot [System.Management.Automation.PSCustomObject]) { return }
+  foreach ($p in @($json.provider.PSObject.Properties)) {
+    $id = [string]$p.Name
+    if ($id -cnotmatch '^[a-z0-9-]+$') { continue } # id malformado - fora do escopo do cross-check
+    $seen = @{} # dedup por par (provedor, var)
+    $acc = New-Object System.Collections.Generic.List[string]
+    Add-EnvRefs $p.Value $acc
+    foreach ($varName in $acc) {
+      if ($seen.ContainsKey($varName)) { continue }
+      $seen[$varName] = $true
+      if (-not $map.ContainsKey($varName)) {
+        Write-Warning ('chave ' + $varName + ' ausente para o provedor ' + $id)
+      }
+    }
+  }
+}
+
+# Reaplicacao das camadas 2/3 de PROVEDORES por cima do que o Sync copiou
+# (espelha Apply-Agent-Overrides - contrato sec. 7). Ordem por id (ALFABETICA -
+# determinismo): (a) id fora da secao `provider` do jsonc => bloco CUSTOM novo
+# (npm + options.baseURL obrigatorios - sem eles o bloco seria inuteil: WARNING
+# + skip, decisao do handoff; name/models opcionais); (b) patch de base =>
+# name/npm no entry, baseURL em options, models = REPLAZAMENTO TOTAL do conjunto
+# de chaves curtas (D5-exec: chave existente mantem o valor base, chave nova
+# entra vazia {}, array vazio limpa o conjunto); (c) ref de chave p/ TODOS os
+# ids com var APART_PROV_<ID>_KEY preenchida no .env => options.apiKey =
+# {env:VAR} (NUNCA plaintext). DECISAO DE INTERPRETACAO (handoff): o contrato
+# explicita a injecao para customs; vale igual para a base - sem isso a chave
+# definida via UI morreria no clobber do Sync a cada restart.
+# Falhas nunca lancam: WARNING alto + start SEGUE com a base versionada.
+# Conteudo dos arquivos NUNCA impresso. NAO altera SyncOk; NAO toca config-site\
+# (camada 1), ~\.config\opencode\** (global), AGENTS.md, auth.json; o deny
+# **\.env/**.env.* vive FORA de `provider` => preservado (assercoes abaixo).
+function Apply-Provider-Overrides {
+  $idOk = '^[a-z0-9-]+$' # guard de path-safety (precedente agent-overrides; case-SENSITIVE: ids do BE sao sempre minusculos)
+
+  # -- camada 2: leitura tolerante (paridade BE loadProviderOverrides) --
+  # MESMA resolucao de env do BE (sec. 6/9): PROVIDERS_OVERRIDES_FILE com trim;
+  # vazia/ausente => default <repo>\data\provider-overrides.json.
+  $ovFile = ([string]$env:PROVIDERS_OVERRIDES_FILE).Trim()
+  if (-not $ovFile) { $ovFile = Join-Path $RepoDir 'data\provider-overrides.json' }
+  if (-not (Test-Path -LiteralPath $ovFile)) { return } # ausente == zero overrides (silencio total - sec. 7)
+
+  $ov = $null
+  $ovCorrompido = $false
+  try {
+    $raw = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($ovFile))
+    if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+    $parsed = $raw | ConvertFrom-Json
+    if ($parsed -and $parsed -is [System.Management.Automation.PSCustomObject]) { $ov = $parsed } else { $ovCorrompido = $true }
+  } catch {
+    $ov = $null
+    $ovCorrompido = $true
+  }
+  if ($ovCorrompido) {
+    # Corrompido => WARNING alto e start SEGUE com a base versionada (sec. 7).
+    # SEM Motivo/Exception.Message (diferenca deliberada vs. precedente
+    # agent-overrides: mensagem de parse do PS 5.1 pode citar fragmentos do
+    # arquivo - "conteudo jamais impresso"; registrado no handoff). A camada 3
+    # (refs de chave) PERMANECE valendo - nao e "override" da camada 2.
+    Write-Warning ('WARNING: provider-overrides.json CORROMPIDO (' + $ovFile + ') - overrides IGNORADOS; start segue com o estado versionado de config-site\. Conteudo nao impresso.')
+  }
+
+  # Parsing tolerante dos entries (paridade BE L2187-2197): id fora do padrao
+  # => WARNING + skip (sec. 7; o BE pula EM SILENCIO - aqui o PS1 avisa);
+  # entry nao-objeto => skip silencioso; name/npm/baseURL somente string;
+  # models somente array (itens nao-string/vazios filtrados); entry sem chave
+  # efetiva => descartada (auto-limpeza paridade mergeProviderOverridesPatch).
+  $entries = @{}
+  if ($ov -and $ov.PSObject.Properties['providers'] -and $ov.providers -is [System.Management.Automation.PSCustomObject]) {
+    foreach ($p in @($ov.providers.PSObject.Properties)) {
+      $id = [string]$p.Name
+      if ($id -cnotmatch $idOk) {
+        Write-Warning ('WARNING: id de override de provedor fora do padrao [a-z0-9-] - entrada de "' + $id + '" IGNORADA; start segue.')
+        continue
+      }
+      $entry = $p.Value
+      if (-not $entry -or $entry -isnot [System.Management.Automation.PSCustomObject]) { continue }
+      $e = @{}
+      if ($entry.PSObject.Properties['name'] -and $entry.name -is [string]) { $e['name'] = $entry.name }
+      if ($entry.PSObject.Properties['npm'] -and $entry.npm -is [string]) { $e['npm'] = $entry.npm }
+      if ($entry.PSObject.Properties['baseURL'] -and $entry.baseURL -is [string]) { $e['baseURL'] = $entry.baseURL }
+      if ($entry.PSObject.Properties['models'] -and $entry.models -is [System.Array]) {
+        $shorts = @()
+        foreach ($m in $entry.models) { if ($m -is [string] -and $m.Length -gt 0) { $shorts += [string]$m } }
+        $e['models'] = $shorts
+      }
+      if ($e.Count -gt 0) { $entries[$id] = $e }
+    }
+  }
+  # -- jsonc da instancia (pos-Sync): leitura tolerante (mirror agent-overrides
+  # L494-512 - jsonc e JSON puro nesta branch; Motivo aceito aqui: o jsonc nao
+  # contem segredo por desenho - segredo vive so no .env, sec. 6). --
+  $jsonFile = Join-Path $cfgDir 'opencode.jsonc'
+  $json = $null
+  if (-not (Test-Path -LiteralPath $jsonFile)) {
+    Write-Warning ('WARNING: opencode.jsonc da instancia ausente (' + $jsonFile + ') - provedores NAO reaplicados; start segue.')
+    return
+  }
+  try {
+    $jtxt = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($jsonFile))
+    if ($jtxt.Length -gt 0 -and $jtxt[0] -eq [char]0xFEFF) { $jtxt = $jtxt.Substring(1) }
+    $json = $jtxt | ConvertFrom-Json
+    if (-not $json -or $json -isnot [System.Management.Automation.PSCustomObject]) {
+      $json = $null
+      throw 'shape inesperado (nao-objeto)'
+    }
+  } catch {
+    $json = $null
+    Write-Warning ('WARNING: opencode.jsonc da instancia ILEGIVEL (' + $jsonFile + ') - provedores NAO reaplicados; start segue com o estado versionado. Motivo: ' + $_.Exception.Message)
+    return
+  }
+
+  $prov = $null
+  if ($json.PSObject.Properties['provider'] -and $json.provider -is [System.Management.Automation.PSCustomObject]) { $prov = $json.provider }
+
+  # Snapshot p/ assercoes de integridade (nivel CHAVE-EXISTENTE - precedente
+  # agent-overrides; o BE usa deep-equality via providerJsonDeepEqual -
+  # diferenca registrada no handoff): chaves top-level FORA do escopo
+  # `provider` + ids de provedor pre-existentes. O deny **\.env/**.env.* vive
+  # fora de `provider` => preservado estruturalmente por esta assercao.
+  $outScope = @($json.PSObject.Properties.Name | Where-Object { $_ -ne 'provider' })
+  $provIdsBefore = @()
+  if ($prov) { $provIdsBefore = @($prov.PSObject.Properties.Name) }
+
+  # Uniao deterministica (ALFABETICA - Sort-Object): ids do jsonc da instancia
+  # (passa pela ref de chave mesmo SEM entry de override - decisao (c) do
+  # cabecalho) + ids do override (patches de base e customs novos). Ids
+  # malformados do jsonc sao pulados EM SILENCIO (a base e controlada pelo
+  # repo; o WARNING de id fora do padrao do contrato vale para o arquivo de
+  # OVERRIDES - JA tratado no parsing acima, paridade BE L2173-2174).
+  $idSet = @{}
+  if ($prov) { foreach ($p in @($prov.PSObject.Properties)) { $idSet[[string]$p.Name] = $true } }
+  foreach ($k in $entries.Keys) { $idSet[$k] = $true }
+
+  $changed = $false
+  foreach ($id in (@($idSet.Keys) | Sort-Object)) {
+    if ($id -cnotmatch $idOk) { continue }
+    $e = $null
+    if ($entries.ContainsKey($id)) { $e = $entries[$id] }
+
+    # Resolve/repara a entrada no jsonc.
+    $entryObj = $null
+    $prop = $null
+    if ($prov) { $prop = $prov.PSObject.Properties[$id] }
+    if ($prop -and ($null -eq $prop.Value -or $prop.Value -isnot [System.Management.Automation.PSCustomObject])) {
+      # Entrada malformada: substituir por bloco vazio ANTES dos overrides
+      # (convergencia; dado malformado nao tem conteudo util a preservar).
+      Write-Warning ('WARNING: entrada do provedor "' + $id + '" malformada no jsonc - substituida por bloco vazio; start segue.')
+      $entryObj = [pscustomobject]@{}
+      $prov | Add-Member -NotePropertyName $id -NotePropertyValue $entryObj -Force
+      $changed = $true
+    } elseif ($prop) {
+      $entryObj = $prop.Value
+    }
+
+    # (a) CUSTOM: id sem contraparte na secao `provider` do jsonc => cria o
+    # bloco. npm + options.baseURL sao obrigatorios para o bloco ser util pro
+    # opencode (sem eles: WARNING + skip - decisao registrada no handoff; o BE
+    # LISTA o custom na view mesmo sem npm/baseURL, mas nao os escreve no
+    # jsonc - aqui o bloco inuteil seria ruido). Ordem de propriedades espelha
+    # o estilo do config-site (npm, name, options, models).
+    if ($null -eq $entryObj) {
+      $npmOk = ($e.ContainsKey('npm') -and ([string]$e['npm']).Trim().Length -gt 0)
+      $urlOk = ($e.ContainsKey('baseURL') -and ([string]$e['baseURL']).Trim().Length -gt 0)
+      if (-not $npmOk -or -not $urlOk) {
+        Write-Warning ('WARNING: provedor custom "' + $id + '" sem npm/baseURL valido no override - bloco NAO criado no jsonc; start segue.')
+        continue
+      }
+      if (-not $prov) {
+        $prov = [pscustomobject]@{}
+        $json | Add-Member -NotePropertyName 'provider' -NotePropertyValue $prov -Force
+      }
+      $block = [pscustomobject]@{ npm = ([string]$e['npm']) }
+      if ($e.ContainsKey('name')) { $block | Add-Member -NotePropertyName 'name' -NotePropertyValue ([string]$e['name']) -Force }
+      $opts = [pscustomobject]@{ baseURL = ([string]$e['baseURL']) }
+      if (Test-ProviderKeyReady $id) {
+        $opts | Add-Member -NotePropertyName 'apiKey' -NotePropertyValue ('{env:' + (Get-ProviderEnvVarName $id) + '}') -Force
+      }
+      $block | Add-Member -NotePropertyName 'options' -NotePropertyValue $opts -Force
+      if ($e.ContainsKey('models')) {
+        $modelsObj = [pscustomobject]@{}
+        foreach ($s in @($e['models'])) {
+          $modelsObj | Add-Member -NotePropertyName ([string]$s) -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        $block | Add-Member -NotePropertyName 'models' -NotePropertyValue $modelsObj -Force
+      }
+      $prov | Add-Member -NotePropertyName $id -NotePropertyValue $block -Force
+      $changed = $true
+      continue
+    }
+    # (b) PATCH: name/npm no entry; baseURL em options; models com
+    # REPLAZAMENTO TOTAL do conjunto de chaves curtas (paridade BE
+    # mergeProviderOverridesPatch/D5-exec: array vazio limpa o conjunto;
+    # chave existente mantem o valor base; chave nova entra vazia {}). Campo
+    # a campo: valor igual => no-op (gate de convergencia - idempotente).
+    if ($e) {
+      if ($e.ContainsKey('name')) {
+        $cur = $null
+        if ($entryObj.PSObject.Properties['name']) { $cur = $entryObj.PSObject.Properties['name'].Value }
+        if (-not ($cur -is [string] -and $cur -ceq $e['name'])) {
+          $entryObj | Add-Member -NotePropertyName 'name' -NotePropertyValue ([string]$e['name']) -Force
+          $changed = $true
+        }
+      }
+      if ($e.ContainsKey('npm')) {
+        $cur = $null
+        if ($entryObj.PSObject.Properties['npm']) { $cur = $entryObj.PSObject.Properties['npm'].Value }
+        if (-not ($cur -is [string] -and $cur -ceq $e['npm'])) {
+          $entryObj | Add-Member -NotePropertyName 'npm' -NotePropertyValue ([string]$e['npm']) -Force
+          $changed = $true
+        }
+      }
+      if ($e.ContainsKey('baseURL')) {
+        $opts = $null
+        if ($entryObj.PSObject.Properties['options'] -and $entryObj.PSObject.Properties['options'].Value -is [System.Management.Automation.PSCustomObject]) { $opts = $entryObj.PSObject.Properties['options'].Value }
+        if (-not $opts) {
+          $opts = [pscustomobject]@{}
+          $entryObj | Add-Member -NotePropertyName 'options' -NotePropertyValue $opts -Force
+        }
+        $cur = $null
+        if ($opts.PSObject.Properties['baseURL']) { $cur = $opts.PSObject.Properties['baseURL'].Value }
+        if (-not ($cur -is [string] -and $cur -ceq $e['baseURL'])) {
+          $opts | Add-Member -NotePropertyName 'baseURL' -NotePropertyValue ([string]$e['baseURL']) -Force
+          $changed = $true
+        }
+      }
+      if ($e.ContainsKey('models')) {
+        $shorts = @($e['models'])
+        $curModels = $null
+        if ($entryObj.PSObject.Properties['models'] -and $entryObj.PSObject.Properties['models'].Value -is [System.Management.Automation.PSCustomObject]) { $curModels = $entryObj.PSObject.Properties['models'].Value }
+        $curNames = @()
+        if ($curModels) { $curNames = @($curModels.PSObject.Properties.Name) }
+        # Convergencia por CONJUNTO de chaves (ordem de documentacao e
+        # irrelevante p/ JSON objeto): mesmo conjunto => no-op.
+        $inShorts = @{}
+        foreach ($s in $shorts) { $inShorts[[string]$s] = $true }
+        $same = ($curNames.Count -eq $shorts.Count)
+        if ($same) {
+          foreach ($n in $curNames) { if (-not $inShorts.ContainsKey([string]$n)) { $same = $false; break } }
+        }
+        if (-not $same) {
+          $nextModels = [pscustomobject]@{}
+          foreach ($s in $shorts) {
+            $val = [pscustomobject]@{}
+            if ($curModels -and $curModels.PSObject.Properties[[string]$s]) { $val = $curModels.PSObject.Properties[[string]$s].Value }
+            $nextModels | Add-Member -NotePropertyName ([string]$s) -NotePropertyValue $val -Force
+          }
+          $entryObj | Add-Member -NotePropertyName 'models' -NotePropertyValue $nextModels -Force
+          $changed = $true
+        }
+      }
+    }
+
+    # (c) REF DE CHAVE (camada 3) - vale para custom E para base (decisao (c)
+    # do cabecalho): var APART_PROV_<ID>_KEY preenchida no .env =>
+    # options.apiKey = {env:VAR}. NUNCA plaintext. Paridade BE
+    # applyProviderApiKeyState('set'): valor ja igual a ref => no-op. Sem
+    # options => WARNING + skip (handoff). O loader do .cmd (item 5 do .cmd
+    # congelado) e que coloca a var no ambiente do serve - aqui somente a REF
+    # entra no jsonc.
+    if (Test-ProviderKeyReady $id) {
+      $ref = '{env:' + (Get-ProviderEnvVarName $id) + '}'
+      $opts = $null
+      if ($entryObj.PSObject.Properties['options'] -and $entryObj.PSObject.Properties['options'].Value -is [System.Management.Automation.PSCustomObject]) { $opts = $entryObj.PSObject.Properties['options'].Value }
+      if (-not $opts) {
+        Write-Warning ('WARNING: entrada do provedor "' + $id + '" sem options e com chave no .env - ref de chave NAO injetada; start segue.')
+      } else {
+        $cur = $null
+        if ($opts.PSObject.Properties['apiKey']) { $cur = $opts.PSObject.Properties['apiKey'].Value }
+        if (-not ($cur -is [string] -and $cur -ceq $ref)) {
+          $opts | Add-Member -NotePropertyName 'apiKey' -NotePropertyValue $ref -Force
+          $changed = $true
+        }
+      }
+    }
+  }
+
+  # Convergencia: nada aplicou => SILENCIO TOTAL (zero escrita, zero ruido -
+  # precedente agent-overrides L485). Overrides corrompidos ja warnaram acima.
+  if (-not $changed) { return }
+
+  $ser = $null
+  $tmp = $null
+  try {
+    $ser = $json | ConvertTo-Json -Depth 32
+    # Assercoes ANTES de gravar (nivel chave-existente - precedente
+    # agent-overrides): re-parse + chaves fora do escopo intactas + ids de
+    # provedor pre-existentes intactos.
+    $chk = $ser | ConvertFrom-Json
+    $lost = @($outScope | Where-Object { -not $chk.PSObject.Properties[$_] })
+    if ($lost.Count -gt 0) { throw ('chaves fora do escopo sumiram no re-parse: ' + ($lost -join ', ')) }
+    $chkProv = $null
+    if ($chk.PSObject.Properties['provider'] -and $chk.provider -is [System.Management.Automation.PSCustomObject]) { $chkProv = $chk.provider }
+    if (-not $chkProv) { throw 'secao provider ausente no re-parse' }
+    $lostProv = @($provIdsBefore | Where-Object { -not $chkProv.PSObject.Properties[$_] })
+    if ($lostProv.Count -gt 0) { throw ('provedores pre-existentes sumiram no re-parse: ' + ($lostProv -join ', ')) }
+    $tmp = $jsonFile + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, ($ser + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $jsonFile -Force
+    $tmp = $null
+    Write-Warning ('reaplicado(s) override(s) de PROVEDORES (camadas 2/3) no jsonc da instancia (' + $cfgDir + ')')
+  } catch {
+    Write-Warning ('WARNING: jsonc da instancia NAO regravado com os overrides de provedores (' + $_.Exception.Message + ') - start segue com o estado versionado.')
+    if ($tmp -and (Test-Path -LiteralPath $tmp)) { try { Remove-Item -LiteralPath $tmp -Force } catch { } }
+  }
+}
 # ---------- readiness ----------
 function Wait-ServeReady([int]$TimeoutSec = 15) {
   $url = 'http://127.0.0.1:' + $PortNum + '/global/health'
@@ -665,6 +1093,14 @@ function Invoke-Start {
   # de 'if (-not (Sync-Config))' o output seria capturado como valor da condicao.
   Sync-Config
   if (-not $script:SyncOk) { exit 1 }
+  # CHAMADA COMO INSTRUCAO ISOLADA (convencao das funcoes acima - demanda
+  # config-provedores, contrato sec. 7): reaplica as camadas 2/3 de PROVEDORES
+  # (data\provider-overrides.json + refs {env:} do .env) POR CIMA do que o Sync
+  # copiou. NUNCA bloqueia o start: corrompido/falha => warning alto e SEGUE.
+  Apply-Provider-Overrides
+  # Cross-check das refs {env:VAR} do jsonc da instancia contra as chaves do
+  # .env (WARNING por NOME apenas - sec. 7). Nunca bloqueia o start.
+  Test-ProviderEnvRefs
 
   # CHAMADA COMO INSTRUCAO ISOLADA (convencao das tres funcoes acima): reapplica
   # data\agent-overrides.json POR CIMA do que o Sync copiou (contrato sec. 5 -
@@ -672,13 +1108,27 @@ function Invoke-Start {
   # warning alto e SEGUE (SyncOk ja checado; o estado versionado vale).
   Apply-Agent-Overrides
 
-  # .cmd: cd no repo + envs XDG isoladas + serve com logs ao lado do runtime.
+  # .cmd: cd no repo + envs XDG isoladas + loader de segredos + serve com logs
+  # ao lado do runtime. ORDEM CONGELADA (contrato config-provedores sec. 7):
+  #   1. @echo off | 2. setlocal DisableDelayedExpansion | 3. cd /d | 4. XDG x3
+  #   5. loader de segredos (.env) | 6. linha serve.
+  # O loader vive DENTRO do .cmd porque a cadeia WMI (wscript -> cmd /c) nao
+  # propaga o env do chamador; o .cmd e regenerado em todo Start (inclusive no
+  # restart via UI). DisableDelayedExpansion protege `!` em valores de chave.
+  # O .cmd leva APENAS O CAMINHO do .env (resolvido em TEMPO DE GERACAO: env
+  # PROVIDER_SECRETS_FILE com trim - QA - senao default <repo>\.instance\
+  # secrets\.env, paridade com o BE), jamais os valores; ausente => no-op limpo
+  # (zero warnings - estado legitimo).
+  $secretsFileCmd = ([string]$env:PROVIDER_SECRETS_FILE).Trim()
+  if (-not $secretsFileCmd) { $secretsFileCmd = Join-Path $RepoDir '.instance\secrets\.env' }
   $lines = @(
     '@echo off',
+    'setlocal DisableDelayedExpansion',
     ('cd /d "' + $RepoDir + '"'),
     ('set "XDG_CONFIG_HOME=' + $site + '\config"'),
     ('set "XDG_DATA_HOME=' + $site + '\data"'),
     ('set "XDG_STATE_HOME=' + $site + '\state"'),
+    ('if exist "' + $secretsFileCmd + '" for /f "usebackq eol=# tokens=1,* delims==" %%K in ("' + $secretsFileCmd + '") do set "%%K=%%V"'),
     ('"' + $exe + '" serve --port ' + $PortNum + ' --hostname 127.0.0.1 > "' + $outLog + '" 2> "' + $errLog + '"')
   )
   Set-Content -LiteralPath $cmdFile -Value $lines -Encoding ASCII
